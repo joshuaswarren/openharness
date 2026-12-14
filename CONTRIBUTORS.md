@@ -20,7 +20,6 @@
 - [@kelvin1295](https://github.com/kelvin1295)
 - [@kelvin6868](https://github.com/kelvin6868)
 - [@leo-super-dev](https://github.com/leo-super-dev)
-- [@max0805-dev](https://github.com/max0805-dev)
 - [@maxbaluev](https://github.com/maxbaluev)
 - [@ndtran11-png](https://github.com/ndtran11-png)
 - [@ngochuy13](https://github.com/ngochuy13)
