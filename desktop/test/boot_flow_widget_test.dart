@@ -726,7 +726,7 @@ void main() {
     expect(find.byType(BootstrappingScreen), findsOneWidget);
     expect(find.byType(CircularProgressIndicator), findsOneWidget);
     expect(find.text('Opening your workspace'), findsOneWidget);
-    expect(find.text('Opening Harness…'), findsOneWidget);
+    expect(find.text('Opening Tim…'), findsOneWidget);
     expect(find.text('Continue with Google'), findsNothing);
   });
 
@@ -815,9 +815,9 @@ void main() {
       await tester.pump();
 
       expect(find.text('Finish setup in Terminal'), findsOneWidget);
-      expect(find.text('Managed Node 20+ & Harness CLI'), findsOneWidget);
+      expect(find.text('Managed Node 22+ & Harness CLI'), findsOneWidget);
       expect(find.text('Recheck now'), findsOneWidget);
-      expect(find.text('Harness cannot see your password'), findsOneWidget);
+      expect(find.text('Tim cannot see your password'), findsOneWidget);
     },
   );
 
@@ -931,7 +931,7 @@ void main() {
     await tester.pump();
 
     expect(find.text('tmux'), findsOneWidget);
-    expect(find.text('Managed Node 20+ & Harness CLI'), findsNothing);
+    expect(find.text('Managed Node 22+ & Harness CLI'), findsNothing);
     expect(find.text('Install 1 tool'), findsOneWidget);
     // Nothing on macOS needs a password any more: no Terminal notice.
     expect(find.text('Admin prompts stay in Terminal'), findsNothing);
@@ -969,7 +969,7 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Managed Node 20+ & Harness CLI'), findsOneWidget);
+    expect(find.text('Managed Node 22+ & Harness CLI'), findsOneWidget);
     expect(find.text('Homebrew'), findsNothing);
     expect(find.text('tmux'), findsNothing);
     expect(find.text('Install 1 tool'), findsOneWidget);
@@ -999,7 +999,7 @@ void main() {
       await tester.pump();
 
       expect(find.text('tmux'), findsOneWidget);
-      expect(find.text('Managed Node 20+ & Harness CLI'), findsOneWidget);
+      expect(find.text('Managed Node 22+ & Harness CLI'), findsOneWidget);
       expect(find.text('Install 2 tools'), findsOneWidget);
       expect(find.text('Admin prompts stay in Terminal'), findsNothing);
       expect(find.text('Apple developer tools'), findsNothing);
@@ -1007,7 +1007,7 @@ void main() {
       expect(
         tester.getTopLeft(find.text('tmux')).dy,
         lessThan(
-          tester.getTopLeft(find.text('Managed Node 20+ & Harness CLI')).dy,
+          tester.getTopLeft(find.text('Managed Node 22+ & Harness CLI')).dy,
         ),
       );
     },
@@ -1137,7 +1137,7 @@ void main() {
     // Endless animation on the sign-in screen underneath; pump instead.
     await tester.pump(const Duration(milliseconds: 200));
 
-    expect(find.text('Harness 1.2.3 is available'), findsOneWidget);
+    expect(find.text('Tim 1.2.3 is available'), findsOneWidget);
     expect(find.byKey(const Key('install-update-button')), findsOneWidget);
     expect(find.byKey(const Key('skip-update-button')), findsOneWidget);
   });

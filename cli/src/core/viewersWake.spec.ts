@@ -4,12 +4,14 @@ import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { DEVICES_HARNESS_ID, MEMORIES_BUILTIN_SOURCE, MEMORIES_ID, MODEL_MANAGER_BUILTIN_SOURCE, MODEL_MANAGER_ID } from '../dsh/builtinIds.js'
 import type { InstalledDshRecord } from '../dsh/installed.js'
+import type { AgentSettings } from '../lib/agentSettings.js'
+import { setAgentSettingsForTest } from '../testing/agentSettings.js'
 import { bundledPending, createViewersWake, VIEWER_LEDGER, VIEWERS_ON_DEMAND, wakeViewers, type BundledState } from './viewersWake.js'
 
 const record = (over: Partial<InstalledDshRecord>): InstalledDshRecord =>
   ({ id: MODEL_MANAGER_ID, dir: '/dsh/x', source: MODEL_MANAGER_BUILTIN_SOURCE, ref: null, commit: null, revision: 'r1', linked: false, installedAt: 1, ...over }) as InstalledDshRecord
 
-const state = (index: InstalledDshRecord[], over: Partial<BundledState> = {}): BundledState =>
+const state = (index: InstalledDshRecord[], over: Partial<BundledState> = {}): Partial<BundledState> =>
   ({ revisions: { models: 'r1' }, index: () => index, broken: () => false, ...over })
 
 describe('the release\'s own harnesses, as the core checks them for the Store', () => {
@@ -112,6 +114,12 @@ describe('the viewers\' process as the core starts', () => {
     wakeViewers({ wake: { ask }, agents: () => [], dataDir: data(), bundled: state([]) })
     expect(ask.mock.calls).toEqual([['store', 'Model Manager to put in place']])
     ask.mockClear()
+    // No release bundles Hachi (#5466): an account whose switch this computer still keeps on wakes nothing for it,
+    // even beside a revision of it an older build named.
+    const dir = data()
+    setAgentSettingsForTest(dir, { hachi: true } as Partial<AgentSettings>)
+    wakeViewers({ wake: { ask }, agents: () => [], dataDir: dir, bundled: state([], { revisions: { hachi: 'h1' } }) })
+    expect(ask).not.toHaveBeenCalled()
     // The real index and this build's revisions, a throwaway folder and none: nothing.
     wakeViewers({ wake: { ask }, agents: () => [{ dsh: null }], dataDir: data() })
     expect(ask).not.toHaveBeenCalled()

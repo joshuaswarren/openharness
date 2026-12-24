@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { screenFor } from '../screens.js'
+import { CLAUDE_ACCOUNT_PROMPT } from '../../lib/__fixtures__/takeoverScreens.js'
 import { engineScreenRequests } from './screenRequests.js'
+import { assembleScreen } from '../kit/screen.js'
 import { screenReading, SCREEN_CAPABILITIES, SCREEN_CAPTURE_BYTES, SCREEN_IN_FLIGHT, SCREEN_READ, SCREEN_REPLY_BYTES, SCREEN_WAIT_MS } from './screenProtocol.js'
 
 const who = { owner: true, local: true }
@@ -76,5 +78,147 @@ describe('read-only engine screen workers', () => {
       { ...answer, question: { kind: 'question', rows: [], question: 'approve?', multi: false, typeRow: null } },
       { ...answer, messageHold: 'unknown' }, { ...answer, execute: 'Enter' }]) expect(screenReading(value)).toBe(false)
     expect(screenReading({ ...answer, question: { kind: 'review', submitRow: '1' }, messageHold: 'question_open' })).toBe(true)
+  })
+  // A row walked to carries its index from 0 (facets/screen.ts `walk`): Claude Code's teammate setup (2.1.351, #5640).
+  it('accepts row 0 only for a row walked to (#5640)', () => {
+    const asked = (rows: unknown[]) => ({ ...answer, messageHold: 'question_open',
+      question: { kind: 'question', question: 'Set up iTerm2 split panes?', rows, multi: false, typeRow: null } })
+    const walked = (number: string, walk?: string) => ({ number, label: 'Cancel', checked: false, ...walk ? { walk } : {} })
+    expect(screenReading(asked([walked('0', 'down'), walked('1', 'down')]))).toBe(true)
+    for (const rows of [[walked('0')], [walked('0', 'up')], [walked('00', 'down')]]) expect(screenReading(asked(rows))).toBe(false)
+  })
+  // A row answered on the computer (#5640) is marked `onComputer: true`, nothing else.
+  it('accepts a row answered on the computer only as marked true (#5640)', () => {
+    const asked = (rows: unknown[]) => ({ ...answer, messageHold: 'question_open',
+      question: { kind: 'question', question: 'Save the setup?', rows, multi: false, typeRow: null } })
+    const marked = (onComputer: unknown) => ({ number: '0', label: 'Save it', checked: false, walk: 'down', onComputer })
+    expect(screenReading(asked([marked(true)]))).toBe(true)
+    for (const value of [false, 'true', 1, null]) expect(screenReading(asked([marked(value)])), String(value)).toBe(false)
+  })
+  it('accepts a dialog that waits on the person only as a known kind, drawn, held, and with no question (#5479)', () => {
+    const account = screenFor('claude').inspect(CLAUDE_ACCOUNT_PROMPT)
+    expect(screenReading(account)).toBe(true)
+    const question = { kind: 'question', question: 'Deploy?', rows: [{ number: '1', label: 'Yes', checked: false }], multi: false, typeRow: null }
+    for (const value of [{ ...account, dialog: 'rewind' }, { ...account, dialog: undefined }, { ...account, pane: { ...account.pane, dialog: false } },
+      { ...account, messageHold: null }, { ...account, question, messageHold: 'question_open' }]) expect(screenReading(value)).toBe(false)
+    expect(screenReading({ ...account, question, messageHold: 'question_open', dialog: null })).toBe(true)
+  })
+  it('accepts each dialog of #5622 with its hold, and names it from its takeover', () => {
+    const account = screenFor('claude').inspect(CLAUDE_ACCOUNT_PROMPT)
+    const pane = { idle: false, plan: false, dialog: true, draft: false }
+    for (const k of ['bypass', 'api_key', 'org_settings', 'held_message', 'mcp_input', 'resume', 'credits', 'auto_mode', 'renderer'] as const) {
+      expect(screenReading({ ...account, dialog: k, messageHold: `${k}_open` }), k).toBe(true)
+      expect(assembleScreen('claude', '', pane, null, k), k).toMatchObject({ dialog: k, messageHold: `${k}_open` })
+    }
+  })
+  it('names a dialog drawn before any conversation from its kind alone (#5640)', () => {
+    const pane = { idle: false, plan: false, dialog: true, draft: false }
+    for (const k of ['trust', 'bypass', 'api_key', 'org_settings', 'renderer'] as const) {
+      expect(assembleScreen('claude', '', pane, null, k).beforeConversation, k).toBe(true)
+    }
+    for (const k of ['account', 'sign_in', 'update', 'model', 'held_message', 'mcp_input', 'resume', 'credits', 'auto_mode'] as const) {
+      expect(assembleScreen('claude', '', pane, null, k).beforeConversation, k).toBeUndefined()
+    }
+    const question = { kind: 'question' as const, question: 'Deploy?', rows: [{ number: '1', label: 'Yes', checked: false }], multi: false, typeRow: null }
+    expect(assembleScreen('claude', '', pane, question, 'bypass').beforeConversation).toBeUndefined()
+  })
+  it('accepts beforeConversation only as true, beside a dialog (#5640)', () => {
+    const bypass = screenFor('claude').inspect(readFileSync(new URL('../claude/__fixtures__/bypass-warning-2.1.351-100x30.txt', import.meta.url), 'utf8'))
+    expect(bypass).toMatchObject({ dialog: 'bypass', beforeConversation: true })
+    expect(screenReading(bypass)).toBe(true)
+    for (const value of [{ ...bypass, beforeConversation: false }, { ...bypass, beforeConversation: 'yes' },
+      { ...answer, beforeConversation: true }]) expect(screenReading(value)).toBe(false)
+  })
+  it('takes beforeConversation only beside a dialog drawn before any conversation (#5640)', () => {
+    const bypass = screenFor('claude').inspect(readFileSync(new URL('../claude/__fixtures__/bypass-warning-2.1.351-100x30.txt', import.meta.url), 'utf8'))
+    // The core closes or deletes an unused chat on this flag alone, so a worker that set it beside a mid-conversation
+    // dialog would let a chat with a conversation go.
+    for (const dialog of ['account', 'credits', 'auto_mode', 'held_message', 'mcp_input', 'resume'])
+      expect(screenReading({ ...bypass, dialog }), dialog).toBe(false)
+    for (const dialog of ['trust', 'bypass', 'api_key', 'org_settings', 'renderer']) expect(screenReading({ ...bypass, dialog }), dialog).toBe(true)
+  })
+  it('flags a refusal of the conversation beside its two dialogs alone, and takes the flag only there (#5900)', () => {
+    const account = screenFor('claude').inspect(CLAUDE_ACCOUNT_PROMPT)
+    for (const k of ['open_elsewhere', 'other_account'] as const) {
+      const reading = assembleScreen('codex', '', account.pane, null, k)
+      expect(reading, k).toMatchObject({ dialog: k, refusesConversation: true })
+      expect(screenReading(reading), k).toBe(true)
+    }
+    // A restart into another home stops an engine that waits on the person on this flag alone: never beside another dialog,
+    // a resume dialog the person answers among them.
+    for (const k of ['resume', 'sign_in', 'safety', 'account'] as const) {
+      expect(assembleScreen('codex', '', account.pane, null, k).refusesConversation, k).toBeUndefined()
+      expect(screenReading({ ...assembleScreen('codex', '', account.pane, null, k), refusesConversation: true }), k).toBe(false)
+    }
+    const refused = assembleScreen('codex', '', account.pane, null, 'open_elsewhere')
+    for (const value of [{ ...refused, refusesConversation: false }, { ...refused, refusesConversation: 'yes' }, { ...answer, refusesConversation: true }]) {
+      expect(screenReading(value)).toBe(false)
+    }
+  })
+  it.each(['daemon', 'sandbox', 'verify', 'safety', 'open_elsewhere', 'other_account'] as const)(
+    'names Codex\'s %s dialog, held by its own hold (#5623, #5653, #5900)', k => {
+      const account = screenFor('claude').inspect(CLAUDE_ACCOUNT_PROMPT)
+      expect(screenReading({ ...account, dialog: k, messageHold: `${k}_open` })).toBe(true)
+      expect(assembleScreen('codex', '', account.pane, null, k)).toMatchObject({ dialog: k, messageHold: `${k}_open` })
+    })
+})
+
+// Messages waiting under Codex's working line pick the Stop's key (#6069): only `true`, or absent.
+it('takes a reading with messages waiting, and refuses any other value there', () => {
+  expect(screenReading({ ...answer, waiting: true })).toBe(true)
+  for (const waiting of [false, null, 'yes', 1, {}]) expect(screenReading({ ...answer, waiting })).toBe(false)
+})
+
+// Codex at work on a command: its Stop types /stop only for the command it waits on, and says how many it leaves running
+// (#6069). A worker gives those two facts as Codex drew them, and nothing else gets past the core.
+it('takes the commands Codex runs from a worker as Codex drew them, and refuses any other count or flag', async () => {
+  const text = readFileSync(new URL('../codex/__fixtures__/stop-fresh-working-command-0.180.0-80x24.txt', import.meta.url), 'utf8')
+  const reply = await engineScreenRequests('codex')[SCREEN_READ]({ version: 1, capture: text }, who)
+  const reading = (reply as any).answer
+  expect(reading).toMatchObject({ background: 1, commandRunning: true })
+  expect(screenReading(reading)).toBe(true)
+  for (const background of [0, -1, 1000, 1.5, '1', null]) expect(screenReading({ ...reading, background }), String(background)).toBe(false)
+  for (const commandRunning of [false, 'true', 1, null]) expect(screenReading({ ...reading, commandRunning }), String(commandRunning)).toBe(false)
+})
+
+describe('a queued question in a screen reading (#5520)', () => {
+  const line = { line: { key: 'S-Left' }, message: false, view: null, submitted: [], sent: [] }
+  const view = { title: 'Which database should I use?', options: ['Postgres', 'SQLite', 'MySQL', 'Other'], of: { k: 1, n: 2 }, mainPrompt: 'S-Right' }
+  const reading = (queued: unknown) => ({ ...answer, queued })
+  it('takes the line with or without a key Harness names, a queued message, an opened view, submitted and sent titles', () => {
+    for (const queued of [line, { ...line, line: { key: null } }, { ...line, line: null, message: true },
+      { ...line, line: null, view }, { ...line, line: null, view: { ...view, of: null, mainPrompt: null } },
+      { ...line, line: null, submitted: ['Which database should I use?', 'Ship it today?'] },
+      { ...line, line: null, sent: ['Which database should I use?', 'Ship it today?'] }, { ...line, line: null, view, sent: ['x'] }, undefined]) {
+      expect(screenReading(reading(queued))).toBe(true)
+    }
+  })
+  it('refuses a queued part no reader draws, keys outside the closed list and unbounded or control-laden text', () => {
+    const controls = ['Ship\u0007 it?', 'Ship\u009b it?', 'x'.repeat(4097), '']
+    for (const queued of [
+      null, 'queued', { ...line, view },
+      { ...line, line: { key: 'Escape' } }, { ...line, line: { key: 'S-Left', extra: true } }, { ...line, line: {} }, { ...line, line: 'S-Left' },
+      { ...line, message: 'yes' }, { ...line, submitted: 'Ship it today?' }, { ...line, extra: true },
+      { line: { key: 'S-Left' }, message: false, view: null, sent: [] }, { line: { key: 'S-Left' }, message: false, view: null, submitted: [] },
+      { ...line, sent: 'Ship it today?' }, { ...line, sent: Array.from({ length: 17 }, (_, i) => `title ${i}`) },
+      { ...line, line: null, view: { ...view, mainPrompt: 'Escape' } },
+      { ...line, line: null, view: { ...view, extra: true } }, { ...line, line: null, view: 'open' },
+      { ...line, line: null, view: { ...view, options: Array.from({ length: 10 }, (_, i) => `option ${i}`) } },
+      { ...line, line: null, view: { ...view, options: 'Postgres' } },
+      { ...line, submitted: Array.from({ length: 17 }, (_, i) => `title ${i}`) },
+      ...[{ k: 3, n: 2 }, { k: 0, n: 2 }, { k: 1, n: 100 }, { k: 1.5, n: 2 }, { k: 1, n: 2, extra: 1 }, { k: '1', n: 2 }, 'one']
+        .map(of => ({ ...line, line: null, view: { ...view, of } })),
+      ...controls.map(title => ({ ...line, line: null, view: { ...view, title } })),
+      ...controls.map(option => ({ ...line, line: null, view: { ...view, options: [option] } })),
+      ...controls.map(title => ({ ...line, submitted: [title] })),
+      ...controls.map(title => ({ ...line, sent: [title] })),
+      { line: null, message: false, view: null, submitted: [], sent: [] },
+    ]) expect(screenReading(reading(queued))).toBe(false)
+  })
+  it('refuses an opened view beside a stopping question: one pane is never both', () => {
+    const question = { kind: 'question', question: view.title, rows: [{ number: '1', label: 'Postgres', checked: false }], multi: false, typeRow: null }
+    const asked = { ...answer, question, messageHold: 'question_open' }
+    expect(screenReading({ ...asked, queued: line })).toBe(true)
+    expect(screenReading({ ...asked, queued: { ...line, line: null, view } })).toBe(false)
   })
 })

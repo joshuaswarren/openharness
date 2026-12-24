@@ -43,6 +43,7 @@ def main():
         fixture("welcome", "HN_WELCOME_TEST_BINARY", "HN_WELCOME_TEST_PORT", 19787),
         fixture("welcome-composer", "HN_WELCOME_TEST_BINARY", "HN_WELCOME_TEST_PORT", 19788),
         fixture("session-picker", "HN_SESSION_TEST_BINARY", "HN_SESSION_TEST_PORT", 19929),
+        fixture("harness-list", "HN_HARNESS_LIST_BINARY", "HN_HARNESS_LIST_PORT", 19785),
         {"name": "shell-integration", "cwd": "tui", "timeout_seconds": 120,
          "argv": [sys.executable, "-u", "tests/shell-integration.py"]},
         {"name": "composer-machine", "cwd": "tui", "timeout_seconds": 120,
@@ -66,7 +67,7 @@ def main():
     with tempfile.NamedTemporaryFile(mode="w", dir=folder, prefix="tui-native-", suffix=".json") as plan:
         json.dump({"reason": "Complete native TUI CI coverage with isolated fixtures", "checks": checks}, plan)
         plan.flush()
-        return subprocess.call([sys.executable, str(ROOT / "scripts/validate-change.py"),
+        return subprocess.call([sys.executable, "-I", str(ROOT / "scripts/validate-change.py"),
                                 plan.name, "--jobs", "2"], cwd=ROOT)
 
 

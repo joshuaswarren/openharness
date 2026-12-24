@@ -4,16 +4,20 @@
  * runs to start a guest's harness as that account. Every call is `sudo -n <helper> …`, which the
  * owner's one-time install allowed (guestHelperInstall.ts); nothing here asks for a password.
  */
-import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { runGuestCommand, type GuestRunOptions, type GuestRunResult, type GuestRunner } from './guestRunner.js'
+import { isGuestUser } from './guestUser.js'
 
 export const GUEST_HELPER_PATH = '/usr/local/libexec/harness/guest-helper'
 
-/** Where guests' homes are (the helper's HOME_ROOT): never the owner's own home or `staff`'s reach. */
+/** Where guests' homes are (the helper's HOME_ROOT): never the owner's own home or `staff`'s reach. On Windows the
+ *  guests' own tree (lib/windows/guestTree.ts `WINDOWS_GUEST_ROOT`); their profiles are `C:\Users\hg_<12 hex>`. */
 export function guestHomeRoot(platform: NodeJS.Platform = process.platform): string {
-  return platform === 'darwin' ? '/Users/Shared/HarnessGuests' : '/home/harness-guests'
+  if (platform === 'darwin') return '/Users/Shared/HarnessGuests'
+  if (platform === 'win32') return 'C:\\ProgramData\\HarnessGuests'
+  return '/home/harness-guests'
 }
 
 /** A folder of the owner's shared with every guest (docs/plans/2026-10-19-guest-machine-sharing-plan.md,
@@ -52,54 +56,17 @@ export interface GuestAccount {
   workspace: string
 }
 
-export interface GuestRunResult { code: number | null; stdout: string; stderr: string }
-export interface GuestRunOptions {
-  timeoutMs?: number
-  /** The terminal's own stdin/stdout/stderr: a password prompt (Linux `sudo`) must reach the person. */
-  interactive?: boolean
-  /** Each line of stdout as it comes (an engine install's progress). */
-  onLine?: (line: string) => void
-}
-export type GuestRunner = (command: string, args: readonly string[], options?: GuestRunOptions) => Promise<GuestRunResult>
-
-/** Runs a command and collects its output; never rejects (a spawn error is `code: null`). */
-export const runGuestCommand: GuestRunner = (command, args, options = {}) => new Promise((resolve) => {
-  let stdout = '', stderr = '', pending = ''
-  const child = spawn(command, [...args], { stdio: options.interactive ? 'inherit' : ['ignore', 'pipe', 'pipe'] })
-  const timer = options.timeoutMs ? setTimeout(() => child.kill('SIGKILL'), options.timeoutMs) : null
-  child.stdout?.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8')
-    stdout += text
-    if (!options.onLine) return
-    pending += text
-    const lines = pending.split('\n')
-    pending = lines.pop() ?? ''
-    for (const line of lines) options.onLine(line)
-  })
-  child.stderr?.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8') })
-  child.on('error', (error) => { if (timer) clearTimeout(timer); resolve({ code: null, stdout, stderr: stderr || error.message }) })
-  child.on('close', (code) => {
-    if (timer) clearTimeout(timer)
-    if (pending && options.onLine) options.onLine(pending)
-    resolve({ code, stdout, stderr })
-  })
-})
-
-const GUEST_USER = /^hg_[0-9a-f]{12}$/
-
 /** The OS user a guest gets: `hg_` and the first 12 hex of sha256(the lower-cased email). The helper
  *  derives the same name itself; a test holds the two equal. */
 export function guestUserFor(email: string): string {
   return `hg_${createHash('sha256').update(email.trim().toLowerCase()).digest('hex').slice(0, 12)}`
 }
 
-/** Where a guest's harnesses start unless it picks a shared folder: `<home>/work`, as the helper makes it. */
+/** Where a guest's harnesses start unless it picks a shared folder: `<home>/work`, as the helper makes it. Windows
+ *  guests have an ordinary profile (`C:\Users\hg_<12 hex>\work`), made by the setup task. */
 export function guestWorkspaceFor(email: string, platform: NodeJS.Platform = process.platform): string {
-  return `${guestHomeRoot(platform)}/${guestUserFor(email)}/work`
-}
-
-export function isGuestUser(user: string): boolean {
-  return GUEST_USER.test(user)
+  const user = guestUserFor(email)
+  return platform === 'win32' ? `C:\\Users\\${user}\\work` : `${guestHomeRoot(platform)}/${user}/work`
 }
 
 export function guestEnvAllowed(key: string): boolean {

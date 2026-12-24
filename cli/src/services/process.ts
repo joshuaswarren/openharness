@@ -14,8 +14,11 @@
 import { existsSync } from 'node:fs'
 import WebSocket from 'ws'
 import type { Asker, ServiceRequests } from '../core/api.js'
-import { heartbeatInterval, processLoopDelay, type LoopDelay, type MasterChannel } from '../harnessd/coreLink.js'
+import { heartbeatInterval, type MasterChannel } from '../harnessd/coreLink.js'
+import { isMasterMessage } from '../harnessd/protocol.js'
 import { harnessdEnv } from '../lib/harnessdEnv.js'
+import { errorKind } from '../lib/log.js'
+import { coreLinks } from './coreLinks.js'
 
 type Payload = Record<string, unknown>
 
@@ -47,6 +50,9 @@ export interface ServiceProcessOptions {
   onDisconnected?: () => void
   /** A binary frame from the core (a remote client's terminal, for the gateway). A throw is logged. */
   onBinary?: (bytes: Uint8Array) => void
+  /** A client's connection to the core ended (`service_connection_closed`), after what it asked was aborted: for a
+   *  service that keeps something of its own per connection, an agent browser's viewers' streams. A throw is logged. */
+  onConnectionClosed?: (connection: string) => void
   env?: NodeJS.ProcessEnv
   connect?: (url: string) => WebSocket
   log?: (line: string) => void
@@ -89,11 +95,22 @@ export function serviceFaults(env: NodeJS.ProcessEnv, name: string): ServiceFaul
   return faults
 }
 
-const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
+/** Another of the owner's machines (Asker.machine), as the core said it; read as none when malformed. */
+const machineOf = (value: unknown): { machineId: string; label: string | null } | null => {
+  const m = value as { machineId?: unknown; label?: unknown } | null
+  return m && typeof m.machineId === 'string' && m.machineId && (typeof m.label === 'string' || m.label === null) ? { machineId: m.machineId, label: m.label } : null
+}
 
 /** A service running in this process. Its stop may take a moment (the viewers stop their servers). */
 export interface ServiceProcess {
   stop(): void | Promise<void>
+  /**
+   * Its process ends by SIGKILL once every service in it has stopped, rather than by exit: the viewers', whose folder
+   * watches run on a worker thread (lib/folderWatches.ts). Node joins every worker as the process exits, and the
+   * worker's last act closes each FSEvents folder watch at full cost: the viewers' process took 37-126 s to exit on a
+   * loaded Mac, lingering wherever no master was left to kill it (#4917).
+   */
+  exitsByKill?: boolean
 }
 
 export interface ServiceHostOptions {
@@ -105,7 +122,8 @@ export interface ServiceHostOptions {
   channel?: MasterChannel
   env?: NodeJS.ProcessEnv
   exit?: (code: number) => void
-  loopDelay?: LoopDelay
+  /** How it ends itself by SIGKILL (`ServiceProcess.exitsByKill`); this process's own when absent. */
+  kill?: () => void
   /** How the master's stop (SIGTERM) reaches this process; this process's own signal when absent. */
   onSignal?: (signal: NodeJS.Signals, handler: () => void) => void
   /** How long its services get to stop before it exits all the same. */
@@ -128,16 +146,16 @@ export function hostServices(options: ServiceHostOptions): ServiceHost {
   const channel: MasterChannel = options.channel ?? (process as unknown as MasterChannel)
   const env = options.env ?? harnessdEnv()
   const exit = options.exit ?? ((code: number) => process.exit(code))
+  const kill = options.kill ?? (() => { process.kill(process.pid, 'SIGKILL') })
   const faults = [options.name, ...options.services].map((name) => serviceFaults(env, name))
   const services: ServiceProcess[] = []
   let leaving = false
 
   // Alive, to the master: the same beat the core sends, so the same watchdog and budgets apply, to the
   // process as a whole. A host's services share its heap: one leaking costs every one of them a restart.
-  const loopDelay = options.loopDelay ?? processLoopDelay()
   const beat = (): void => {
     const memory = channel.memoryUsage()
-    channel.send?.({ type: 'harnessd:heartbeat', rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, loopDelayMs: loopDelay.take() })
+    channel.send?.({ type: 'harnessd:heartbeat', rssBytes: memory.rss, heapUsedBytes: memory.heapUsed, externalBytes: memory.external })
   }
   const beating = channel.send ? setInterval(beat, heartbeatInterval(env)) : null
   if (channel.send) beat()
@@ -151,18 +169,25 @@ export function hostServices(options: ServiceHostOptions): ServiceHost {
     leaving = true
     if (beating) clearInterval(beating)
     if (leaking) clearInterval(leaking)
-    loopDelay.stop()
     // Its services stop first, however this process ends (the master's SIGTERM, the master going, a test
     // fault): the viewers' servers run in process groups of their own, and would otherwise outlive it
     // holding their ports until the next viewers process reaped them. Bounded, so one that never finishes
     // stopping cannot keep an orphan alive once its master is gone.
     const late = setTimeout(() => exit(code), options.leaveGraceMs ?? LEAVE_GRACE_MS)
+    // Only an orderly leave, once every stop settled, ends by SIGKILL: a crash keeps its code for the master, and a
+    // stop past its grace exits as before.
     void Promise.allSettled(services.map((service) => Promise.resolve().then(() => service.stop())))
-      .then(() => { clearTimeout(late); exit(code) })
+      .then(() => {
+        clearTimeout(late)
+        if (code === 0 && services.some((service) => service.exitsByKill)) kill()
+        else exit(code)
+      })
   }
   if (faults.some((fault) => fault.crash)) setTimeout(() => leave(1), 200)
   // The master is gone: so is this process, rather than an orphan holding what it holds.
   channel.once('disconnect', () => leave(0))
+  // Windows: the master's stop is a message, as its SIGTERM is elsewhere (harnessd/services.ts `stopByMessage`).
+  channel.on('message', (message) => { if (isMasterMessage(message) && message.type === 'harnessd:shutdown') leave(0) })
   ;(options.onSignal ?? ((signal, handler) => { process.once(signal, handler) }))('SIGTERM', () => leave(0))
   return { add: (service) => { services.push(service) }, leave }
 }
@@ -225,15 +250,16 @@ export function runServiceProcess(options: ServiceProcessOptions): ServiceProces
   const onFrame = (raw: WebSocket.RawData, isBinary = false): void => {
     if (isBinary) {
       try { options.onBinary?.(raw instanceof Buffer ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(Buffer.concat(raw as Buffer[]))) }
-      catch (error) { log(`[service ${options.name}] binary frame failed · ${describe(error)}`) }
+      catch (error) { log(`[service ${options.name}] binary frame failed · ${errorKind(error)}`) }
       return
     }
-    let frame: { type?: unknown; payload?: Payload; asker?: { local?: unknown; owner?: unknown; accountOwner?: unknown; guest?: unknown; connection?: unknown; requestId?: unknown } }
+    let frame: { type?: unknown; payload?: Payload; asker?: { local?: unknown; owner?: unknown; accountOwner?: unknown; guest?: unknown; machine?: unknown; connection?: unknown; requestId?: unknown; door?: unknown } }
     try { frame = JSON.parse(raw.toString()) as typeof frame } catch { return }
     const payload = frame.payload ?? {}
     if (frame.type === 'connected') {
       backoff = initialBackoffMs
       opened = true
+      coreLinks.set(options.name, core)
       log(`[service ${options.name}] connected to the core`)
       options.onConnected?.(core)
       return
@@ -242,7 +268,7 @@ export function runServiceProcess(options: ServiceProcessOptions): ServiceProces
       // An event that fails is this service's alone: logged, and the next one handled as usual. Thrown
       // out of the socket's listener it ended the process, and every request in flight with it.
       const kind = typeof payload.kind === 'string' ? payload.kind : 'event'
-      const failed = (error: unknown): void => log(`[service ${options.name}] ${kind} failed · ${describe(error)}`)
+      const failed = (error: unknown): void => log(`[service ${options.name}] ${kind} failed · ${errorKind(error)}`)
       try {
         if (faults.calls.has(kind)) throw new Error(`injected fault: ${options.name}.${kind}`)
         void Promise.resolve(options.onEvent?.(payload)).catch(failed)
@@ -251,6 +277,8 @@ export function runServiceProcess(options: ServiceProcessOptions): ServiceProces
     }
     if (frame.type === 'service_connection_closed') {
       for (const [closed, asked] of answering) if (asked === payload.connection) closed.abort()
+      if (typeof payload.connection !== 'string') return
+      try { options.onConnectionClosed?.(payload.connection) } catch (error) { log(`[service ${options.name}] connection closed failed · ${errorKind(error)}`) }
       return
     }
     if (frame.type === 'service_query_result') {
@@ -273,8 +301,11 @@ export function runServiceProcess(options: ServiceProcessOptions): ServiceProces
       ...(typeof frame.asker?.accountOwner === 'boolean' ? { accountOwner: frame.asker.accountOwner } : {}),
       // A guest's session (core/guestPolicy.ts): whose guest it is, for the few requests a guest may make here.
       ...(typeof frame.asker?.guest === 'string' ? { guest: frame.asker.guest } : {}),
+      ...(machineOf(frame.asker?.machine) ? { machine: machineOf(frame.asker?.machine)! } : {}),
       ...(typeof frame.asker?.connection === 'string' ? { connection: frame.asker.connection } : {}),
       ...(typeof frame.asker?.requestId === 'string' ? { requestId: frame.asker.requestId } : {}),
+      // Asked through the local door over the daemon's own socket (core/serviceRoutes.ts): what only that socket may ask.
+      ...(frame.asker?.door === 'socket' ? { door: 'socket' as const } : {}),
     }
     // Aborted when that connection closes (`service_connection_closed`), or when the core goes.
     const closed = new AbortController()
@@ -287,7 +318,7 @@ export function runServiceProcess(options: ServiceProcessOptions): ServiceProces
         return handle(payload, asker, closed.signal)
       })
       .catch((error: unknown) => {
-        log(`[service ${options.name}] ${type} failed · ${describe(error)}`)
+        log(`[service ${options.name}] ${type} failed · ${errorKind(error)}`)
         return { error: 'SERVICE_FAILED', service: options.name }
       })
       .then((result) => {
@@ -318,11 +349,12 @@ export function runServiceProcess(options: ServiceProcessOptions): ServiceProces
       const wasOpen = socket === ws && opened
       socket = null
       opened = false
+      if (coreLinks.get(options.name) === core) coreLinks.delete(options.name)
       for (const [id, waiting] of pending) { pending.delete(id); waiting.reject(new Error('the core went away')) }
       // The core that asked is gone, and every connection it routed with it: nobody can read these answers.
       for (const closed of answering.keys()) closed.abort()
       if (wasOpen) {
-        try { options.onDisconnected?.() } catch (error) { log(`[service ${options.name}] disconnect failed · ${describe(error)}`) }
+        try { options.onDisconnected?.() } catch (error) { log(`[service ${options.name}] disconnect failed · ${errorKind(error)}`) }
       }
       if (stopped) return
       // Refused: this core does not run the service out of its process, as a core from before it did under

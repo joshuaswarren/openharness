@@ -3,7 +3,9 @@ import 'dart:developer' as developer;
 import 'dart:io';
 
 import '../core/harness_file_store.dart';
+import '../core/harness_home.dart';
 import 'log_append.dart';
+import 'redact.dart';
 
 /// Best-effort append-only diagnostic log split into one file per calendar day
 /// (`<base>-YYYYMMDD.log`) inside a directory.
@@ -43,13 +45,16 @@ class DailyLogFile {
        // ignore: prefer_initializing_formals
        _clock = clock;
 
-  /// The app's own log directory, `~/.harness/logs`.
+  /// The app's own log directory, `logs` in Harness's state root
+  /// (`~/.harness/logs` off Linux).
   ///
   /// Through [HarnessFileStore.defaultDirectoryPath] rather than a second path
-  /// helper: one place already knows how to find `~/.harness` on every platform
-  /// this ships to, including the Windows fallbacks.
-  static Directory get defaultDirectory =>
-      Directory(HarnessFileStore.defaultDirectoryPath(name: 'logs'));
+  /// helper: one place already knows how to find Harness's roots on every
+  /// platform this ships to, including the Windows fallbacks. A getter, so a
+  /// log opened after the move is in the moved root.
+  static Directory get defaultDirectory => Directory(
+    HarnessFileStore.defaultDirectoryPath(entry: HarnessEntry.logs),
+  );
 
   /// Directory holding the dated files. Created on demand.
   final Directory directory;
@@ -98,12 +103,16 @@ class DailyLogFile {
   File _fileFor(DateTime day) =>
       File('${directory.path}/${dailyLogName(base, day)}');
 
-  /// Append [block] followed by a newline to today's file. Creates the directory
+  /// Append [text] followed by a newline to today's file. Creates the directory
   /// on demand and prunes stale days on the first write after midnight; any
   /// failure is swallowed. [durable] also fsyncs, with any pending batch and
   /// whatever unsynced writes this file holds.
-  void append(String block, {bool buffered = false, bool durable = false}) {
+  void append(String text, {bool buffered = false, bool durable = false}) {
     try {
+      // Every line the app and CLI logs keep comes through here, so here is
+      // where a sign-in's code is masked (#5910): before it waits in a batch,
+      // whichever caller formatted it.
+      final block = maskLogText(text);
       final now = _clock();
       if (_pendingAt case final at? when _ymd(at) != _ymd(now)) {
         // A timer firing after midnight must not move yesterday's records into

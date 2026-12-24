@@ -33,7 +33,7 @@ it('uses matured original working-day cohorts and refuses to interpret missing f
   const r = dailyProductReview([
     row('2026-10-11', 'working_installation_days', 10), row('2026-10-11', 'd1_returning_work_installations', 6),
     row('2026-10-12', 'working_installation_days', 8),
-    row('2026-10-04', 'working_installation_days', 12), row('2026-10-04', 'd7_returning_work_installations', 3),
+    row('2026-10-04', 'working_installation_days', 12), row('2026-10-11', 'd7_returning_work_installations', 3),
     row('2026-10-05', 'working_installation_days', 7),
   ], new Date('2026-10-13'))
   expect(r.retention[0].cohorts.at(-1)).toMatchObject({ day: '2026-10-11', workingInstallations: 10, returned: 6, percent: 60 })
@@ -98,6 +98,17 @@ it('does not turn old collector work into zero D28 retention during rollout', ()
     .toMatchObject({ measurementAvailable: true, returned: 0, percent: 0 })
 })
 
+it('reads a D7 and a D28 return on its return day, where the gateway counts it', () => {
+  // Dated on its cohort's day, a report 7 or 28 days old would be refused as expired.
+  const r = dailyProductReview([
+    row('2026-09-14', 'working_installation_days', 10), row('2026-09-14', 'measurement_v2_installation_days', 10),
+    row('2026-10-05', 'working_installation_days', 8), row('2026-10-12', 'working_installation_days', 9),
+    row('2026-10-12', 'd7_returning_work_installations', 2), row('2026-10-12', 'd28_returning_work_installations', 4),
+  ], new Date('2026-10-14'))
+  expect(r.retention[1].cohorts.find(c => c.day === '2026-10-05')).toMatchObject({ workingInstallations: 8, returned: 2, percent: 25 })
+  expect(r.retention[2].cohorts.find(c => c.day === '2026-09-14')).toMatchObject({ workingInstallations: 10, returned: 4, percent: 40 })
+})
+
 it('reports a read the apps make on their own as reliability only, even from clients that still send its reach', () => {
   const r = dailyProductReview([
     row('2026-10-12', 'history_requests', 41179), row('2026-10-12', 'history_installation_days', 72),
@@ -148,4 +159,72 @@ it('shows every way into Add Phone beside the Desktop\'s Add Phone card', () => 
     started: 3, outcomes: { ok: 1, cancelled: 1, unknown: 0 }, unmatchedStarts: 1,
     addPhoneOpenings: { offer: 1, titlebar: 4, menu: 0, account: 0, machines: 0, command: 0 } })
   expect(r.flows.find(f => f.channel === 'ui' && f.surface === 'phone' && f.flow === 'phone_offer')).not.toHaveProperty('addPhoneOpenings')
+})
+
+it('shows new phone pairings and skipped-card reasons only beside the Desktop card', () => {
+  const r = dailyProductReview([
+    row('2026-10-12', 'ui_desktop_add_phone_paired_offer', 1),
+    row('2026-10-12', 'ui_desktop_add_phone_paired_titlebar', 2),
+    row('2026-10-12', 'ui_desktop_add_phone_paired_menu', 3),
+    row('2026-10-12', 'ui_desktop_add_phone_paired_account', 4),
+    row('2026-10-12', 'ui_desktop_add_phone_paired_machines', 5),
+    row('2026-10-12', 'ui_desktop_add_phone_paired_command', 6),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_has_phone', 7),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_no_device_list', 8),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_already_shown', 9),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_stopped', 10),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_cap_reached', 11),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_not_signed_in', 12),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_viewer', 13),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_card_showing', 14),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_no_storage', 15),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_account_changed', 16),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_read_limit', 17),
+  ], new Date('2026-10-13'))
+  const card = r.flows.find(f => f.channel === 'ui' && f.surface === 'desktop' && f.flow === 'phone_offer')
+  expect(card).toMatchObject({
+    addPhonePaired: { offer: 1, titlebar: 2, menu: 3, account: 4, machines: 5, command: 6 },
+    phoneOfferSkipped: { has_phone: 7, no_device_list: 8, already_shown: 9, stopped: 10, cap_reached: 11,
+      not_signed_in: 12, viewer: 13, card_showing: 14, no_storage: 15, account_changed: 16, read_limit: 17 },
+  })
+  expect(r.flows.filter(f => 'addPhonePaired' in f)).toEqual([card])
+  expect(r.flows.filter(f => 'phoneOfferSkipped' in f)).toEqual([card])
+})
+
+it('zero-fills absent pairing and skip counters and uses the existing complete seven-day window', () => {
+  const r = dailyProductReview([
+    row('2026-10-06', 'ui_desktop_add_phone_paired_command', 2),
+    row('2026-10-12', 'ui_desktop_add_phone_paired_command', 3),
+    row('2026-10-05', 'ui_desktop_add_phone_paired_offer', 999),
+    row('2026-10-13', 'ui_desktop_add_phone_paired_offer', 999),
+    row('2026-10-06', 'ui_desktop_phone_offer_skipped_has_phone', 4),
+    row('2026-10-12', 'ui_desktop_phone_offer_skipped_has_phone', 5),
+    row('2026-10-05', 'ui_desktop_phone_offer_skipped_stopped', 999),
+    row('2026-10-13', 'ui_desktop_phone_offer_skipped_stopped', 999),
+  ], new Date('2026-10-13'))
+  expect(r.flows.find(f => f.channel === 'ui' && f.surface === 'desktop' && f.flow === 'phone_offer')).toMatchObject({
+    addPhonePaired: { offer: 0, titlebar: 0, menu: 0, account: 0, machines: 0, command: 5 },
+    phoneOfferSkipped: { has_phone: 9, no_device_list: 0, already_shown: 0, stopped: 0, cap_reached: 0,
+      not_signed_in: 0, viewer: 0, card_showing: 0, no_storage: 0, account_changed: 0, read_limit: 0 },
+  })
+  const empty = dailyProductReview([], new Date('2026-10-13'))
+  expect(empty.flows.find(f => f.channel === 'ui' && f.surface === 'desktop' && f.flow === 'phone_offer')).toMatchObject({
+    addPhonePaired: { offer: 0, titlebar: 0, menu: 0, account: 0, machines: 0, command: 0 },
+    phoneOfferSkipped: { has_phone: 0, no_device_list: 0, already_shown: 0, stopped: 0, cap_reached: 0,
+      not_signed_in: 0, viewer: 0, card_showing: 0, no_storage: 0, account_changed: 0, read_limit: 0 },
+  })
+})
+
+it('says why Desktop sign-ins that did not go through ended, beside the signed-out sign-in flow', () => {
+  const r = dailyProductReview([
+    row('2026-10-12', 'setup_desktop_sign_in_started', 6), row('2026-10-12', 'setup_desktop_sign_in_failed', 3),
+    row('2026-10-12', 'setup_desktop_sign_in_reason_no_result', 2), row('2026-10-12', 'setup_desktop_sign_in_reason_cancelled', 1),
+    row('2026-10-12', 'setup_desktop_sign_in_reason_timeout', 1), row('2026-10-11', 'setup_desktop_sign_in_reason_no_result', 1),
+    row('2026-10-12', 'setup_desktop_sign_in_reason_PRIVATE_CANARY', 9),
+  ], new Date('2026-10-13T12:00:00Z'))
+  const signIn = r.flows.find(f => f.channel === 'setup' && f.surface === 'desktop' && f.flow === 'sign_in')
+  expect(signIn).toMatchObject({ endReasons: { no_result: 3, cancelled: 1, timeout: 1, cli_unavailable: 0, other: 0 } })
+  expect(r.flows.find(f => f.channel === 'setup' && f.surface === 'phone' && f.flow === 'sign_in')).not.toHaveProperty('endReasons')
+  expect(r.flows.find(f => f.channel === 'setup' && f.surface === 'desktop' && f.flow === 'setup')).not.toHaveProperty('endReasons')
+  expect(JSON.stringify(r)).not.toContain('PRIVATE_CANARY')
 })

@@ -32,6 +32,10 @@ class AuthSession {
   static const _issuer = 'auth_session_issuer';
   static const _ssoClientId = 'auth_sso_client_id';
 
+  /// Who the last sign-in was, kept by builds before 2026-11-14 and read by none since: still
+  /// forgotten on sign-out until 2027-02-14, when this key can go.
+  static const _accountId = 'auth_account_id';
+
   AuthSession({LocalKeyValueStore? storage})
     : _storage = storage ?? HarnessFileStore.shared;
 
@@ -134,6 +138,7 @@ class AuthSession {
   }
 
   Future<void> clear() async {
+    await _storage.delete(_accountId);
     await _storage.delete(_access);
     await _storage.delete(_refresh);
     await _storage.delete(_env);

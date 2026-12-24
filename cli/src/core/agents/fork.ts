@@ -8,6 +8,7 @@
  *
  * Moved verbatim out of `runForeground` (the core boundary, step 11: docs/design/2026-10-03-harnessd.md).
  */
+import { randomUUID } from 'node:crypto'
 import { statSync } from 'node:fs'
 import type { BackendSocket } from '../../backendSocket.js'
 import { installedDsh } from '../../dsh/installed.js'
@@ -18,12 +19,15 @@ import type { TurnRecaps } from '../turns/recaps.js'
 import { createAndRegisterPane } from '../../lib/createAgentPane.js'
 import { enginePathOverride } from '../../lib/engineBin.js'
 import { engineInstallRecipe } from '../../lib/engineInstall.js'
-import { buildEngineCommandArgv, buildEngineLaunchArgv, namedAgentArgs, refusePermissionFlagIfUnsupported, supportsNamedAgent } from '../../lib/engineLaunch.js'
+import { buildEngineCommandArgv, buildEngineLaunchArgv, engineLaunchEnv, launchAttempts, namedAgentArgs, refusePermissionFlagIfUnsupported, supportsNamedAgent, typedFirstPrompt } from '../../lib/engineLaunch.js'
 import { forkName, planFork } from '../../lib/forkAgent.js'
 import { buildHarnessSessionLabel } from '../../lib/harnessSessionLabel.js'
 import { projectDisplayName, type registry, type RegisteredSession } from '../../lib/registry.js'
-import type { TmuxBackend } from '../../lib/tmuxBackend.js'
-import { prepareInstructionWrites, scmLaunchEnv } from '../../scm/scmProjects.js'
+import type { TerminalBackend } from '../../lib/terminalBackend.js'
+import { windowsLaunchRefusal } from '../../lib/windows/launch.js'
+import { folderNotAnswering } from '../../lib/workspaceCheck.js'
+import { isWindowsHeldPane, windowsPaneLaunch } from '../../lib/windows/engineStart.js'
+import { prepareInstructionWrites, scmLaunchEnv } from '../../scm/launch.js'
 import type { createLaunchHelpers } from './launch.js'
 import { mergedLaunchEnv } from './launchEnv.js'
 import type { createPaneWatcher } from './newPane.js'
@@ -32,7 +36,10 @@ import type { LaunchAuthority, LaunchPreparation } from '../../lib/launchPrepara
 import type { LaunchOverridesDeps } from '../../lib/launchOverrides.js'
 import type { AgentEngine } from '../../engines/types.js'
 import { nativeHookLocations } from '../../engines/kit/nativeLocations.js'
+import { hooksHeldDetail } from '../../engines/kit/hooksHeldDetail.js'
 import { GUEST_HARNESS_REFUSAL } from '../guestPolicy.js'
+import { OPENCLAW_LOCAL } from '../../engines/openclaw/contract.js'
+import { codeOrLength } from '../../lib/log.js'
 
 type ForkAgent = NonNullable<BackendSocket['onForkAgent']>
 
@@ -40,14 +47,19 @@ export interface ForkAgentDeps {
   native?: (engine: AgentEngine, source: NativeLaunchSource, authority: LaunchAuthority) => Promise<NativeLaunchResult>
   prepareNative?: LaunchOverridesDeps['prepareNative']
   authority?: (agentId: string) => () => boolean
-  tmuxBackend: TmuxBackend | null
+  /** The backend new panes are made on, tmux or the pty host; null when none could be readied. */
+  createBackend: TerminalBackend | null
+  /** What a launch answers when [createBackend] is null: the configured backend's own code (terminalBackend.ts
+   *  `noBackendCode`); `TMUX_UNAVAILABLE`, as before, by default. */
+  noBackendCode?: string
   registry: typeof registry
   mirror: Pick<TurnRecaps, 'isBusy' | 'recentAsks' | 'recent' | 'lastFullText'>
   /** Forks whose session has not reported in yet, to the source session whose recap they inherit (bind.ts). */
   pendingForkInherit: Map<string, string>
   watchNewPane: ReturnType<typeof createPaneWatcher>
   announceSession: (session: RegisteredSession) => void
-  attachDsh: (session: RegisteredSession) => void
+  /** A look at the new agent, for the services that follow agents (core/agentLife.ts `running`). */
+  attach: (session: RegisteredSession) => void
   prepareApiTools: (cwd: string | null | undefined, engine: string) => void
   /** What a restart or a resume relaunches the row with (launch.ts): its own login, model and profile. */
   relaunchOverrides: ReturnType<typeof createLaunchHelpers>['relaunchOverrides']
@@ -58,20 +70,24 @@ export interface ForkAgentDeps {
 
 export function createAgentForker({
   native: inspectNative, prepareNative, authority: captureAuthority,
-  tmuxBackend, registry, mirror, pendingForkInherit, watchNewPane, announceSession, attachDsh, prepareApiTools, relaunchOverrides, gridName, dshLaunch,
+  createBackend, noBackendCode = 'TMUX_UNAVAILABLE', registry, mirror, pendingForkInherit, watchNewPane, announceSession, attach, prepareApiTools, relaunchOverrides, gridName, dshLaunch,
 }: ForkAgentDeps) {
-  const prepare = async ({ agentId, name, prompt }: Parameters<ForkAgent>[0], authority: LaunchAuthority): Promise<LaunchPreparation<Awaited<ReturnType<ForkAgent>>>> => {
+  const prepare = async ({ agentId, name, prompt, creationId }: Parameters<ForkAgent>[0], authority: LaunchAuthority): Promise<LaunchPreparation<Awaited<ReturnType<ForkAgent>>>> => {
     const ownsSource = captureAuthority?.(agentId) ?? (() => true)
     const owner = () => authority.current() && ownsSource()
     const changed = { ok: false, error: 'AGENT_CHANGED', detail: 'The original fork source changed or stopped during preparation.' } as const
     if (!owner()) return changed
-    if (!tmuxBackend) return { ok: false, error: 'TMUX_UNAVAILABLE' }
+    if (!createBackend) return { ok: false, error: noBackendCode }
     const observed = registry.byAgent(agentId)
     if (!observed) return { ok: false, error: 'AGENT_NOT_FOUND' }
     if (observed.guest) return GUEST_HARNESS_REFUSAL
     const source = structuredClone(observed)
     const sourceName = projectDisplayName(source)
     if (!source.cwd) return { ok: false, error: 'CWD_NOT_FOUND', detail: `${sourceName} has no working folder on record.` }
+    // Asked before the synchronous stat: on a share whose computer does not answer, it holds the core.
+    const folderAnswer = await folderNotAnswering(source.cwd)
+    if (!owner()) return changed
+    if (folderAnswer) return folderAnswer
     try {
       if (!statSync(source.cwd).isDirectory()) return { ok: false, error: 'CWD_NOT_FOUND' }
     } catch {
@@ -80,6 +96,8 @@ export function createAgentForker({
     if (source.gridLaunch || source.grid) {
       return { ok: false, error: 'FORK_ON_GRID_UNSUPPORTED', detail: `${sourceName} runs on a grid; forking a grid agent is not supported.` }
     }
+    // A fork would be a second OpenClaw on the source's `--local` folder, which OpenClaw's lock refuses while the source runs.
+    if (source.openclawLocal) return { ok: false, error: 'FORK_UNSUPPORTED', detail: OPENCLAW_LOCAL.noFork }
     if (source.sessionId && mirror.isBusy(source.sessionId)) {
       return { ok: false, error: 'AGENT_BUSY', detail: `${sourceName} is in the middle of a turn. Wait for it to finish, then fork.` }
     }
@@ -129,7 +147,7 @@ export function createAgentForker({
     if (!built.ok) return built
     if (built.overrides.native && prepareNative && !await prepareNative(built.overrides.native, owner,
       { ...built.overrides.env, ...dshEnv }, [...built.overrides.clearEnv, ...harnessEnvToClear(dshEnv)])) {
-      return { ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: 'Waiting to confirm the fork’s final native configuration.' }
+      return { ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: hooksHeldDetail(engine, 'Waiting to confirm the fork’s final native configuration.') }
     }
     if (!current()) return changed
     const dispatchCurrent = () => current() && built.overrides.native?.current() !== false
@@ -139,7 +157,12 @@ export function createAgentForker({
     const forkMajor = built.overrides.native ? built.overrides.native.opencodeMajor : opencode ? await opencode.opencodeMajorVersion() : null
     const extraArgs = [...built.overrides.extraArgs, ...dshArgs, ...(source.agent && supportsNamedAgent(engine, forkMajor) ? namedAgentArgs(engine, source.agent, forkMajor) : [])]
     const firstPrompt = plan.level === 'native' ? (prompt ?? undefined) : plan.firstPrompt
+    // An engine that takes it typed gets it on its row instead, typed once its pane is ready (core/agents/bind.ts).
+    const firstTask = typedFirstPrompt(engine, firstPrompt)
+    // The fork's own id, chosen before its pane, as create chooses one (engineLaunch.ts `agentId`).
+    const forkId = randomUUID()
     const launchOptions = {
+      agentId: forkId,
       ...(built.overrides.native ? { native: built.overrides.native } : {}),
       clearEnv: harnessEnvToClear(dshEnv),
       bypassPermission: source.bypassPermission ?? false,
@@ -156,33 +179,44 @@ export function createAgentForker({
     const forkRefusal = await refusePermissionFlagIfUnsupported(engine, launchOptions, undefined, built.overrides.native)
     if (!dispatchCurrent()) return changed
     if (forkRefusal) {
-      console.warn(`[agent] fork refused · ${engine} · ${forkRefusal.detail}`)
+      console.warn(`[agent] fork refused · ${engine} · ${codeOrLength(forkRefusal.error)}`)
       return { ok: false, ...forkRefusal }
     }
     await prepareInstructionWrites(source.cwd)
     if (!dispatchCurrent()) return changed
     prepareApiTools(source.cwd, engine)
-    const command = buildEngineCommandArgv(engine, launchOptions)
-    const argv = buildEngineLaunchArgv(engine, launchOptions)
+    // Windows refuses a batch-file engine whose arguments cmd.exe would read (lib/windows/launch.ts), before any pane.
+    let command: string[], argv: string[]
+    try {
+      command = buildEngineCommandArgv(engine, launchOptions)
+      argv = buildEngineLaunchArgv(engine, launchOptions)
+    } catch (error) { return windowsLaunchRefusal(error) }
     return { ok: true, dispatch: async () => {
     if (!dispatchCurrent()) return changed
     const result = await createAndRegisterPane({
-      current: dispatchCurrent, ...(built.overrides.native ? { nativeToken: built.overrides.native.token } : {}),
-      tmuxBackend,
+      current: dispatchCurrent, agentId: forkId, ...(built.overrides.native ? { nativeToken: built.overrides.native.token } : {}),
+      tmuxBackend: createBackend,
       registry,
       engine,
       cwd: source.cwd,
       sessionLabel: label,
-      argv,
+      argv: launchAttempts(argv, () => buildEngineLaunchArgv(engine, launchOptions)),
+      // Windows: the workspace to start in and the shell the pane becomes after the engine (lib/windows/engineStart.ts).
+      paneLaunch: windowsPaneLaunch(engine, { ...launchOptions, held: isWindowsHeldPane(argv) }),
       // The SCM's environment last, after the harness context's, as at create and relaunch.
-      env: mergedLaunchEnv(mergedLaunchEnv(Object.keys(built.overrides.env).length ? built.overrides.env : undefined, dshEnv),
-        mergedLaunchEnv(scmLaunchEnv(source.scmLaunch), built.overrides.native?.environment)),
+      // Windows: the variables the argv's `/usr/bin/env` prefix carries elsewhere, last (engineLaunchEnv).
+      env: mergedLaunchEnv(mergedLaunchEnv(mergedLaunchEnv(Object.keys(built.overrides.env).length ? built.overrides.env : undefined, dshEnv),
+        mergedLaunchEnv(scmLaunchEnv(source.scmLaunch), built.overrides.native?.environment)), engineLaunchEnv(engine, built.overrides.native)),
       grid: null,
       gridLaunchRecord: null,
       // Same folder as the source, so the same workspace binding.
       scmLaunchRecord: source.scmLaunch ?? null,
       codexHome: engine === 'codex' && built.overrides.native
         ? nativeHookLocations(built.overrides.native.environment).CODEX_HOME : source.codexHome ?? null,
+      // Its account, as its source's restart keeps it: on the row, or a restart of the fork runs on the default account.
+      claudeHome: source.claudeHome ?? null,
+      // The flags it launched with (relaunchOverrides), so its effort is read as launched and its restart passes them again.
+      ...(source.launchModel ? { launchModel: source.launchModel } : {}),
       dshRuntime: source.dsh ? label : null,
       dsh: source.dsh ?? null,
       agent: source.agent ?? null,
@@ -195,6 +229,9 @@ export function createAgentForker({
         agentId: source.agentId, name: sourceName,
         ...(source.sessionId ? { sessionId: source.sessionId, ...(source.transcriptPath ? { transcriptPath: source.transcriptPath } : {}) } : {}),
       },
+      ...(firstTask ? { firstTask } : {}),
+      // The receipt the fork was asked under, so a launch the native guard holds is recovered from it.
+      ...(creationId ? { creationId } : {}),
     })
     if (!result.ok) return { ok: false, error: result.error, detail: result.detail }
     const { spawned, pending } = result
@@ -202,7 +239,7 @@ export function createAgentForker({
     // the source's transcript: memory in both places, not one. Settled when the engine names its session.
     if (source.sessionId) pendingForkInherit.set(pending.agentId, source.sessionId)
     announceSession(pending)
-    if (pending.dsh) attachDsh(pending)
+    attach(pending)
     void watchNewPane(engine, pending, spawned, command, installIfMissing)
     console.log(`[agent] fork pane open · ${engine} · ${plan.level} · ${source.agentId} → ${pending.agentId}`)
     return { ok: true, session: pending, level: plan.level }

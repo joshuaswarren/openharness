@@ -235,6 +235,103 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     app.dispose();
   });
+
+  testWidgets('a dialog\'s Needs your input box has no empty body (#5479)', (
+    tester,
+  ) async {
+    final app = createApp();
+    await seedPreviews(app);
+    // The question goes; an engine's own dialog takes its place. An older
+    // daemon sends its kind alone, so the body reads Needs you (#5694).
+    await app.handleEventForTest('m', {
+      'type': 'commander_question_close',
+      'payload': {'agentId': 'a2', 'sessionId': 'session-a2', 'requestId': 'q'},
+    });
+    await app.handleEventForTest('m', {
+      'type': 'commander_question',
+      'payload': {
+        'agentId': 'a2',
+        'sessionId': 'session-a2',
+        'requestId': 'd_x',
+        'questions': <dynamic>[],
+        'dialog': 'account',
+      },
+    });
+    app.adoptSessionForTest(terminal('a69', []));
+    await mount(tester, app);
+    await openHarnessPicker(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('swarm-search-input')),
+      'Workspace sync',
+    );
+    await tester.pump();
+    Finder inPreview(Finder matching) => find.descendant(
+      of: find.byKey(const ValueKey('swarm-search-preview')),
+      matching: matching,
+    );
+    final emptyBody = inPreview(
+      find.byWidgetPredicate(
+        (widget) => widget is Text && widget.data?.trim() == '',
+      ),
+    );
+    expect(find.text('Needs your input'), findsOneWidget);
+    expect(emptyBody, findsNothing);
+    // Its project's preview lists the agent in short, with no empty excerpt.
+    await tester.enterText(
+      find.byKey(const ValueKey('swarm-search-input')),
+      '#workbench',
+    );
+    await tester.pump();
+    expect(inPreview(find.text('2 harnesses')), findsOneWidget);
+    expect(emptyBody, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+    app.dispose();
+  });
+
+  testWidgets('a dialog\'s Needs your input box reads its line (#5694)', (
+    tester,
+  ) async {
+    final app = createApp();
+    await seedPreviews(app);
+    await app.handleEventForTest('m', {
+      'type': 'commander_question_close',
+      'payload': {'agentId': 'a2', 'sessionId': 'session-a2', 'requestId': 'q'},
+    });
+    await app.handleEventForTest('m', {
+      'type': 'commander_question',
+      'payload': {
+        'agentId': 'a2',
+        'sessionId': 'session-a2',
+        'requestId': 'd_x',
+        'questions': <dynamic>[],
+        'dialog': 'trust',
+        'line': 'Trust this folder?',
+      },
+    });
+    app.adoptSessionForTest(terminal('a69', []));
+    await mount(tester, app);
+    await openHarnessPicker(tester);
+    Finder inPreview(Finder matching) => find.descendant(
+      of: find.byKey(const ValueKey('swarm-search-preview')),
+      matching: matching,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('swarm-search-input')),
+      'Workspace sync',
+    );
+    await tester.pump();
+    expect(inPreview(find.text('Needs your input')), findsOneWidget);
+    expect(inPreview(find.text('Trust this folder?')), findsOneWidget);
+    // Its project's preview gives the agent the same words as its excerpt.
+    await tester.enterText(
+      find.byKey(const ValueKey('swarm-search-input')),
+      '#workbench',
+    );
+    await tester.pump();
+    expect(inPreview(find.text('Trust this folder?')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    app.dispose();
+  });
   for (final mapping in ['fallback', 'default', 'remapped']) {
     testWidgets('fzf paging moves the result list ($mapping)', (tester) async {
       final app = createApp();

@@ -2,7 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:dio/dio.dart';
-import 'package:harness/agent_messages/tab_settings.dart';
 import 'package:harness/api/api_client.dart';
 import 'package:harness/auth/auth_session.dart';
 import 'package:harness/core/config.dart';
@@ -107,73 +106,6 @@ void main() {
       }
     },
   );
-
-  test('setAgentMessageTab PATCHes only what is given, and a refusal is an ApiException', () async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    var status = 200;
-    final seen = <(String, String, String?, Object?)>[];
-    final subscription = server.listen((request) async {
-      seen.add((
-        request.method,
-        request.uri.path,
-        request.headers.value('x-adapter-local'),
-        jsonDecode(await utf8.decoder.bind(request).join()),
-      ));
-      request.response
-        ..statusCode = status
-        ..headers.contentType = ContentType.json
-        ..write(
-          jsonEncode(
-            status == 200
-                ? {
-                    'success': true,
-                    'data': {'tabId': 't 1', 'enabled': false, 'leader': null, 'revision': 2},
-                  }
-                : {
-                    'success': false,
-                    'error': {'message': 'Choose a harness in this tab.'},
-                  },
-          ),
-        );
-      await request.response.close();
-    });
-    try {
-      final api = ApiClient(
-        config: AppConfig(
-          apiBaseUrl: 'http://unused.invalid',
-          localCliBaseUrl: 'http://127.0.0.1:${server.port}',
-        ),
-        session: AuthSession(),
-      );
-      final answer = await api.setAgentMessageTab(
-        't 1',
-        leader: const AgentMessageLeader('m', 'a'),
-      );
-      expect(answer['revision'], 2);
-      expect(seen.last.$1, 'PATCH');
-      expect(seen.last.$2, '/api/agent-messages/tabs/t%201');
-      expect(seen.last.$3, '1');
-      expect(seen.last.$4, {
-        'leader': {'machineId': 'm', 'agentId': 'a'},
-      });
-      await api.setAgentMessageTab('t 1', clearLeader: true);
-      expect(seen.last.$4, {'leader': null});
-      await api.setAgentMessageTab('t 1', enabled: true);
-      expect(seen.last.$4, {'enabled': true});
-      status = 400;
-      await expectLater(
-        api.setAgentMessageTab('t 1', leader: const AgentMessageLeader('m', 'z')),
-        throwsA(
-          isA<ApiException>()
-              .having((e) => e.status, 'status', 400)
-              .having((e) => e.message, 'message', 'Choose a harness in this tab.'),
-        ),
-      );
-    } finally {
-      await subscription.cancel();
-      await server.close(force: true);
-    }
-  });
 
   test(
     'Agent Messages: 404 is a daemon without them, 401 and 503 are a moment',
@@ -382,12 +314,14 @@ void main() {
       await request.response.close();
     });
     try {
+      var now = DateTime(2026, 10, 28, 12);
       final api = ApiClient(
         config: AppConfig(
           apiBaseUrl: 'http://unused.invalid',
           localCliBaseUrl: 'http://127.0.0.1:${server.port}',
         ),
         session: AuthSession(),
+        clock: () => now,
       );
       final first = await api.machines();
       expect(first.map((m) => m.machineId), ['owned', 'shared']);
@@ -400,18 +334,70 @@ void main() {
         shared.copyWith(name: 'Updated').sharedHarnesses.single.id,
         'grant',
       );
+      // An outage keeps the grants last read, and is not a stale list that recovery reads again.
+      api.sharesChanged();
       shareStatus = 503;
       expect((await api.machines()).last.machineId, 'shared');
-      expect(api.lastMachinesStale, isTrue);
+      expect(api.lastMachinesStale, isFalse);
+      // Taken back: read once the wait after the outage is over.
+      now = now.add(ApiClient.sharesRetryDelays.first);
       shareStatus = 200;
       shares = [];
       expect((await api.machines()).map((m) => m.machineId), ['owned']);
       expect(api.lastMachinesStale, isFalse);
+      api.sharesChanged();
       shareStatus = 404;
       expect((await api.machines()).single.machineId, 'owned');
       expect(api.lastMachinesStale, isFalse);
+      api.sharesChanged();
       shareStatus = 401;
       await expectLater(api.machines(), throwsA(isA<ApiException>()));
+    } finally {
+      await server.close(force: true);
+    }
+  });
+
+  test('shares are read again after 15 minutes, not 5, unless a push says they changed', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var sharesReads = 0;
+    server.listen((request) async {
+      if (request.uri.path == '/api/harness-shares') sharesReads++;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(
+        jsonEncode({
+          'success': true,
+          'data': {'machines': []},
+        }),
+      );
+      await request.response.close();
+    });
+    try {
+      final t0 = DateTime(2026, 12, 14, 12);
+      var now = t0;
+      final api = ApiClient(
+        config: AppConfig(
+          apiBaseUrl: 'http://unused.invalid',
+          localCliBaseUrl: 'http://127.0.0.1:${server.port}',
+        ),
+        session: AuthSession(),
+        clock: () => now,
+      );
+      await api.machines();
+      expect(sharesReads, 1);
+      now = t0.add(const Duration(minutes: 5));
+      await api.machines();
+      expect(sharesReads, 1);
+      now = t0.add(const Duration(minutes: 14, seconds: 59));
+      await api.machines();
+      expect(sharesReads, 1);
+      now = t0.add(const Duration(minutes: 15));
+      await api.machines();
+      expect(sharesReads, 2);
+      // A push that the shares changed reads them at the next machine read, whatever the interval.
+      api.sharesChanged();
+      now = t0.add(const Duration(minutes: 16));
+      await api.machines();
+      expect(sharesReads, 3);
     } finally {
       await server.close(force: true);
     }

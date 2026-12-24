@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { prisma } from '../lib/prisma.js'
+import { prisma, prismaSecondary } from '../lib/prisma.js'
 import { parseAutonomousEnvironment } from '../lib/autonomousEnvironment.js'
 import { communityStarterAuthor, communityStarters } from '../lib/communityAccess.js'
 import { feedPage, feedSorts, feedStats } from '../lib/communityFeed.js'
@@ -165,7 +165,8 @@ async function origin(forkedFrom: string | null, autonomousEnv: string) {
 }
 
 export async function communityRoutes(app: FastifyInstance): Promise<void> {
-  app.addHook('onSend', async (_req, reply) => { reply.header('Cache-Control', 'no-store') })
+  // Synchronous, as every header-only hook (middlewares/securityHeaders.ts).
+  app.addHook('onSend', (_req, reply, payload, done) => { reply.header('Cache-Control', 'no-store'); done(null, payload) })
   // A gzipped body unpacks to at most what a raw one may carry (the snapshot and its envelope).
   acceptGzipJson(app, 6_100_000)
 
@@ -195,12 +196,13 @@ export async function communityRoutes(app: FastifyInstance): Promise<void> {
     // the reader follows Harness, and on a creator's page only on Harness's.
     const followed = new Set(follows.map(row => row.authorId))
     const starters = mine === 'true' || forkedFrom || (following === 'true' && !followed.has(communityStarterAuthor)) || (author && author !== communityStarterAuthor) ? [] : [...communityStarters]
-    const { page, order, nextCursor } = await feedPage(where, autonomousEnv, sort, starters, cursor)
+    // A search matches text anywhere in the publications, which no index bounds: read on the secondaries (task #2970).
+    const { page, order, nextCursor } = await feedPage(where, autonomousEnv, sort, starters, cursor, q ? prismaSecondary : prisma)
     const ids = [...page.map(row => row.id), ...communityStarters]
     const [stats, covered] = await Promise.all([
       feedStats(ids, autonomousEnv, req.user?.sub),
       // Which have a cover, without reading one: a page of them is megabytes of base64.
-      prisma.communityHarness.findMany({ where: { id: { in: page.map(row => row.id) }, cover: { isSet: true, not: null } }, select: { id: true } }),
+      page.length ? prisma.communityHarness.findMany({ where: { id: { in: page.map(row => row.id) }, cover: { isSet: true, not: null } }, select: { id: true } }) : [],
     ])
     const withCover = new Set(covered.map(row => row.id))
     sendSuccess(reply, { harnesses: page.map(row => withCoverPath({ ...row, cover: withCover.has(row.id) ? 'set' : null })), ...(order ? { order } : {}), stats, signedIn: !!req.user, nextCursor, following: [...followed] })
@@ -232,8 +234,11 @@ export async function communityRoutes(app: FastifyInstance): Promise<void> {
 
   // Read by an <img>, which sends no environment header: a publication id is a UUID, unique across both.
   app.get<{ Params: z.infer<typeof params> }>('/api/community/harnesses/:id/cover', { preHandler: validateParams(params) }, async (req, reply) => {
-    const post = await prisma.communityHarness.findFirst({ where: { id: req.params.id, deletedAt: null }, select: { cover: true } })
-    const image = post?.cover ? coverImage(post.cover) : null
+    const post = await prisma.communityHarness.findFirst({ where: { id: req.params.id, deletedAt: null }, select: { cover: true, autonomousEnv: true, authorId: true } })
+    // A harness reports hid is hidden here too, as on its page (#1026: a hidden cover was still served); its author still
+    // has it. The hidden row is the publication's own environment's, since an <img> names none.
+    const hidden = post && post.authorId !== req.user?.sub && await isHiddenFrom(post.autonomousEnv, 'harness', req.params.id)
+    const image = post?.cover && !hidden ? coverImage(post.cover) : null
     if (!image) return sendError(reply, 'This cover is unavailable.', 'NOT_FOUND', 404)
     reply.header('Content-Type', image.type).header('X-Content-Type-Options', 'nosniff').send(image.bytes)
   })

@@ -114,6 +114,9 @@ beforeAll(async () => {
   fixtureClock.root = root
   vi.useFakeTimers({ toFake: ['Date'], now: fixtureClock.now })
   for (const name of VARS) saved[name] = process.env[name]
+  // The engine lookup reads PATH: never the worker's, whose folders decide what engineBin.ts covers (#4983). Nothing
+  // here runs a program by name (the process evidence is a fixture). afterAll unstubs it.
+  vi.stubEnv('PATH', '')
   process.env.ADAPTER_DATA_DIR = join(root, 'data')
   process.env.CLAUDE_PROJECTS_DIR = join(root, 'claude', 'projects')
   process.env.CODEX_HOME = join(root, 'codex')
@@ -166,6 +169,7 @@ beforeAll(async () => {
 
 afterAll(() => {
   vi.useRealTimers()
+  vi.unstubAllEnvs()
   for (const name of VARS) {
     if (saved[name] === undefined) delete process.env[name]
     else process.env[name] = saved[name]
@@ -274,7 +278,7 @@ function transcriptCases(): Record<string, unknown> {
   for (const name of ['claudeMoved', 'codexMoved']) {
     cases[`not moved · ${name}`] = [valid('claude', paths[name]!), valid('codex', paths[name]!)]
   }
-  cases['keeps a file'] = Object.fromEntries((['claude', 'codex', 'cursor', 'pi', 'opencode', 'kilo', 'hermes', 'devin', 'terminal'] as const)
+  cases['keeps a file'] = Object.fromEntries((['claude', 'codex', 'cursor', 'pi', 'opencode', 'kilo', 'hermes', 'devin', 'openclaw', 'terminal'] as const)
     .map((engine) => [engine, m.registry.engineKeepsTranscriptFile(engine)]))
   return cases
 }
@@ -344,6 +348,9 @@ async function findCases(): Promise<Record<string, unknown>> {
   write(join(root, 'claude', 'sessions', '109.json'), '{not json')
   const local = Date.parse(procStart)
   const utcMs = Date.parse(utc)
+  // Claude Code on Windows: no `procStart`, the start as a decimal FILETIME (100 ns ticks since 1601) in `procStartFt`.
+  record('claude', 111, { procStart: undefined, procStartFt: String((BigInt(utcMs) + 11_644_473_600_000n) * 10_000n) })
+  record('claude', 112, { procStart: undefined, procStartFt: '12x' })
   for (const moved of [false, true]) {
     if (moved) adoptMoved(); else forgetMoved()
     for (const [pid, cwd, startedAt, name] of [
@@ -352,6 +359,7 @@ async function findCases(): Promise<Record<string, unknown>> {
       [104, work('a'), local, 'another folder'], [105, work('a'), local, 'no id'], [106, work('a'), local, 'no transcript'], [107, work('a'), local, 'no start'],
       [108, work('c'), local, 'moved home'], [109, work('a'), local, 'unreadable'], [110, work('a'), local, 'no record'], [-1, work('a'), local, 'bad pid'],
       [101, work('a'), Number.NaN, 'bad start'],
+      [111, work('a'), utcMs, 'filetime start'], [111, work('a'), utcMs + 1, 'filetime, another start'], [112, work('a'), utcMs, 'filetime, bad value'],
     ] as const) {
       cases[`process record · ${moved ? 'moved homes' : 'default homes'} · ${name}`] = await attempt(() => s.processSessionOf('claude', pid, cwd, startedAt))
     }
@@ -541,6 +549,7 @@ async function registryCases(): Promise<Record<string, unknown>> {
         chmodSync(file, 0o644)
         logs.length = 0
         m.registry.registry.load()
+        await m.registry.registry.flush()
         const persisted = JSON.parse(readFileSync(file, 'utf8')) as Array<Record<string, unknown>>
         cases[`${moved ? 'moved homes' : 'default homes'} · ${name}`] = norm({
           loaded: m.registry.registry.list().map(project),
@@ -652,11 +661,12 @@ describe('core finds sessions where it did before Claude Code and Codex declared
           }
           // Safety correction: an existing unusable process record is not proof of absence. Keep
           // the former artifact intact, assert its exact old answer, and name every changed case.
+          // A valid record naming a conversation with no transcript yet is a process before its
+          // first prompt: its former answer, no session, is right again (and no folder scan follows).
           const held = new Map<string, string>(['default homes', 'moved homes'].flatMap(home => [
             ...['no id', 'no start', 'unreadable'].map(name => [
               `process record · ${home} · ${name}`, 'the process record is incomplete or invalid',
             ] as const),
-            [`process record · ${home} · no transcript`, 'the process names a conversation whose transcript is unavailable'] as const,
             [`process record · ${home} · another folder`, 'the current process record names a different working directory'] as const,
           ]))
           const descriptorCorrections = new Map<string, { before: unknown; reason: string }>([

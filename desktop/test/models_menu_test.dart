@@ -10,15 +10,15 @@ import 'package:harness/core/dsh_catalog.dart';
 import 'package:harness/widgets/agent_picker.dart';
 import 'package:harness/core/config.dart';
 import 'package:harness/auth/auth_session.dart';
+import 'package:harness/auth/cli_login.dart';
 import 'package:harness/screens/swarm_screen.dart';
 import 'package:harness/state/app_state.dart';
 import 'package:harness/state/harness_placement.dart';
 import 'package:harness/state/new_harness.dart';
 import 'package:harness/state/swarm_catalog.dart';
 import 'package:harness/usage/models_menu_controller.dart';
+import 'package:harness/usage/remote_usage.dart';
 import 'package:harness/usage/usage_accounts.dart';
-import 'package:harness/usage/usage_controller.dart';
-import 'package:harness/usage/usage_source.dart';
 import 'package:harness/usage/usage_window.dart';
 import 'package:harness/widgets/new_harness_form.dart';
 
@@ -109,18 +109,41 @@ _GridApp _gridApp({
   return app;
 }
 
-class _Source implements UsageSource {
-  _Source(this.provider, this.answer);
+class _NoopLogin extends CliLogin {
+  int logoutCalls = 0;
   @override
-  final UsageProvider provider;
-  Future<ProviderUsage> Function() answer;
-  int calls = 0;
-  @override
-  Future<ProviderUsage> read() {
-    calls++;
-    return answer();
+  Future<void> logout() async {
+    logoutCalls++;
   }
 }
+
+/// This computer's daemon, answering `usage_read` with [answer]'s reading.
+class _Local {
+  _Local(this.answer);
+  Future<ProviderUsage> Function() answer;
+  int calls = 0;
+  Future<MachineUsageRead> read(String _) async {
+    calls++;
+    return _answered(
+      MachineUsage(
+        machineName: 'This Mac',
+        isLocal: true,
+        readings: [await answer()],
+      ),
+    );
+  }
+}
+
+MachineUsageRead _answered(MachineUsage usage) =>
+    MachineUsageRead(MachineUsageOutcome.answered, usage);
+
+/// A menu over this computer alone, whose daemon is [local].
+ModelsMenuController _localMenu(_Local local, DateTime Function() now) =>
+    ModelsMenuController(
+      machines: () => const ['local'],
+      readMachine: local.read,
+      now: now,
+    );
 
 void main() {
   final instant = DateTime.utc(2026, 9, 13, 12);
@@ -146,32 +169,42 @@ void main() {
   test(
     'remaining means the limiting window, with account deduplication',
     () async {
-      final source = _Source(UsageProvider.claude, () async => reading());
-      final usage = UsageController(
-        sources: [source],
-        autoStart: false,
-        remote: () async => [
-          MachineUsage(machineName: 'Shared Mac', readings: [reading()]),
-          MachineUsage(
-            machineName: 'Other Mac',
-            readings: [
-              reading(
-                account: '1122334455667788',
-                email: 'work@example.com',
-                session: 50,
-              ),
-            ],
-          ),
-        ],
+      final machines = {
+        'local': MachineUsage(
+          machineName: 'This Mac',
+          isLocal: true,
+          readings: [reading()],
+        ),
+        'shared': MachineUsage(
+          machineName: 'Shared Mac',
+          readings: [reading()],
+        ),
+        'other': MachineUsage(
+          machineName: 'Other Mac',
+          readings: [
+            reading(
+              account: '1122334455667788',
+              email: 'work@example.com',
+              session: 50,
+            ),
+          ],
+        ),
+      };
+      final menu = ModelsMenuController(
+        machines: () => machines.keys,
+        readMachine: (id) async => _answered(machines[id]!),
+        now: () => instant,
       );
-      final menu = ModelsMenuController(usage: usage, now: () => instant);
-      addTearDown(usage.dispose);
       addTearDown(menu.dispose);
       await menu.refresh();
       expect(menu.rows, hasLength(2));
       expect(menu.rows.first['title'], 'Anthropic');
       expect(menu.rows.first['status'], '15% remaining');
       expect(menu.rows.first['details'], contains('Weekly — 70% remaining'));
+      // The same for the status bar, which says what is used.
+      expect(menu.rows.first['usedPercent'], 85);
+      expect(menu.rows.first['usedDetails'], contains('Weekly — 30% used'));
+      expect('${menu.rows.first['usedDetails']}', isNot(contains('remaining')));
       expect(menu.rows.first['account'], 'dev@example.com');
       expect(menu.rows.first['machines'], ['Shared Mac']);
       expect(menu.rows.first['accountKey'], 'aabbccddeeff0011');
@@ -186,42 +219,127 @@ void main() {
   );
 
   test(
-    'no startup work; opening coalesces and caches requests for a minute',
+    'no startup work; opening joins the read under way and reads at most once '
+    'a minute',
     () async {
       var now = instant;
       var answer = Completer<ProviderUsage>();
-      final source = _Source(UsageProvider.claude, () => answer.future);
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => now);
-      addTearDown(usage.dispose);
+      final local = _Local(() => answer.future);
+      final menu = _localMenu(local, () => now);
       addTearDown(menu.dispose);
-      expect(source.calls, 0);
+      expect(local.calls, 0);
       final first = menu.refresh();
-      expect(menu.refresh(), same(first));
-      expect(source.calls, 1);
+      final joined = menu.refresh();
+      expect(local.calls, 1);
       answer.complete(reading());
-      await first;
+      await Future.wait([first, joined]);
       await menu.refresh();
-      expect(source.calls, 1);
+      expect(local.calls, 1);
       now = now.add(const Duration(minutes: 1));
       answer = Completer<ProviderUsage>();
       final second = menu.refresh();
-      expect(source.calls, 2);
+      expect(local.calls, 2);
       answer.complete(reading());
       await second;
     },
   );
 
+  group('sign-out', () {
+    MachineUsageRead otherAccount() => _answered(
+      MachineUsage(
+        machineName: 'Other Mac',
+        readings: [
+          reading(account: '1122334455667788', email: 'work@example.com'),
+        ],
+      ),
+    );
+
+    test("sign-out forgets every machine's rows", () async {
+      final local = _Local(() async => reading());
+      final menu = ModelsMenuController(
+        machines: () => const ['local', 'other'],
+        readMachine: (id) async =>
+            id == 'local' ? await local.read(id) : otherAccount(),
+        now: () => instant,
+      );
+      addTearDown(menu.dispose);
+      await menu.refresh();
+      expect(menu.rows, hasLength(2));
+
+      menu.reset();
+
+      expect(menu.rows, isEmpty);
+    });
+
+    test('a read the old account started lands nowhere, and the next '
+        'account reads at once', () async {
+      final answers = <Completer<MachineUsageRead>>[];
+      final menu = ModelsMenuController(
+        machines: () => const ['other'],
+        readMachine: (_) {
+          answers.add(Completer());
+          return answers.last.future;
+        },
+        now: () => instant,
+      );
+      addTearDown(menu.dispose);
+      final asked = menu.refresh();
+
+      menu.reset();
+      final next = menu.refresh();
+      expect(answers, hasLength(2), reason: "not a minute after the old one");
+      answers.first.complete(otherAccount());
+      await asked;
+      expect(menu.rows, isEmpty);
+
+      answers.last.complete(
+        _answered(
+          MachineUsage(
+            machineName: 'Studio',
+            readings: [reading(account: '99aa', email: 'b@example.com')],
+          ),
+        ),
+      );
+      await next;
+      expect(menu.rows.single['account'], 'b@example.com');
+      expect(menu.rows.single['status'], '15% remaining');
+    });
+
+    for (final expires in [false, true]) {
+      test('${expires ? 'expiry' : 'sign-out'} resets the window\'s Models '
+          'menu', () async {
+        // Never the real CLI: its logout would sign this computer out.
+        final login = _NoopLogin();
+        final app = AppNotifier(
+          config: AppConfig.dev,
+          authSession: AuthSession(),
+          configStore: null,
+          cliLogin: login,
+        );
+        addTearDown(app.dispose);
+        final menu = app.modelsMenu;
+        var told = 0;
+        menu.addListener(() => told++);
+        if (expires) {
+          app.expireSessionForTest('Session expired.');
+        } else {
+          await app.logout();
+        }
+        expect(login.logoutCalls, expires ? 0 : 1);
+        expect(told, greaterThan(0));
+        expect(app.modelsMenu, same(menu), reason: 'pickers keep listening');
+        expect(menu.rows, isEmpty);
+      });
+    }
+  });
+
   test(
     'readings without email do not expose their internal account key',
     () async {
-      final source = _Source(
-        UsageProvider.claude,
-        () async => reading(email: null),
+      final menu = _localMenu(
+        _Local(() async => reading(email: null)),
+        () => instant,
       );
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => instant);
-      addTearDown(usage.dispose);
       addTearDown(menu.dispose);
       await menu.refresh();
       expect(menu.rows.single['title'], 'Anthropic');
@@ -238,10 +356,7 @@ void main() {
         status: UsageStatus.signedOut,
       );
       var now = instant;
-      final source = _Source(UsageProvider.claude, () async => value);
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => now);
-      addTearDown(usage.dispose);
+      final menu = _localMenu(_Local(() async => value), () => now);
       addTearDown(menu.dispose);
       await menu.refresh();
       expect(menu.rows.single['status'], 'Not signed in');
@@ -264,10 +379,7 @@ void main() {
     () async {
       var now = instant;
       var answer = Completer<ProviderUsage>();
-      final source = _Source(UsageProvider.claude, () => answer.future);
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => now);
-      addTearDown(usage.dispose);
+      final menu = _localMenu(_Local(() => answer.future), () => now);
       addTearDown(menu.dispose);
       final first = menu.refresh();
       answer.complete(reading());
@@ -280,6 +392,7 @@ void main() {
       final second = menu.refresh();
       expect(menu.rows.single['status'], 'Checking usage…');
       expect(menu.rows.single['remainingPercent'], isNull);
+      expect(menu.rows.single['usedPercent'], isNull);
       answer.complete(reading(fetched: now));
       await second;
       expect(menu.rows.single['status'], '15% remaining');
@@ -290,10 +403,7 @@ void main() {
     'a cached figure stays for up to an hour and says how old it is',
     () async {
       var now = instant;
-      final source = _Source(UsageProvider.claude, () async => reading());
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => now);
-      addTearDown(usage.dispose);
+      final menu = _localMenu(_Local(() async => reading()), () => now);
       addTearDown(menu.dispose);
       await menu.refresh();
       now = now.add(const Duration(minutes: 30));
@@ -303,51 +413,43 @@ void main() {
   );
 
   test('a failed read keeps the last good figure', () async {
+    var now = instant;
     var fail = false;
-    final source = _Source(
-      UsageProvider.claude,
-      () async => fail
-          ? const ProviderUsage(
-              provider: UsageProvider.claude,
-              status: UsageStatus.failed,
-            )
-          : reading(),
+    final local = _Local(
+      () async => fail ? throw StateError('unreachable') : reading(),
     );
-    final usage = UsageController(sources: [source], autoStart: false);
-    final menu = ModelsMenuController(usage: usage, now: () => instant);
-    addTearDown(usage.dispose);
+    final menu = _localMenu(local, () => now);
     addTearDown(menu.dispose);
-    await usage.refresh();
+    await menu.refresh();
     fail = true;
-    await usage.refresh();
-    expect(source.calls, 2);
+    now = now.add(const Duration(minutes: 1));
+    await menu.refresh();
+    expect(local.calls, 2);
     expect(menu.rows.single['status'], '15% remaining');
   });
 
   test(
     'a positive fraction of remaining usage is not rounded to zero',
     () async {
-      final source = _Source(
-        UsageProvider.claude,
-        () async => reading(session: 99.6),
+      final menu = _localMenu(
+        _Local(() async => reading(session: 99.6)),
+        () => instant,
       );
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => instant);
-      addTearDown(usage.dispose);
       addTearDown(menu.dispose);
       await menu.refresh();
       expect(menu.rows.single['status'], '<1% remaining');
+      expect(
+        menu.rows.single['usedDetails'],
+        contains(startsWith('Session — 99% used')),
+      );
     },
   );
 
   test(
-    'source errors and a late response after disposal are contained',
+    'read errors and a late response after disposal are contained',
     () async {
       final answer = Completer<ProviderUsage>();
-      final source = _Source(UsageProvider.codex, () => answer.future);
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage, now: () => instant);
-      addTearDown(usage.dispose);
+      final menu = _localMenu(_Local(() => answer.future), () => instant);
       var notifications = 0;
       menu.addListener(() => notifications++);
       final request = menu.refresh();
@@ -370,15 +472,22 @@ void main() {
         return true;
       });
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
-      final source = _Source(
-        UsageProvider.codex,
+      final local = _Local(
         () async => const ProviderUsage(
           provider: UsageProvider.codex,
           status: UsageStatus.signedOut,
         ),
       );
-      final usage = UsageController(sources: [source], autoStart: false);
-      final menu = ModelsMenuController(usage: usage);
+      final reads = <String, int>{};
+      final menu = ModelsMenuController(
+        machines: () => const ['local', 'm1', 'm2'],
+        readMachine: (id) async {
+          reads[id] = (reads[id] ?? 0) + 1;
+          return id == 'local'
+              ? local.read(id)
+              : const MachineUsageRead(MachineUsageOutcome.empty);
+        },
+      );
       final app = createApp();
       final original = app.activeSwarmId;
       final projects = SwarmProjectStore();
@@ -392,7 +501,7 @@ void main() {
           ),
         ),
       );
-      expect(source.calls, 0);
+      expect(reads, isEmpty);
       final reply = Completer<void>();
       messenger.handlePlatformMessage(
         channel.name,
@@ -403,7 +512,11 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(reply.isCompleted, isTrue);
-      expect(source.calls, 1);
+      expect(reads, {
+        'local': 1,
+        'm1': 1,
+        'm2': 1,
+      }, reason: 'one read per listed machine on open');
       expect(app.activeSwarmId, original);
       expect(resourceScope(':'), findsOneWidget);
       expect(find.text('OpenAI'), findsWidgets);
@@ -414,10 +527,9 @@ void main() {
       expect(resourceScope(':'), findsNothing);
       expect(app.activeSwarmId, original);
       await tester.pumpWidget(const SizedBox());
-      expect(source.calls, 1);
+      expect(reads, {'local': 1, 'm1': 1, 'm2': 1});
       expect(messages.where((c) => c.method == 'modelsState'), isEmpty);
       menu.dispose();
-      usage.dispose();
       app.dispose();
       projects.dispose();
     },

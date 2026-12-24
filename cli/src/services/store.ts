@@ -15,6 +15,7 @@ import { ensureBundledCoreHarnesses } from '../dsh/builtins.js'
 import { refreshDshRegistry } from '../dsh/catalog.js'
 import { removeDsh } from '../dsh/install.js'
 import { mutateDsh } from '../dsh/service.js'
+import { setupAgain } from '../dsh/setupAgain.js'
 import { dshInstallReply, dshInstallRequest, dshInstallStatus, dshListRows, dshRemoveId, dshRemoveReply } from '../dsh/wire.js'
 
 /** The requests the store answers for the apps, declared in core/api.ts for the core to route. */
@@ -22,13 +23,14 @@ export { STORE_REQUESTS } from '../core/api.js'
 
 export interface StoreDeps {
   prepare: typeof ensureBundledCoreHarnesses
+  setupAgain: typeof setupAgain
   refresh: typeof refreshDshRegistry
   remove: typeof removeDsh
   mutate: typeof mutateDsh
   rows: typeof dshListRows
 }
 
-const DEFAULTS: StoreDeps = { prepare: ensureBundledCoreHarnesses, refresh: refreshDshRegistry, remove: removeDsh, mutate: mutateDsh, rows: dshListRows }
+const DEFAULTS: StoreDeps = { prepare: ensureBundledCoreHarnesses, setupAgain, refresh: refreshDshRegistry, remove: removeDsh, mutate: mutateDsh, rows: dshListRows }
 
 const internal = (error: unknown): Record<string, unknown> =>
   ({ error: 'INTERNAL', detail: error instanceof Error ? error.message : String(error) })
@@ -36,6 +38,10 @@ const internal = (error: unknown): Record<string, unknown> =>
 export function startStore(core: CoreApi, deps: StoreDeps = DEFAULTS): ServiceRequests {
   // Release-owned harnesses follow this build; setup belongs to the Store in either process mode.
   deps.prepare()
+  // After Harness's folder moved, each harness's setup runs again at its new folder, once the built-ins are in place.
+  // It takes minutes, and no request waits for it. Said by its code: what was thrown names a path in the person's home.
+  void deps.setupAgain().catch((error: unknown) => console.warn(`[dsh] setting harnesses up again stopped · ${
+    (error as NodeJS.ErrnoException | null)?.code ?? (error instanceof Error ? error.name : 'unknown')}`))
   return {
     dsh_list: () => deps.refresh().then((catalog) => ({ dsh: deps.rows(undefined, catalog) }), internal),
     // The clone under ~/.harness/dsh goes (a linked install loses only its link), and the index forgets

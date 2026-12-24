@@ -10,7 +10,7 @@ import 'package:harness/core/engine_availability.dart';
 import 'package:harness/core/first_task.dart';
 import 'package:harness/core/models.dart';
 import 'package:harness/core/project_folder.dart';
-import 'package:harness/core/repository_clone.dart';
+import 'package:harness/core/github_repository.dart';
 import 'package:harness/shortcuts/app_keymap.dart';
 import 'package:harness/shortcuts/keymap_host.dart';
 import 'package:harness/shared/theme/app_theme.dart' as grid;
@@ -134,7 +134,9 @@ class _App extends AppNotifier {
     bool bypassPermission = false,
     String? permissionMode,
     String? codexHome,
+    String? claudeHome,
     String? dsh,
+    String? swarmRole,
     GridModel? model,
     String? prompt,
     String? name,
@@ -144,6 +146,7 @@ class _App extends AppNotifier {
     PaneSplitRequest? split,
     AgentCreationAttempt? attempt,
     HarnessPlacement? placement,
+    bool browser = false,
   }) async {
     launches.add({
       'engine': engine,
@@ -612,7 +615,7 @@ void main() {
     },
   );
 
-  testWidgets('direct profile chooser stays visible at enlarged text', (
+  testWidgets('the Account chooser stays visible at enlarged text', (
     tester,
   ) async {
     final fixture = await _mount(
@@ -631,7 +634,6 @@ void main() {
           .label,
       'Codex account',
     );
-    expect(find.text('Codex profile'), findsNothing);
     expect(
       find.byKey(const ValueKey('new-harness-chooser-surface')).hitTestable(),
       findsOneWidget,

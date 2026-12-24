@@ -47,7 +47,11 @@ enum TerminalBinaryKind {
   /// never a Ctrl+V replay — unlike [imagePaste], the goal here is only "the pane gets a valid
   /// path"). See [TerminalSession.pasteFile]. Upload (client→CLI) only; nothing ever sends this
   /// back down.
-  pasteFile(7);
+  pasteFile(7),
+
+  /// An agent browser's VNC bytes, both ways — the CLI's `TerminalBinaryKind.browser`. Raw, never
+  /// compressed: VNC already is, and the far side reads the bytes as they are.
+  browser(8);
 
   final int code;
   const TerminalBinaryKind(this.code);
@@ -130,7 +134,8 @@ Uint8List? encodeTerminalPlain(TerminalBinaryFrame frame) {
           frame.kind == TerminalBinaryKind.sync ||
           frame.kind == TerminalBinaryKind.paste ||
           frame.kind == TerminalBinaryKind.imagePaste ||
-          frame.kind == TerminalBinaryKind.pasteFile) &&
+          frame.kind == TerminalBinaryKind.pasteFile ||
+          frame.kind == TerminalBinaryKind.browser) &&
       frame.compressed) {
     return null;
   }
@@ -182,7 +187,8 @@ TerminalBinaryFrame? decodeTerminalPlain(
               kind == TerminalBinaryKind.sync ||
               kind == TerminalBinaryKind.paste ||
               kind == TerminalBinaryKind.imagePaste ||
-              kind == TerminalBinaryKind.pasteFile) &&
+              kind == TerminalBinaryKind.pasteFile ||
+              kind == TerminalBinaryKind.browser) &&
           (flags & _flagZlib) != 0)) {
     return null;
   }
@@ -290,3 +296,12 @@ TerminalBinaryFrame? decodeTerminalLocal(List<int> raw) {
 /// spare). Every chunk but the last is exactly this size; `seq` is the chunk index. Mirrors the
 /// harness CLI's `UPLOAD_CHUNK_BYTES` in terminalStreamManager.ts — keep the two in step.
 const terminalUploadChunkBytes = 256 * 1024;
+
+/// Upload bytes allowed out ahead of the daemon's per-chunk acknowledgement
+/// (`terminal_chunked_upload_progress`). Sent back to back, a large image filled the P2P data
+/// channel's 2 MiB send buffer (`terminalP2pMaxBufferedBytes`) faster than a slow link drained it;
+/// the plugin then read the busy channel as a dead one and dropped the link with those chunks still
+/// in its buffer, and the upload stopped part way, its overlay frozen (2026-10-30). Four chunks keep
+/// that buffer, and the relay's own queue toward the machine, well below their limits. Every daemon
+/// that accepts a chunked upload acknowledges each chunk (both shipped together).
+const terminalUploadWindowBytes = 4 * terminalUploadChunkBytes;

@@ -14,20 +14,24 @@
 import type { BackendSocket } from '../../backendSocket.js'
 import * as opencodeLaunch from '../../engines/launchControl.js'
 import { binaryOnPath } from '../../lib/binaryOnPath.js'
-import { probeGatewayRuntime } from '../../lib/gatewayRuntime.js'
+import { builtinSqlite } from '../../lib/sqliteBuiltin.js'
 import { describeGridLaunch, gridEnvVarNames } from '../../lib/gridLaunchWire.js'
 import { validateLaunchOverrides, type LaunchOverridesDeps, type LaunchSource } from '../../lib/launchOverrides.js'
-import { sid } from '../../lib/log.js'
-import type { registry, RegisteredSession } from '../../lib/registry.js'
+import { codeOrLength, sid } from '../../lib/log.js'
+import { matchesLaunchReceipt, type registry, type RegisteredSession } from '../../lib/registry.js'
+import { publishEngine, resolvePaneEngineProcess } from '../../lib/paneEngineProcess.js'
 import { bypassPermissionFor, restartAgent } from '../../lib/restartAgent.js'
 import type { RuntimeProfileManager } from '../../lib/runtimeProfile.js'
 import { parseRuntimeProfile } from '../../lib/runtimeProfileWire.js'
 import type { TerminalAgentReconciler } from '../../lib/terminalAgentReconciler.js'
+import { canRestart, restartTargetOf } from '../../lib/terminalBackend.js'
+import { launchContract } from '../../engines/launches.js'
+import type { MoveConversation } from '../../engines/facets/providerMove.js'
+import { engineBin } from '../../lib/engineBin.js'
+import { sessionCodexHome } from '../../lib/engineHomes.js'
+import type { TerminalBackendCoordinator } from '../../lib/terminalBackendCoordinator.js'
 import { terminalRouteKey } from '../../lib/terminalRuntime.js'
-import type { TmuxRuntimeRef } from '../../lib/terminalTypes.js'
-import { clearPaneRemainOnExit } from '../../lib/tmux.js'
-import type { TmuxBackend } from '../../lib/tmuxBackend.js'
-import { workspaceMissing } from '../../lib/workspaceCheck.js'
+import { folderNotAnswering, workspaceMissing } from '../../lib/workspaceCheck.js'
 import type { createLaunchHelpers } from './launch.js'
 import type { PaneSwap } from './swap.js'
 import { createLaunchAuthority } from './launchAuthority.js'
@@ -39,18 +43,23 @@ type LaunchHelpers = ReturnType<typeof createLaunchHelpers>
 type RetargetAgent = NonNullable<BackendSocket['onRetargetAgent']>
 
 export interface RetargetDeps {
+  /** What it answers when no backend here can respawn a pane: the configured backend's own code (terminalBackend.ts
+   *  `noBackendCode`); `TMUX_UNAVAILABLE`, as before, by default. */
+  noBackendCode?: string
   /** Whether the engine's turn state says this session is mid-turn (normalizers.sessionTurnOpen). */
   sessionTurnOpen: (sessionId: string) => boolean
   /** Whether a purge holds this agent (PurgeAgentService.busy). */
   purgeBusy: (agentId: string) => boolean | undefined
-  tmuxBackend: TmuxBackend | null
+  /** The backends, and each runtime's own: a row is retargeted in the pane it is in (`restartTargetOf`). */
+  terminals: Pick<TerminalBackendCoordinator, 'backendFor' | 'instances'>
   registry: typeof registry
   runtimeProfiles: Pick<RuntimeProfileManager, 'selectedModel'>
   launchOverridesDeps: LaunchOverridesDeps
   acquireTerminalControl: (id: string, opts?: { forAnswer?: boolean }) => (() => void) | null
   relaunchOverrides: LaunchHelpers['relaunchOverrides']
   downgradedPermission: LaunchHelpers['downgradedPermission']
-  agentReconciler: Pick<TerminalAgentReconciler, 'holdRoute'>
+  /** Its `endedWithServer` absent, no pane is known to have ended with its server. */
+  agentReconciler: Pick<TerminalAgentReconciler, 'holdRoute'> & Partial<Pick<TerminalAgentReconciler, 'endedWithServer'>>
   restartJobs: PaneSwap['restartJobs']
   paneSwapDeps: PaneSwap['paneSwapDeps']
   liveBypassPermission: PaneSwap['liveBypassPermission']
@@ -58,18 +67,21 @@ export interface RetargetDeps {
   refreshGridAssignment: (session: RegisteredSession) => void
   /** OpenCode's store, whose rows a resumed session takes its model from. */
   opencodeDb: string
+  /** Forks a conversation for its new provider, in its engine's worker (core/engines/providerMoves.ts); absent, none is. */
+  moveConversation?: MoveConversation
 }
 
 export function createAgentRetargeter({
-  sessionTurnOpen, purgeBusy, tmuxBackend, registry, runtimeProfiles, launchOverridesDeps, acquireTerminalControl,
+  sessionTurnOpen, purgeBusy, terminals, registry, runtimeProfiles, launchOverridesDeps, acquireTerminalControl,
   relaunchOverrides, downgradedPermission, agentReconciler, restartJobs, paneSwapDeps, liveBypassPermission,
-  announceSession, refreshGridAssignment, opencodeDb,
+  announceSession, refreshGridAssignment, opencodeDb, noBackendCode = 'TMUX_UNAVAILABLE', moveConversation,
 }: RetargetDeps) {
   const authority = createLaunchAuthority({ byAgent: id => registry.byAgent(id),
     revision: id => restartJobs.revision(id), cancelled: () => false })
   const retargetAgent: RetargetAgent = async ({ agentId, grid }) => {
     if (purgeBusy(agentId)) return { ok: false, error: 'AGENT_BUSY' }
-    if (!tmuxBackend) return { ok: false, error: 'TMUX_UNAVAILABLE' }
+    // No backend here can respawn a pane (tmux missing, the pty host down): the configured backend's code.
+    if (!terminals.instances().some(canRestart)) return { ok: false, error: noBackendCode }
     const live = registry.resolve(agentId)
     if (!live) return { ok: false, error: 'AGENT_NOT_FOUND' }
     if (live.guest) return GUEST_HARNESS_REFUSAL
@@ -79,7 +91,8 @@ export function createAgentRetargeter({
     grid = grid && structuredClone(grid)
     const captureAuthority = () => {
       const owns = authority(session.agentId)
-      return () => !!registry.byAgent(session.agentId) && owns()
+      // Its pane ending with its server meanwhile changes no receipt of an agent already inactive: only the mark says so.
+      return () => !!registry.byAgent(session.agentId) && owns() && !agentReconciler.endedWithServer?.(session)
     }
     let current = captureAuthority()
     let nativeEffect: 'none' | 'uncertain' | 'applied' = 'none'
@@ -91,13 +104,18 @@ export function createAgentRetargeter({
       detail,
     ].filter(Boolean).join(' ') })
     const changed = () => failed('AGENT_CHANGED', 'The harness changed or stopped during retarget.')
-    const pane = session.runtimes.find((runtime): runtime is TmuxRuntimeRef => runtime.backend === 'tmux')
-    // Only tmux panes can be respawned. Saying so is better than a generic failure the user cannot act on.
-    if (!pane) return { ok: false, error: 'RETARGET_UNSUPPORTED_BACKEND', detail: `${session.engine} is not running in a tmux pane` }
+    // Only a pane on a backend that respawns in place can be retargeted: its tmux pane first, as before. Saying
+    // so is better than a generic failure the user cannot act on.
+    const place = restartTargetOf(session, (runtime) => terminals.backendFor(runtime))
+    if (!place) return { ok: false, error: 'RETARGET_UNSUPPORTED_BACKEND', detail: `${session.engine} is not running in a tmux pane` }
+    const { backend, runtime: pane } = place
     // The swap kills a process it has validated by pid + start marker. Without one there is nothing to
     // validate, and respawning over a pane whose occupant we cannot identify is how you replace
     // something that was not ours.
     if (!session.processIdentity) return { ok: false, error: 'NO_ACTIVE_PROCESS' }
+    // Nor while its pane is one that ended with its server, until the core's second look (core/agents/discovery.ts): a
+    // new server numbers its panes from %0 again, so one of its id is someone else's (#5708).
+    if (agentReconciler.endedWithServer?.(session)) return { ok: false, error: 'NO_ACTIVE_PROCESS' }
     // Leaving for a grid is the LAST moment this agent's own model is observable: once the pane is on
     // the grid, the engine reports the grid's model and the previous choice exists nowhere. So it is
     // read now and kept, and a later move back returns the person to it rather than to whatever
@@ -131,12 +149,20 @@ export function createAgentRetargeter({
       //    "subscription" one and hand it straight back — teaching the bug to itself.
       ? (!session.grid && observed !== grid.model ? observed : (session.subscriptionModel ?? null))
       : (session.subscriptionModel ?? null)
+    // The relaunch reopens the row's own conversation; '' (none bound yet) starts a new one (restartAgent).
+    const onGrid = !!(session.grid || session.gridLaunch)
     // What this machine cannot do at all is said first, before the pane is even looked at.
     const target: LaunchSource = {
       gridLaunch: grid,
       codexHome: session.codexHome,
-      ...(grid ? {} : { subscriptionModel: remembered }),
+      // Home, the model it was launched with too: it outranks the remembered one (lib/launchOverrides.ts, task #3449).
+      ...(grid ? {} : { subscriptionModel: remembered, ...(session.launchModel ? { launchModel: session.launchModel } : {}) }),
     }
+    // Asked before the engine's inspection and the folder's synchronous check below, either of which a folder on a
+    // computer that does not answer would hold: bounded here.
+    const refused = await folderNotAnswering(session.cwd)
+    if (!current()) return changed()
+    if (refused) return refused
     const inspected = await launchOverridesDeps.native?.(session.engine, session, { id: session.agentId, current })
     if (!current()) return changed()
     if (inspected && !inspected.ok) return inspected
@@ -145,7 +171,8 @@ export function createAgentRetargeter({
     if (!current()) return changed()
     if (!valid.ok) return { ok: false, error: valid.error, detail: valid.detail }
     // A resumed opencode session takes its model from its own rows in opencode.db, not from `-m`
-    // (see below), and those rows are written through the `sqlite3` CLI. Without it the respawn
+    // (see below), and those rows are written through the `sqlite3` CLI, or through `node:sqlite` where no CLI
+    // is installed (Windows; `kit/nativeSessionModel.ts`). Without either the respawn
     // would land the right provider, key and argv on a pane that then answers on the OLD model —
     // the failure this handler exists to refuse — so it is refused here, before the pane is touched.
     // Only when the launch will name a model: a grid launch always does; a move home does only when
@@ -157,11 +184,11 @@ export function createAgentRetargeter({
     const opencode = session.engine === 'opencode' ? opencodeLaunch : null
     const opencodeMajor = native ? native.opencodeMajor : opencode ? await opencode.opencodeMajorVersion() : null
     if (!current()) return changed()
-    if (rewritesOpencodeSession && opencode && !opencode.isOpencodeV2(opencodeMajor) && !binaryOnPath('sqlite3')) {
+    if (rewritesOpencodeSession && opencode && !opencode.isOpencodeV2(opencodeMajor) && !builtinSqlite() && !binaryOnPath('sqlite3')) {
       return {
         ok: false,
         error: 'OPENCODE_SQLITE_MISSING',
-        detail: 'the sqlite3 CLI is not on PATH, and a resumed opencode session keeps its model unless its store is rewritten — install sqlite3 and retry',
+        detail: 'this Node has no node:sqlite and the sqlite3 CLI is not on PATH, and a resumed opencode session keeps its model unless its store is rewritten — install sqlite3 and retry',
       }
     }
     // The replacement enters the row's folder before it execs: a folder that is gone is refused here,
@@ -188,6 +215,7 @@ export function createAgentRetargeter({
     if (!release) return { ok: false, error: 'AGENT_BUSY' }
     // The old restore watcher stays cancelled after this control pin is released.
     restartJobs.cancel(session.agentId)
+    const revision = restartJobs.revision(session.agentId)
     current = captureAuthority()
     const routeKey = terminalRouteKey(pane)
     let releaseRoute: (() => void) | undefined
@@ -255,13 +283,15 @@ export function createAgentRetargeter({
           nativeEffect = written.ok ? 'applied' : (written.effect ?? 'none')
           if (!dispatchCurrent()) return preparationChanged()
           if (!written.ok) {
-            console.warn(`[grid] retarget ${sid(session.agentId)} refused · ${written.code} · ${written.detail}`)
+            console.warn(`[grid] retarget ${sid(session.agentId)} refused · ${written.code}`)
             return { ok: false, error: written.code, detail: written.detail }
           }
         }
       }
-      if (!grid) {
-        const cleared = await tmuxBackend.clearEnv(pane, gridEnvVarNames(session.engine), dispatchCurrent)
+      // A backend with no `clearEnv()` (the pty host keeps the pane's create env as tmux keeps its session's) clears
+      // the same names in the respawn itself: `clearPaneEnv` below.
+      if (!grid && backend.clearEnv) {
+        const cleared = await backend.clearEnv(pane, gridEnvVarNames(session.engine), dispatchCurrent)
         if (!dispatchCurrent()) return preparationChanged()
         if (cleared.state !== 'succeeded') {
           return failed('GRID_CLEAR_FAILED', 'reason' in cleared ? cleared.reason : 'tmux would not clear the pane environment')
@@ -272,37 +302,54 @@ export function createAgentRetargeter({
       const retargetPermission = await downgradedPermission(session, bypassPermission, 'retarget', native)
       if (retargetPermission.nativeHold || native?.current() === false) return failed('NATIVE_LAUNCH_HELD', retargetPermission.nativeHold ?? 'Waiting for fresh executable and hook evidence.')
       if (!current()) return changed()
+      // A Codex conversation is bound to its provider (`providerBoundConversations`): moved between a grid and the
+      // own login it goes on in a fork, its whole history with it; grid to grid is one provider and resumes.
+      const movesProvider = !!launchContract(session.engine)?.providerBoundConversations
+        && !!session.sessionId && onGrid !== !!grid
       const outcome = await restartAgent(
-        { engine: session.engine, sessionId: session.sessionId, ...(session.resumeOnly ? { resumeOnly: true as const } : {}) },
+        { engine: session.engine, sessionId: session.sessionId, ...(session.resumeOnly ? { resumeOnly: true as const } : {}),
+          ...(movesProvider ? { continueInFork: true as const } : {}) },
         retargetPermission.bypassPermission === true,
-        { ...paneSwapDeps(session, pane, built.overrides, retargetPermission.permissionMode ?? null, dispatchCurrent), isCurrent: dispatchCurrent },
+        { ...paneSwapDeps(session, place, !grid && !backend.clearEnv ? { ...built.overrides, clearPaneEnv: gridEnvVarNames(session.engine) } : built.overrides,
+          retargetPermission.permissionMode ?? null, dispatchCurrent), isCurrent: dispatchCurrent,
+          ...(movesProvider && moveConversation ? { prepareFork: () => {
+            const env: NodeJS.ProcessEnv = { ...process.env, CODEX_HOME: sessionCodexHome(session), ...built.overrides.env, ...built.overrides.native?.environment }
+            if (!grid) for (const name of gridEnvVarNames(session.engine)) delete env[name]
+            return moveConversation(session.engine, {
+              sessionId: session.sessionId, toGrid: !!grid, args: [...built.overrides.extraArgs ?? []], env,
+              command: built.overrides.native?.executable?.command ?? engineBin(session.engine),
+              ...(session.cwd ? { cwd: session.cwd } : {}),
+            })
+          } } : {}) },
       )
       replacementStarted = outcome.ok
       if (!current()) return changed()
       if (!outcome.ok) {
-        console.warn(`[grid] retarget ${sid(session.agentId)} failed · ${outcome.detail}`)
+        console.warn(`[grid] retarget ${sid(session.agentId)} failed · ${codeOrLength(outcome.error ?? outcome.detail)}`)
         return failed('RESPAWN_FAILED', outcome.detail)
       }
-      // Commit the new process now. Optional grid metadata follows outside the route hold.
-      const gateway = await probeGatewayRuntime(outcome.processIdentity)
-      if (!current()) return changed()
-      await clearPaneRemainOnExit(pane.paneId, current)
-      if (!current()) return changed()
-      registry.updateProcessIdentity(session.agentId, outcome.processIdentity, gateway.kind)
-      // The launch that just worked is the one a restart or a post-reboot restore must repeat — and
-      // what it decided about web search is what the app shows for this agent from now on. Null for
-      // a move home: the block, and the status with it, leave the frame together.
-      registry.setGridLaunch(session.agentId, built.overrides.gridLaunchRecord ?? null)
-      // Persisted only on the way OUT, and only once the move actually succeeded — a refused move
-      // must not overwrite the model the agent is still sitting on. Survives a daemon restart, so an
-      // agent left on a grid for a week still knows where it came from.
-      if (grid && remembered) registry.setSubscriptionModel(session.agentId, remembered)
-      registry.setActive(session.agentId, true)
-      const refreshed = registry.byAgent(session.agentId)
+      const changedReason = 'the retargeted process changed before publication'
+      const publication = await publishEngine(outcome.processIdentity, () => resolvePaneEngineProcess(backend, pane, session.engine),
+        { gone: changedReason, changed: changedReason }, (identity, refresh, expires) => {
+          if (identity !== outcome.processIdentity) console.log(`[retarget] publication · engine renamed · ${sid(session.agentId)}`)
+          return registry.confirmLaunch(session.agentId, { processIdentity: identity,
+            grid: grid ? { baseUrl: grid.baseUrl, model: grid.model ?? null } : null,
+            gridLaunchRecord: built.overrides.gridLaunchRecord ?? null, ...(grid && remembered ? { subscriptionModel: remembered } : {}),
+          }, { current: dispatchCurrent, refresh, expires })
+        })
+      const refreshed = publication.state === 'confirmed' ? publication.entry : null
+      if (!refreshed) return changed()
+      const committed = () => restartJobs.revision(session.agentId) === revision
+        && terminals.backendFor(pane) === backend
+        && matchesLaunchReceipt(registry.byAgent(session.agentId), refreshed)
+        && native?.current() !== false && built.overrides.native?.current() !== false
+      if (!committed()) return changed()
+      await backend.releaseHold(pane, committed)
+      if (!committed()) return changed()
       // The app decides whether to still offer a move from what it is told here, so a silent success
       // would leave the banner up over an agent that had already been moved.
-      if (refreshed) { announceSession(refreshed); refreshGridAssignment(refreshed) }
-      const how = outcome.resumed ? 'resumed' : 'fresh session'
+      announceSession(refreshed); refreshGridAssignment(refreshed)
+      const how = outcome.resumed ? (movesProvider ? 'continued in a fork' : 'resumed') : 'fresh session'
       const record = built.overrides.gridLaunchRecord
       const where = record
         ? describeGridLaunch(session.engine, record.override, record.webSearch)

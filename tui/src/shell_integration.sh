@@ -1,4 +1,31 @@
 # Loaded only in shells opened by Harness. Never installed in user startup files.
+# >>> harness state root
+# The folder Harness keeps its state in, by harness_home.rs's rule: on Linux the
+# XDG state folder, but ~/.harness while it exists and the XDG data folder holds
+# no .harness-root file; elsewhere ~/.harness. An unset, empty or relative XDG
+# variable is ignored.
+_hn_state_root() (
+    _hn_legacy="$HOME/.harness"
+    # `command`: a shell function or alias named uname never decides the folder.
+    if [ "$(command uname -s)" != Linux ]; then
+        printf '%s\n' "$_hn_legacy"
+        exit
+    fi
+    # A trailing slash goes, so `$XDG_STATE_HOME/` names the folder hn uses.
+    case "${XDG_DATA_HOME-}" in
+        /*) _hn_data="${XDG_DATA_HOME%/}/harness" ;;
+        *) _hn_data="$HOME/.local/share/harness" ;;
+    esac
+    case "${XDG_STATE_HOME-}" in
+        /*) _hn_state="${XDG_STATE_HOME%/}/harness" ;;
+        *) _hn_state="$HOME/.local/state/harness" ;;
+    esac
+    if [ ! -f "$_hn_data/.harness-root" ] && [ -e "$_hn_legacy" ]; then
+        _hn_state=$_hn_legacy
+    fi
+    printf '%s\n' "$_hn_state"
+)
+# <<< harness state root
 _hn_request() (
     exec 4<>/dev/tty
     [ -t 4 ] || { printf '%s\n' 'Run this command at an interactive Harness prompt.' >&2; exit 1; }
@@ -66,7 +93,7 @@ _hn_request() (
     _hn_nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \r\n')
     [ "${#_hn_nonce}" = 32 ] || _hn_fail 'Could not create a shell request.'
     _hn_id="$$-$_hn_nonce"
-    _hn_dir="$HOME/.harness/shell-requests/$_HN_CONTEXT"
+    _hn_dir="$(_hn_state_root)/shell-requests/$_HN_CONTEXT"
     umask 077
     mkdir -p -- "$_hn_dir" || _hn_fail
     _hn_fifo="$_hn_dir/$_hn_id"
@@ -171,7 +198,7 @@ _hn_agent() {
     local _hn_engine="$1" _hn_route _hn_grid _hn_model _hn_arg
     shift
     case "$_hn_engine" in
-        codex|claude|cursor|opencode|pi|hermes|commandcode|devin|muse|amp|kilo|grok|agy|copilot) ;;
+        codex|claude|cursor|opencode|pi|hermes|commandcode|devin|muse|amp|kilo|grok|agy|copilot|openclaw) ;;
         cursor-agent) _hn_engine=cursor ;;
         cmd) _hn_engine=commandcode ;;
         *) printf '%s\n' 'Use hn run with a supported agent, such as codex, claude, or pi.' >&2; return 2 ;;
@@ -191,6 +218,19 @@ _hn_agent() {
         resume|fork|login|logout|auth|update|completion|mcp|mcp-server|doctor)
             _hn_native "$_hn_engine" "$@"; return $? ;;
     esac
+    # Every OpenClaw command but its TUI is maintenance: the Gateway, onboarding, logs, sessions
+    # (`openclaw --help`, 2026.11.2).
+    if [ "$_hn_engine" = openclaw ]; then
+        case "${1-}" in
+            acp|agent|agents|approvals|attach|audit|automations|backup|browser|capability|channels|chat|clawbot|config|\
+            configure|connect|cron|daemon|dashboard|database|devices|directory|dns|docs|exec-approvals|exec-policy|\
+            file-transfer|gateway|googlemeet|health|help|hooks|infer|logs|memory|message|migrate|models|node|nodes|\
+            onboard|pairing|plugins|promos|proxy|qr|reset|sandbox|secrets|security|sessions|setup|skills|status|\
+            storage|system|teamsmeetings|telemetry|terminal|transcripts|triage|uninstall|users|webhooks|worker|\
+            worktrees|zoommeetings)
+                _hn_native "$_hn_engine" "$@"; return $? ;;
+        esac
+    fi
     for _hn_arg in "$@"; do
         case "$_hn_arg" in
             --) break ;;
@@ -223,6 +263,7 @@ if [ -n "${ZSH_VERSION-}" ]; then
     (( $+aliases[cursor-agent] || $+functions[cursor-agent] )) || function cursor-agent { _hn_agent cursor "$@"; }
     (( $+aliases[opencode] || $+functions[opencode] )) || function opencode { _hn_agent opencode "$@"; }
     (( $+aliases[pi] || $+functions[pi] )) || function pi { _hn_agent pi "$@"; }
+    (( $+aliases[omp] || $+functions[omp] )) || function omp { _hn_agent omp "$@"; }
     (( $+aliases[hermes] || $+functions[hermes] )) || function hermes { _hn_agent hermes "$@"; }
     (( $+aliases[cmd] || $+functions[cmd] )) || function cmd { _hn_agent commandcode "$@"; }
     (( $+aliases[devin] || $+functions[devin] )) || function devin { _hn_agent devin "$@"; }
@@ -232,12 +273,14 @@ if [ -n "${ZSH_VERSION-}" ]; then
     (( $+aliases[grok] || $+functions[grok] )) || function grok { _hn_agent grok "$@"; }
     (( $+aliases[agy] || $+functions[agy] )) || function agy { _hn_agent agy "$@"; }
     (( $+aliases[copilot] || $+functions[copilot] )) || function copilot { _hn_agent copilot "$@"; }
+    (( $+aliases[openclaw] || $+functions[openclaw] )) || function openclaw { _hn_agent openclaw "$@"; }
 elif [ -n "${BASH_VERSION-}" ]; then
     alias codex >/dev/null 2>&1 || declare -F codex >/dev/null || function codex { _hn_agent codex "$@"; }
     alias claude >/dev/null 2>&1 || declare -F claude >/dev/null || function claude { _hn_agent claude "$@"; }
     alias cursor-agent >/dev/null 2>&1 || declare -F cursor-agent >/dev/null || function cursor-agent { _hn_agent cursor "$@"; }
     alias opencode >/dev/null 2>&1 || declare -F opencode >/dev/null || function opencode { _hn_agent opencode "$@"; }
     alias pi >/dev/null 2>&1 || declare -F pi >/dev/null || function pi { _hn_agent pi "$@"; }
+    alias omp >/dev/null 2>&1 || declare -F omp >/dev/null || function omp { _hn_agent omp "$@"; }
     alias hermes >/dev/null 2>&1 || declare -F hermes >/dev/null || function hermes { _hn_agent hermes "$@"; }
     alias cmd >/dev/null 2>&1 || declare -F cmd >/dev/null || function cmd { _hn_agent commandcode "$@"; }
     alias devin >/dev/null 2>&1 || declare -F devin >/dev/null || function devin { _hn_agent devin "$@"; }
@@ -247,6 +290,7 @@ elif [ -n "${BASH_VERSION-}" ]; then
     alias grok >/dev/null 2>&1 || declare -F grok >/dev/null || function grok { _hn_agent grok "$@"; }
     alias agy >/dev/null 2>&1 || declare -F agy >/dev/null || function agy { _hn_agent agy "$@"; }
     alias copilot >/dev/null 2>&1 || declare -F copilot >/dev/null || function copilot { _hn_agent copilot "$@"; }
+    alias openclaw >/dev/null 2>&1 || declare -F openclaw >/dev/null || function openclaw { _hn_agent openclaw "$@"; }
 fi
 function hn {
     case "${1-}" in
@@ -380,7 +424,7 @@ _hn_auto_context() {
     [ "${HN_AUTOCOMPLETE-1}" != 0 ] || return 1
     case "$1" in *' @'|*' :'|*' %'|*' @'*':') ;; *) return 1;; esac
     local _hn_command=${1%% *} _hn_definition
-    case "$_hn_command" in codex|claude|cursor-agent|opencode|pi|hermes|cmd|devin|muse|amp|kilo|grok|agy|copilot) ;; *) return 1;; esac
+    case "$_hn_command" in codex|claude|cursor-agent|opencode|pi|hermes|cmd|devin|muse|amp|kilo|grok|agy|copilot|openclaw) ;; *) return 1;; esac
     # Customized commands retain their normal completion behavior.
     if [ -n "${ZSH_VERSION-}" ]; then
         (( $+aliases[$_hn_command] )) && return 1

@@ -6,6 +6,7 @@ import { join } from 'path'
 import { fileURLToPath } from 'url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { listenLocalSocket, localSocketPath } from './lib/localSocket.js'
+import { PTY_PROTOCOL } from './lib/ptyHost/protocol.js'
 import { fakePlatform } from './testing/fakePlatform.js'
 import { alive, SpawnedRuns } from './testing/spawnedRuns.js'
 
@@ -20,9 +21,9 @@ const servers: Server[] = []
  * at its deadline (testing/spawnedRuns.ts). Twelve `cli.ts start` runs of this file that never exited
  * were found nine hours later, one spinning a core: tsx runs the CLI in a child of its own, a dev-mode
  * start becomes the daemon, and nothing killed either when a test timed out. The daemon a run's pid
- * file names counts as the run's when it is this checkout's CLI.
+ * file names counts as the run's when the run wrote the file and that pid started in the run's time.
  */
-const runs = new SpawnedRuns((command) => command.includes(CLI_SOURCE))
+const runs = new SpawnedRuns()
 // A worker that exits with a run still going (a cancelled run) takes the run's group with it.
 process.once('exit', () => runs.killAllSync())
 
@@ -51,6 +52,11 @@ function freshRoot(): string {
 }
 
 function envFor(root: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  // A dev run narrows its own environment, which takes the test runner's mark that keeps the real `gh` from running
+  // (lib/github.ts); the env file puts it back, as the product says such a variable goes
+  // (docs/plans/2026-11-17-daemon-minimal-env-design.md).
+  const envFile = join(root, 'test.env')
+  writeFileSync(envFile, 'VITEST=true\n')
   return {
     ...process.env,
     HOME: root,
@@ -71,6 +77,7 @@ function envFor(root: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv 
     // (re)start goes next, which must never be the production one.
     PORT: '1',
     BACKEND_WS_URL: 'http://127.0.0.1:1',
+    HARNESS_ENV_FILE: envFile,
     ...extra,
   }
 }
@@ -120,13 +127,28 @@ function seedRunningDaemon(root: string): { pid: number; exited: Promise<void> }
 }
 
 /** The daemon's status through this user's private socket, plus its occupied TCP control port. */
-async function daemonStatusServer(root: string, machineId: string): Promise<number> {
-  const handler: RequestListener = (_req, res) => {
+async function daemonStatusServer(root: string, machineId: string, extra: Record<string, unknown> = {}): Promise<number> {
+  return serveDaemon(root, (_req, res) => {
     res.setHeader('content-type', 'application/json')
     // A daemon says its pid (and, under a master, the master's), as every release with the socket has:
     // start-up tells a live daemon from the core of a master that is gone by it (lib/localSocket.ts).
-    res.end(JSON.stringify({ machineId, version: '0.0.0-test', sessions: [], pid: process.pid, corePid: process.pid }))
-  }
+    res.end(JSON.stringify({ machineId, version: '0.0.0-test', sessions: [], pid: process.pid, corePid: process.pid, ...extra }))
+  })
+}
+
+/** A daemon that answers every request with `{}` and records it, as `<method> <path>`. */
+async function recordingDaemon(root: string): Promise<{ port: number; asked: string[] }> {
+  const asked: string[] = []
+  const port = await serveDaemon(root, (req, res) => {
+    asked.push(`${req.method} ${req.url}`)
+    res.setHeader('content-type', 'application/json')
+    res.end('{}')
+  })
+  return { port, asked }
+}
+
+/** [handler] through this user's private socket, plus its occupied TCP control port. */
+async function serveDaemon(root: string, handler: RequestListener): Promise<number> {
   const server = createServer(handler)
   servers.push(server)
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -188,6 +210,26 @@ describe('CLI login/start command contract', () => {
     expect(result.stderr).toContain('Unknown command: analytics')
   }, ONE_RUN_TEST_MS)
 
+  it('version --json prints the version and the pty protocol', async () => {
+    // What the updater's canary reads (lib/selfUpdate.ts `runCanary`): the host protocol a build needs is the
+    // protocol rule's input, learned before the build is staged. `harness version` alone prints what it always did.
+    const [json, plain] = await Promise.all([run('version', '--json'), run('version')])
+    expect(json.status).toBe(0)
+    expect(plain.status).toBe(0)
+    expect(plain.stdout.trim()).toMatch(/^\S+$/)
+    expect(JSON.parse(json.stdout)).toEqual({ version: plain.stdout.trim(), ptyProtocol: PTY_PROTOCOL })
+  }, ONE_RUN_TEST_MS)
+
+  // The daemon's log names this command for the Hermes entries a person adds by hand (kit/nativeHookYaml.ts), so the
+  // help lists it.
+  it('help lists harness hooks hermes in one line', async () => {
+    const result = await run('help')
+
+    expect(result.status).toBe(0)
+    expect(result.stdout.split('\n').filter((line) => line.includes('harness hooks')))
+      .toEqual(['  harness hooks hermes         the hook entries to add by hand to a Hermes config.yaml that has its own `hooks:`'])
+  }, ONE_RUN_TEST_MS)
+
   it('returns a nonzero status for an unknown command', async () => {
     const result = await run('not-a-command')
 
@@ -202,19 +244,19 @@ describe('the processes this spec starts', () => {
   const idle = `['-e', 'setInterval(() => {}, 1000)']`
 
   it('a run that exits leaving processes behind is caught, and teardown ends every one', async () => {
-    const guard = new SpawnedRuns((command) => command.includes('--guard-daemon'))
+    const guard = new SpawnedRuns()
     const root = freshRoot()
     mkdirSync(join(root, 'data'), { recursive: true })
-    // Three ways a run leaves a process: a child in its group, a child in a session of its own that
-    // names the root, and a daemon in a session of its own that only the pid file names.
+    // Two ways a run leaves a process: a child in its group, and a daemon in a session of its own that
+    // only the pid file names. A child in a session of its own whose parent has gone is launchd's, and
+    // nothing but its pid, parent and group is read of a process outside the run's tree (spawnedRuns.ts).
     const script = `
       const { spawn } = require('node:child_process')
       const kept = spawn(process.execPath, ${idle}, { stdio: 'ignore' })
-      const orphan = spawn(process.execPath, [...${idle}, ${JSON.stringify(root)}], { stdio: 'ignore', detached: true })
-      const daemon = spawn(process.execPath, [...${idle}, '--', '--guard-daemon'], { stdio: 'ignore', detached: true })
+      const daemon = spawn(process.execPath, ${idle}, { stdio: 'ignore', detached: true })
       require('node:fs').writeFileSync(${JSON.stringify(join(root, 'data', 'adapter.pid'))}, daemon.pid + '\\n')
-      console.log(JSON.stringify([kept.pid, orphan.pid, daemon.pid]))
-      for (const child of [kept, orphan, daemon]) child.unref()
+      console.log(JSON.stringify([kept.pid, daemon.pid]))
+      for (const child of [kept, daemon]) child.unref()
     `
     const result = await guard.complete(root, ['-e', script], { label: 'leaky' })
     expect(result.status, result.stderr).toBe(0)
@@ -223,7 +265,7 @@ describe('the processes this spec starts', () => {
     expect(guard.belonging(result.run).map((row) => row.pid).sort()).toEqual([...pids].sort())
 
     const { leftBehind, survivors } = await guard.endAll()
-    expect(leftBehind).toHaveLength(3)
+    expect(leftBehind).toHaveLength(2)
     expect(survivors).toEqual([])
     expect(pids.filter(alive)).toEqual([])
   }, 30_000)
@@ -299,6 +341,114 @@ describe('start --repair beside a running daemon', () => {
   }, ONE_RUN_TEST_MS)
 })
 
+describe('status shows the daemon Node', () => {
+  it.each([
+    [{ version: 'v24.22.2', managed: true, migration: null }, /node\s+v24\.22\.2\n/],
+    [{ version: 'v22.23.2', managed: true, migration: 'download-failed' }, /node\s+v22\.23\.2 \(stays on 22: the download failed\)/],
+  ])('%j', async (node, row) => {
+    const root = freshRoot()
+    seedRunningDaemon(root)
+    const port = await daemonStatusServer(root, 'm_other', { node })
+
+    const result = await runAsync(root, ['status'], { PORT: String(port) })
+
+    expect(result.stdout).toMatch(row)
+  }, ONE_RUN_TEST_MS)
+
+  it('shows no row for a daemon too old to report it', async () => {
+    const root = freshRoot()
+    seedRunningDaemon(root)
+    const port = await daemonStatusServer(root, 'm_other')
+
+    expect((await runAsync(root, ['status'], { PORT: String(port) })).stdout).not.toMatch(/^\s+node\s/m)
+  }, ONE_RUN_TEST_MS)
+})
+
+describe('start --help', () => {
+  it.each([['--help'], ['-h'], ['--restart', '--help']])('%s prints the start options and starts, stops and writes nothing', async (...flags) => {
+    const root = freshRoot()
+    seedSession(root)
+    const daemon = seedRunningDaemon(root)
+    const port = await daemonStatusServer(root, 'm_other')
+
+    const result = await runAsync(root, ['start', ...flags], { PORT: String(port) })
+
+    expect(result.timedOut).toBe(false)
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('Usage: harness start')
+    expect(result.stdout).toContain('--restart')
+    expect(result.stdout).not.toContain('machine running')
+    expect(result.stdout).not.toContain('already running')
+    expect(alive(daemon.pid)).toBe(true)
+    expect(readFileSync(join(root, 'data', 'adapter.pid'), 'utf8').trim()).toBe(String(daemon.pid))
+  }, ONE_RUN_TEST_MS)
+})
+
+// #5974: `harness stop --help` stopped the real daemon. --help was read only as the first word, and the rest of the
+// commands drop a flag they do not know, so each ran as if it had not been typed.
+describe('a command asked for help runs nothing', () => {
+  it.each([['stop', '--help'], ['stop', '-h']])('%s %s prints the usage and leaves the daemon running', async (...args) => {
+    const root = freshRoot()
+    const daemon = seedRunningDaemon(root)
+
+    const result = await runAsync(root, args, {})
+
+    expect(result.timedOut).toBe(false)
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('stop the background adapter')
+    expect(result.stdout).not.toContain('machine stopped')
+    expect(alive(daemon.pid)).toBe(true)
+    expect(readFileSync(join(root, 'data', 'adapter.pid'), 'utf8').trim()).toBe(String(daemon.pid))
+  }, ONE_RUN_TEST_MS)
+
+  it('unpair --all --help asks the daemon nothing', async () => {
+    const root = freshRoot()
+    const daemon = await recordingDaemon(root)
+
+    const result = await runAsync(root, ['unpair', '--all', '--help'], { PORT: String(daemon.port) })
+
+    expect(result.timedOut).toBe(false)
+    expect(result.status).toBe(0)
+    expect(result.stdout).toContain('unpair every browser')
+    expect(result.stdout).not.toContain('Unpaired')
+    expect(daemon.asked).toEqual([])
+  }, ONE_RUN_TEST_MS)
+})
+
+describe('start beside a running daemon it has no sign-in to judge by', () => {
+  // A run under another HOME has no session there: its identity is a fresh computer id, which always differs from
+  // the daemon's. That used to read as "another account" and stop the daemon.
+  it('says it runs and exits, leaving the daemon up', async () => {
+    const root = freshRoot()                           // signed out
+    const daemon = seedRunningDaemon(root)
+    const port = await daemonStatusServer(root, 'm_account')
+
+    const result = await runAsync(root, ['start'], { PORT: String(port) })
+
+    expect(result.status).toBe(1)
+    expect(result.stdout + result.stderr).toContain(`machine already running (pid ${daemon.pid}) as another account`)
+    expect(result.stdout + result.stderr).toContain('harness start --restart')
+    expect(alive(daemon.pid)).toBe(true)
+    expect(existsSync(join(root, 'data', 'adapter.pid'))).toBe(true)
+  }, ONE_RUN_TEST_MS)
+
+  it('--restart stops it and starts over, as asked', async () => {
+    const root = freshRoot()
+    const daemon = seedRunningDaemon(root)
+    const port = await daemonStatusServer(root, 'm_account')
+
+    const result = await runAsync(root, ['start', '--restart'], { PORT: String(port) })
+
+    // As the test above it: after the stop the start goes on to boot inline, which refuses to displace this
+    // fixture's live private socket, so no daemon comes up.
+    expect(result.timedOut).toBe(false)
+    expect(result.status).toBe(1)
+    expect(result.stdout).toContain(`machine running (pid ${daemon.pid}) — restarting it (--restart)`)
+    await daemon.exited
+    expect(existsSync(join(root, 'data', 'adapter.pid'))).toBe(false)
+  }, ONE_RUN_TEST_MS)
+})
+
 describe('start beside a daemon that serves another account', () => {
   // A forced login stops the daemon and waits for the browser, and a start that landed in that window
   // used to bring a daemon up on the OLD session (closed under the spawn lock now — loginForceRace.spec.ts).
@@ -338,6 +488,7 @@ describe('start beside a daemon that serves another account', () => {
     expect(result.stderr).not.toContain('fetch failed')
     expect(result.stdout + result.stderr).not.toContain('resolve-computer')
     expect(result.stdout).toContain('dev mode — running in the foreground')
+    expect(result.stdout).toMatch(/\[env\] started with \d+ variables; \d+ left out/)
   }, ONE_RUN_TEST_MS)
 
   it('starts without the backend even when the session has no machine id yet, on the computer id', async () => {
@@ -351,7 +502,8 @@ describe('start beside a daemon that serves another account', () => {
 
     const result = await runAsync(root, ['start'], { PORT: String(port) })
 
-    expect(result.stdout).toContain('machine id not resolved yet')
+    expect(result.stdout).toMatch(/machine id not resolved yet — [A-Za-z_ ]+; starting on the computer id/)
+    expect(result.stdout).not.toContain('fetch failed')
     expect(result.stdout).toContain('dev mode — running in the foreground')
   }, ONE_RUN_TEST_MS)
 
@@ -368,6 +520,24 @@ describe('start beside a daemon that serves another account', () => {
     expect(existsSync(join(root, 'data', 'adapter.pid'))).toBe(true)
     await expect(Promise.race([daemon.exited.then(() => 'exited'), new Promise((r) => setTimeout(() => r('alive'), 300))]))
       .resolves.toBe('alive')
+  }, ONE_RUN_TEST_MS)
+})
+
+describe('start -f with no master, when its core cannot start', () => {
+  // Harness OS's unit runs the core alone in this process: what it prints is the daemon's log, which Export logs sends.
+  it('says only the failure\'s kind, never its words or its stack, and exits 1', async () => {
+    const root = freshRoot()
+    seedSession(root)
+    // Another daemon serves this data folder: the core refuses to start beside it.
+    const port = await daemonStatusServer(root, 'm_seeded')
+
+    const result = await runAsync(root, ['start', '-f'], { PORT: String(port), HARNESS_NO_MASTER: '1' })
+
+    expect(result.timedOut).toBe(false)
+    expect(result.status).toBe(1)
+    expect(result.stderr).toMatch(/Failed to start adapter: EADDRINUSE · another Harness daemon serves this data folder$/m)
+    expect(result.stdout + result.stderr).not.toContain('already serving')
+    expect(result.stdout + result.stderr).not.toMatch(/^\s+at /m)
   }, ONE_RUN_TEST_MS)
 })
 
@@ -432,4 +602,39 @@ describe('harness service, through the CLI', () => {
     expect(uninstall.stdout).not.toContain('starting it the usual way')
     expect(existsSync(file)).toBe(false)
   }, 6 * ONE_RUN_TEST_MS) // six runs, one after another
+})
+
+describe('the daemon\'s control calls, through the CLI', () => {
+  // On Windows the daemon's control API is reached over its authenticated pipe (lib/daemonEndpoint.ts
+  // `localDaemonCall`), never by whoever holds the loopback port; a call made straight to TCP would skip it.
+  it('reaches the daemon only through localDaemonCall, never by a fetch of its loopback port', () => {
+    const direct = readFileSync(CLI_SOURCE, 'utf8').match(/fetch\(`http:\/\/127\.0\.0\.1:\$\{daemonPort\(\)\}\/api\/[^`]*`/g) ?? []
+    expect(direct).toEqual([])
+  })
+
+  it('on mac and Linux makes them over the loopback where no socket can exist', async () => {
+    const root = freshRoot()
+    const got: string[] = []
+    const server = createServer((req, res) => {
+      got.push(`${req.method} ${req.url} local=${req.headers['x-adapter-local']}`)
+      res.setHeader('content-type', 'application/json')
+      res.end(req.url === '/api/remote-password/status' ? JSON.stringify({ hasPassword: true, fingerprint: 'fp-1', setAt: 7 }) : '{}')
+    })
+    servers.push(server)
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const PORT = String((server.address() as AddressInfo).port)
+
+    // A data folder too long to hold a socket and a home too long as well: the one case on the port. With a socket, see
+    // lib/daemonEndpoint.spec.ts.
+    const ADAPTER_DATA_DIR = join(root, 'd'.repeat(100))
+    const HOME = join(root, 'h'.repeat(100))
+    mkdirSync(HOME, { recursive: true })
+    const status = await runAsync(root, ['remote-password', 'status', '--json'], { PORT, ADAPTER_DATA_DIR, HOME })
+    expect(status.status, status.stderr).toBe(0)
+    expect(JSON.parse(status.stdout)).toEqual({ hasPassword: true, fingerprint: 'fp-1', setAt: 7 })
+    const sync = await runAsync(root, ['group', 'sync'], { PORT, ADAPTER_DATA_DIR, HOME })
+    expect(sync.status, sync.stderr).toBe(0)
+    expect(sync.stdout).toContain('Comparing with every reachable member now.')
+    expect(got).toEqual(['GET /api/remote-password/status local=1', 'POST /api/group/sync local=1'])
+  }, 2 * ONE_RUN_TEST_MS)
 })

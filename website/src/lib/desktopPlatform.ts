@@ -1,6 +1,6 @@
 /**
  * Which desktop build suits the browser asking: the answer behind the download buttons on
- * `/desktop` and `/download`.
+ * `/download` and `/device`.
  *
  * It reads `navigator`, so it only ever runs in the browser. A page therefore renders its
  * no-detection state on the server and on first paint, then refines it once this answers. That state
@@ -18,6 +18,10 @@
  * architecture comes from User-Agent Client Hints; Firefox still writes the real one (`aarch64`) into
  * its user agent. When neither says, the answer is "Linux, architecture unknown" and the page offers
  * both builds instead of guessing.
+ *
+ * Windows has one desktop installer for both CPUs, but Harness Device ships x64 and ARM64 installers.
+ * Its user agent says "Win64; x64" on every PC, so only Client Hints (Chromium) can name an ARM one;
+ * every other Windows gets x64, which Windows 11 on ARM runs emulated.
  */
 
 import {
@@ -25,9 +29,10 @@ import {
   DESKTOP_DOWNLOAD_LINUX_X64_URL,
   DESKTOP_DOWNLOAD_MACOS_ARM64_URL,
   DESKTOP_DOWNLOAD_URL,
+  DESKTOP_DOWNLOAD_WINDOWS_URL,
 } from "@/lib/installCommand";
 
-export type DesktopBuildId = "macos" | "macos-arm64" | "linux-x64" | "linux-arm64";
+export type DesktopBuildId = "macos" | "macos-arm64" | "linux-x64" | "linux-arm64" | "windows";
 
 export type DesktopBuild = {
   id: DesktopBuildId;
@@ -46,6 +51,8 @@ export const DESKTOP_BUILD = {
   },
   "linux-x64": { id: "linux-x64", name: "Linux (x64)", detail: "AppImage", href: DESKTOP_DOWNLOAD_LINUX_X64_URL },
   "linux-arm64": { id: "linux-arm64", name: "Linux (ARM64)", detail: "AppImage", href: DESKTOP_DOWNLOAD_LINUX_ARM64_URL },
+  // One installer for both CPUs: it picks the app for the PC it runs on.
+  windows: { id: "windows", name: "Windows", detail: "x64 and ARM", href: DESKTOP_DOWNLOAD_WINDOWS_URL },
 } as const satisfies Record<DesktopBuildId, DesktopBuild>;
 
 /**
@@ -56,16 +63,20 @@ export const DESKTOP_BUILDS: readonly DesktopBuild[] = [
   DESKTOP_BUILD.macos,
   DESKTOP_BUILD["linux-x64"],
   DESKTOP_BUILD["linux-arm64"],
+  DESKTOP_BUILD.windows,
 ];
 
 /**
  * What the visitor is on, as far as the desktop download cares:
  * - a `DesktopBuildId`: that build suits this computer (`macos` also covers a Mac of unknown CPU);
  * - `linux`: Linux, but the browser did not say which CPU (or it is one with no build);
- * - `windows`, `mobile`: no desktop build runs here (`mobile` covers phones and tablets, iPad included);
+ * - `windows` is a `DesktopBuildId` too: one installer serves both of its CPUs;
+ * - `windows-arm64`: Windows whose browser said ARM, for Harness Device's ARM64 installer; the desktop
+ *   app's one Windows installer serves it as it does `windows`;
+ * - `mobile`: no desktop build runs here (phones and tablets, iPad included);
  * - `unknown`: anything else, ChromeOS included. Pages treat it like no detection at all.
  */
-export type VisitorPlatform = DesktopBuildId | "linux" | "windows" | "mobile" | "unknown";
+export type VisitorPlatform = DesktopBuildId | "windows-arm64" | "linux" | "mobile" | "unknown";
 
 /**
  * `DESKTOP_BUILDS` as this visitor should see them: on an ARM Mac, macOS's row (still named "macOS")
@@ -154,7 +165,8 @@ export async function detectVisitorPlatform(snapshot: NavigatorSnapshot): Promis
         // Anything short of a definite ARM answer keeps the build every Mac can run as before.
         return (await cpuFromClientHints(data)) === "arm64" ? "macos-arm64" : "macos";
       case "Windows":
-        return "windows";
+        // As on a Mac, only a definite ARM answer leaves x64, the build every Windows 11 PC runs.
+        return (await cpuFromClientHints(data)) === "arm64" ? "windows-arm64" : "windows";
       case "Android":
       case "iOS":
         return "mobile";

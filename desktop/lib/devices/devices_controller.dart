@@ -9,15 +9,24 @@ import 'device_hosts.dart';
 
 enum HarnessDeviceModel {
   harness('Harness'),
-  pro('Harness Pro');
+  pro('Harness Pro'),
+  max('Harness Max');
 
   const HarnessDeviceModel(this.label);
   final String label;
+
+  /// A new device's model: its status's board ('max', 'pro'); anything else
+  /// is Harness.
+  static HarnessDeviceModel ofBoard(String? board) => switch (board) {
+    'max' => max,
+    'pro' => pro,
+    _ => harness,
+  };
 }
 
 /// A saved identity and the latest state of that particular piece of hardware.
-/// Retail models are labels chosen during setup: production USB firmware does
-/// not report a retail SKU, so a touch-controller name must not imply Pro.
+/// A new device takes its model from its board (pro, max); a model someone
+/// saved is kept. A touch-controller name (`hw`) never implies one.
 class HarnessDevice {
   const HarnessDevice({
     required this.key,
@@ -43,6 +52,10 @@ class HarnessDevice {
       ? !status.settings!.round
       : status.hw == 'harness-pro';
 
+  /// A Max's 8.8" bar screen; the board chooses its picture, as the shape
+  /// chooses the others', never the model label.
+  bool get hasBarDisplay => status.isMax;
+
   bool get canEdit =>
       hostOnline &&
       hostAvailable &&
@@ -58,7 +71,7 @@ class HarnessDevice {
       ? 'Updating'
       : status.attached
       ? 'Connected'
-      : 'Disconnected';
+      : status.problem ?? 'Disconnected';
 
   HarnessDevice copyWith({
     String? name,
@@ -119,9 +132,9 @@ class HarnessDevice {
           : 'This computer',
       hostOnline: false,
       local: raw['machineId'] == null || raw['machineId'] == 'local',
-      model: raw['model'] == 'pro'
-          ? HarnessDeviceModel.pro
-          : HarnessDeviceModel.harness,
+      model:
+          HarnessDeviceModel.values.asNameMap()[raw['model']] ??
+          HarnessDeviceModel.harness,
       status: DialStatus.fromJson({
         ...Map<String, dynamic>.from(raw['status'] as Map),
         'attached': false,
@@ -231,7 +244,7 @@ class DevicesController extends ChangeNotifier {
 
   void _sync() {
     if (_disposed || !loaded) return;
-    final before = jsonEncode(_devices.values.map((d) => d.toJson()).toList());
+    final before = _library();
     final seen = <String>{};
     final sources =
         hosts?.hosts ??
@@ -282,6 +295,7 @@ class DevicesController extends ChangeNotifier {
           hw: live.hw ?? known?.status.hw,
           board: live.board ?? known?.status.board,
           updating: live.updating,
+          problem: live.problem,
           // A disconnect frame may omit readings. Preserve them for reference,
           // but require fresh settings when a connected device greets us again.
           settings:
@@ -299,7 +313,7 @@ class DevicesController extends ChangeNotifier {
             HarnessDevice(
               key: key,
               name: number == 1 ? 'My Harness' : 'Harness $number',
-              model: HarnessDeviceModel.harness,
+              model: HarnessDeviceModel.ofBoard(observed.board),
               status: observed,
               machineId: host.id,
               machineName: host.name,
@@ -347,7 +361,7 @@ class DevicesController extends ChangeNotifier {
         _finish(key, 'Device disconnected. Reconnect to change its settings.');
       }
     }
-    final after = jsonEncode(_devices.values.map((d) => d.toJson()).toList());
+    final after = _library();
     if (before != after) _save(after);
     notifyListeners();
   }
@@ -359,9 +373,18 @@ class DevicesController extends ChangeNotifier {
       return;
     }
     _devices[key] = device.copyWith(name: clean, model: model);
-    _save(jsonEncode(_devices.values.map((d) => d.toJson()).toList()));
+    _save(_library());
     notifyListeners();
   }
+
+  /// What is saved: a device that has never greeted with a MAC is any USB
+  /// board the daemon could not open, not a dial, so it is shown only live.
+  String _library() => jsonEncode(
+    _devices.values
+        .where((d) => d.status.mac != null)
+        .map((d) => d.toJson())
+        .toList(),
+  );
 
   void _save(String encoded) {
     final store = storage;
@@ -387,7 +410,7 @@ class DevicesController extends ChangeNotifier {
       await load();
     }
     if (!_disposed) {
-      _save(jsonEncode(_devices.values.map((d) => d.toJson()).toList()));
+      _save(_library());
     }
   }
 

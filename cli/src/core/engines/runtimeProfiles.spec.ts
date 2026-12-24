@@ -25,7 +25,7 @@ function setup(isolated = true) {
   })
   const profiles = createRuntimeProfiles({ local, handles: engine => isolated && engine === 'codex',
     resolve: value => [session.agentId, session.sessionId].includes(value) ? session : undefined,
-    transport: { read, connected: vi.fn(), disconnected: vi.fn() } })
+    transport: { read, connected: vi.fn(), disconnected: vi.fn() }, saveVersion: vi.fn() })
   active.push(profiles)
   return { session, target: { ...target, id }, local, read, profiles }
 }
@@ -44,6 +44,10 @@ describe('runtime profile routing', () => {
     expect(await p.effortAllowed(s, t.target.model, 'low', null)).toBe(false)
     expect(await p.codexCatalog(s)).toMatchObject([{ slug: t.target.model }])
     expect(await p.modelsForSessions([s])).toEqual([{ id: t.target.id, displayName: 'Worker choice' }])
+    // Only an inline reader knows a workspace: a worker's session has none, and the inline one is not asked.
+    const workspace = vi.spyOn(t.local, 'workspace').mockReturnValue('/inline/workspace')
+    expect(p.workspace(s)).toBeNull()
+    expect(workspace).not.toHaveBeenCalled()
     expect(inline).not.toHaveBeenCalled()
     expect(() => p.ingest(s, '{}')).toThrow('ENGINE_INVALID_REQUEST')
     expect(() => p.hydrate(s, [])).toThrow('ENGINE_INVALID_REQUEST')
@@ -112,10 +116,12 @@ describe('runtime profile routing', () => {
     const config = vi.spyOn(local, 'ingestConfig').mockResolvedValue(true)
     const raw = vi.spyOn(local, 'ingest').mockReturnValue(false)
     const hydrate = vi.spyOn(local, 'hydrate').mockImplementation(() => {})
+    const evidence = vi.spyOn(local, 'evidence').mockReturnValue(true)
+    const hydrateEvidence = vi.spyOn(local, 'hydrateEvidence').mockImplementation(() => {})
     const fields = vi.spyOn(local, 'transcriptFields').mockReturnValue(['model'])
     const stage = { ingest: vi.fn(), commit: vi.fn() }
     vi.spyOn(local, 'beginHydrate').mockReturnValue(stage)
-    vi.spyOn(local, 'supportsControl').mockReturnValue(true)
+    vi.spyOn(local, 'supportsControl').mockResolvedValue(true)
     vi.spyOn(local, 'effortAllowed').mockReturnValue(true)
     vi.spyOn(local, 'codexCatalog').mockResolvedValue([])
     vi.spyOn(local, 'modelsForSession').mockResolvedValue([])
@@ -123,12 +129,18 @@ describe('runtime profile routing', () => {
     expect(await p.ingestConfig(s)).toBe(true); expect(config).toHaveBeenCalledWith(s, false)
     expect(p.ingest(s, '{}')).toBe(false); expect(raw).toHaveBeenCalledWith(s, '{}', false)
     p.hydrate(s, []); expect(hydrate).toHaveBeenCalledWith(s, [])
+    expect(p.evidence(s, [{ model: 'from-worker' }])).toBe(true)
+    expect(evidence).toHaveBeenCalledWith(s, [{ model: 'from-worker' }])
+    p.hydrateEvidence(s, [{ model: 'from-fold' }])
+    expect(hydrateEvidence).toHaveBeenCalledWith(s, [{ model: 'from-fold' }])
     expect(p.transcriptFields(s, '{}')).toEqual(['model']); expect(fields).toHaveBeenCalled()
     expect(p.beginHydrate(s)).toBe(stage)
     expect(await p.supportsControl(s)).toBe(true)
     expect(await p.effortAllowed(s, 'model', 'high', null)).toBe(true)
     expect(await p.codexCatalog(s)).toEqual([])
     expect(await p.modelsForSession(s)).toEqual([])
+    vi.spyOn(local, 'workspace').mockReturnValue('/openclaw/workspace')
+    expect(p.workspace(s)).toBe('/openclaw/workspace')
     expect((await p.prepareFrames(s, [frame(undefined)]))()).toBe(true)
     expect(p.getState('missing')).toEqual(blankRuntimeState())
     expect(p.selectedModel(s)).toBeNull()

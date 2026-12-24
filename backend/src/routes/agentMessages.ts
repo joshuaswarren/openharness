@@ -12,11 +12,11 @@ const sharedId = z.string().regex(/^[a-f0-9]{24}$/)
 const DAY = 86_400_000
 
 const STATUS: Record<string, number> = { FORBIDDEN: 403, STALE_ROSTER: 409, ROSTER_TOO_LARGE: 413, SELF_INVITE: 400,
-  TAB_FULL: 409, NOT_FOUND: 404, EXPIRED: 410 }
+  TAB_FULL: 409, ALREADY_MEMBER: 409, NOT_FOUND: 404, EXPIRED: 410 }
 const MESSAGE: Record<string, string> = {
   FORBIDDEN: 'Only the tab\'s owner, from the computer that shares it, can do that.',
   STALE_ROSTER: 'A newer roster is already shared.', ROSTER_TOO_LARGE: 'The roster is too large.',
-  SELF_INVITE: 'You are already in this tab.', TAB_FULL: 'This tab has 8 people already.',
+  SELF_INVITE: 'You are already in this tab.', TAB_FULL: 'This tab has 8 people already.', ALREADY_MEMBER: 'They are already in this tab.',
   NOT_FOUND: 'This invitation is no longer available.', EXPIRED: 'This invitation expired.',
 }
 /** A move's refusals mean something else than the same codes elsewhere: they are told in words of their own. */
@@ -46,6 +46,8 @@ const rosterBody = z.object({
 const moveBody = z.object({ machineId: z.string().min(1).max(200) }).strict()
 const tabBody = z.object({
   enabled: z.boolean().optional(),
+  // The tab has no leader (#5165). An older Desktop still sends one: its shape is checked as before, then it is
+  // dropped. A malformed body still fails; a well-formed leader is no longer refused for the harness it names.
   leader: z.object({ machineId: z.string().min(1).max(200), agentId: z.string().min(1).max(160) }).strict().nullable().optional(),
 }).strict().refine(b => b.enabled !== undefined || b.leader !== undefined)
 const inviteBody = z.object({
@@ -65,11 +67,11 @@ export async function agentMessagesRoutes(app: FastifyInstance): Promise<void> {
     const parsed = tabId.safeParse(req.params.tabId)
     if (!parsed.success) return sendError(reply, 'Choose a tab on your desk.', 'INVALID_TAB', 400)
     const userId = req.user!.sub
-    const result = await setAgentMessages(userId, parsed.data, req.body)
-    if ('error' in result) return sendError(reply, 'Choose a harness in this tab.', 'INVALID_LEADER', 400)
+    const { enabled } = req.body
+    const result = await setAgentMessages(userId, parsed.data, { enabled })
     // Every daemon of the account re-reads its directory on `desk_changed`, and every window its tabs: the
-    // account's existing invalidation, with the desk itself unchanged.
-    void publishDeskChanged(userId, { revision: 0 })
+    // account's existing invalidation, with the desk itself unchanged. A leader alone wrote nothing: no one is told.
+    if (enabled !== undefined) void publishDeskChanged(userId, { revision: 0 })
     sendSuccess(reply, result)
   })
 

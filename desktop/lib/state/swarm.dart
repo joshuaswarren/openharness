@@ -1,6 +1,7 @@
 import 'dart:ui' show Size;
 
 import '../core/models.dart' show Agent, isAutomaticHarnessName, kUntitledPane;
+import 'desk_sync.dart' show deskMaxArrangedTiles;
 import 'pane_preset.dart';
 import 'pane_arrangement.dart';
 import 'terminal_pane.dart';
@@ -33,16 +34,12 @@ class Swarm {
   /// Marks a deliberately opened tab so subsequent actions use its destination.
   bool isNewTabPage;
   bool get isBlankNewTab =>
-      isNewTabPage &&
-      (kind == 'harness' || (isSuperTab && superTabId == null)) &&
-      panes.isEmpty &&
-      presets.isEmpty;
-  bool get isSuperTab => kind == 'superTab';
-  String? superTabId;
+      isNewTabPage && kind == 'harness' && panes.isEmpty && presets.isEmpty;
   bool get isStore => kind == 'store';
   bool get isCompanions => kind == 'companions';
   bool get isDevices => kind == 'devices';
   bool get isUtility => isStore || isCompanions || isDevices;
+
   bool get isOrchestrator =>
       kind == 'orchestrator' &&
       orchestratorId != null &&
@@ -104,12 +101,27 @@ class Swarm {
   }
 
   bool get isEmptyStarter =>
-      !isSuperTab && name == defaultName && panes.isEmpty && presets.isEmpty;
+      name == defaultName && panes.isEmpty && presets.isEmpty;
 
   PaneArrangement? get manualLayout => paneSizes['${panes.length}:manual'];
 
+  /// Whether the tab is in List (#5144). Choosing List writes it for every
+  /// count 2 to [deskMaxArrangedTiles] and a grid card removes it for all of
+  /// them, so this one rule holds while panes arrive and close, at every
+  /// count.
+  bool get inList => presets.containsValue(PanePreset.list);
+
+  /// The shape chosen for [count] panes goes back to its default, as a pane
+  /// arriving or closing asks — except in List, which is every count's.
+  void forgetPreset(int count) {
+    if (!inList) presets.remove(count);
+  }
+
   List<TerminalPane> get panesInReadingOrder {
     final ordered = panes.toList();
+    // List's rows are the order itself; an arrangement saved for the grid
+    // (the desk's frozen default, an older Desktop's) does not reorder them.
+    if (inList) return ordered;
     final layout = arranged?.tiles.length == panes.length
         ? arranged
         : manualLayout;
@@ -126,7 +138,11 @@ class Swarm {
     return ordered;
   }
 
+  /// Keeps [arrangement] for [key], unless it has more tiles than a tab is
+  /// sized by hand ([deskMaxArrangedTiles]): past that it is Main left or
+  /// List and draws no saved sizes.
   void savePaneSizes(String key, PaneArrangement arrangement) {
+    if (arrangement.tiles.length > deskMaxArrangedTiles) return;
     paneSizes[key] = arrangement;
     while (paneSizes.length > 64) {
       paneSizes.remove(paneSizes.keys.first);
@@ -150,8 +166,11 @@ class Swarm {
       paneSizes.remove('2:manual');
     }
     // Every removal returns to the default for the remaining count, including
-    // when that count has an older preset or dragged proportions saved.
-    presets.remove(panes.length);
+    // when that count has an older preset or dragged proportions saved. A tab
+    // in List stays in List. A close from past [deskMaxArrangedTiles] back to
+    // it keeps the shape chosen there (#5612): the tab was Main left only for
+    // being too big, so the person's earlier layout comes back. Its sizes go.
+    if (panes.length < deskMaxArrangedTiles) forgetPreset(panes.length);
     paneSizes.removeWhere((key, _) => key.startsWith('${panes.length}:'));
     pinnedSlots.remove(pane.id);
     // Keep pins attached to their panes without undoing the visible order.
@@ -181,7 +200,6 @@ class Swarm {
       if (titleMachineId != null) 'titleMachineId': titleMachineId,
       if (titleAgentId != null) 'titleAgentId': titleAgentId,
       if (kind != 'harness') 'kind': kind,
-      if (superTabId != null) 'superTabId': superTabId,
       if (isOrchestrator) 'orchestratorId': orchestratorId,
       if (isOrchestrator) 'orchestratorMachineId': orchestratorMachineId,
       'focus': agents.indexWhere((p) => p.id == focusedPaneId),
@@ -262,7 +280,6 @@ class ClosedSwarm extends ClosedWork {
        titleMachineId = swarm.titleMachineId,
        titleAgentId = swarm.titleAgentId,
        kind = swarm.kind,
-       superTabId = swarm.superTabId,
        orchestratorId = swarm.orchestratorId,
        orchestratorMachineId = swarm.orchestratorMachineId,
        gridColumns = swarm.gridColumns,
@@ -291,7 +308,6 @@ class ClosedSwarm extends ClosedWork {
 
   /// So a closed store tab reopens as the store, not as an empty harness tab.
   final String kind;
-  final String? superTabId;
   final String? orchestratorId, orchestratorMachineId;
   final String? engine;
   final int index;

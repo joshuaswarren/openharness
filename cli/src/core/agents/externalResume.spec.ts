@@ -10,13 +10,27 @@ import type { ProcessView, RunningProcess } from '../../lib/sessionSearch/extern
 import { createExternalSessions } from '../../services/externalSessions.js'
 import { createExternalResumes, type ExternalResumeDeps } from './externalResume.js'
 import { stopExternalOwner } from './externalOwner.js'
+import { moveHeldLine } from '../../lib/hostMove/moveAgent.js'
+import { checkFolder, checkFolderAgain } from '../../lib/folderCheck.js'
+import { FOLDER_HELD, FOLDER_NOT_ANSWERING } from '../../lib/workspaceCheck.js'
 vi.mock('./externalOwner.js', () => ({ stopExternalOwner: vi.fn(async () => false) }))
+vi.mock('../../lib/folderCheck.js', async (real) => {
+  const actual = await real<typeof import('../../lib/folderCheck.js')>()
+  return { ...actual, checkFolder: vi.fn(actual.checkFolder), checkFolderAgain: vi.fn(actual.checkFolderAgain) }
+})
 
 const cwd = mkdtempSync(join(tmpdir(), 'external-resume-'))
 afterAll(() => rmSync(cwd, { recursive: true, force: true }))
 const controllers: ReturnType<typeof createExternalResumes>[] = []
-beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(1000); vi.spyOn(console, 'warn').mockImplementation(() => {}) })
-afterEach(() => { for (const controller of controllers.splice(0)) controller.stop(); vi.restoreAllMocks(); vi.useRealTimers() })
+beforeEach(() => {
+  // The engine lookup reads PATH: never the worker's, whose folders decide what engineBin.ts covers (#4983).
+  vi.stubEnv('PATH', '')
+  vi.useFakeTimers(); vi.setSystemTime(1000); vi.spyOn(console, 'warn').mockImplementation(() => {})
+})
+afterEach(() => {
+  vi.unstubAllEnvs()
+  for (const controller of controllers.splice(0)) controller.stop(); vi.restoreAllMocks(); vi.useRealTimers()
+})
 const fact = { sessionId: 'conversation', engine: 'claude' as const, cwd, title: 'Named conversation', origin: 'terminal' as const, mtime: 1, transcriptPath: join(cwd, 'conversation.jsonl') }
 const processOwner = { pid: 7, engine: 'claude' as const, tty: '/dev/fixture-terminal', record: '/fixture/record' }
 const free = (request: ExternalSessionRequest): ExternalSessionAnswer => ({ ok: true, request, session: { ...fact, sessionId: request.sessionId }, owner: null, generation: null, busy: false })
@@ -32,7 +46,7 @@ function setup() {
   const conflict: ExternalResumeDeps['registry']['externalConflict'] = (ids, except) => [...rows.values()].find(row => row.agentId !== except && externalReservations(row).some(id => ids.includes(id)))
   const registry: ExternalResumeDeps['registry'] = {
     byAgent: id => rows.get(id), list: () => [...rows.values()], externalConflict: conflict,
-    openPendingAgent: vi.fn(given => {
+    openPendingAgent: vi.fn(async given => {
       if (conflict(externalReservations({ sessionId: '', externalResume: given.externalResume }))) return null
       const row = { ...given, schemaVersion: 2, agentId: `agent-${++next}`, sessionId: '', registeredAt: 1,
         boundAt: null, processIdentity: null, active: false, launch: { state: 'held', service: 'search', detail: externalUnavailable().detail },
@@ -40,36 +54,40 @@ function setup() {
       } as RegisteredSession
       rows.set(row.agentId, row); return row
     }),
-    setExternalResume: vi.fn((id, intent) => {
+    setExternalResume: vi.fn(async (id, intent, authority) => {
+      await authority?.refresh?.()
+      if (authority?.current?.() === false) return null
       const old = rows.get(id)
       if (!old || conflict(externalReservations({ sessionId: intent.phase === 'admitted' ? intent.session!.sessionId : '', externalResume: intent }), id)) return null
       const row = { ...old, externalResume: structuredClone(intent), ...(intent.phase === 'admitted' ? { sessionId: intent.session!.sessionId, cwd: intent.session!.cwd, resumeOnly: true as const } : {}) }
       rows.set(id, row); return row
     }),
     setLaunch: vi.fn((id, launch) => { const row = rows.get(id); if (!row) return null; row.launch = launch; return row }),
-    finishExternalCancellation: vi.fn(id => rows.delete(id)),
+    finishExternalCancellation: vi.fn(async id => rows.delete(id)),
   }
   let paneSequence = 0
-  const create = vi.fn<NonNullable<ExternalResumeDeps['tmux']>['create']>(async request => {
+  const create = vi.fn<NonNullable<ExternalResumeDeps['backend']>['create']>(async request => {
     if (request.current?.() === false) return { state: 'failed', dispatch: 'not_started', reason: 'cancelled' }
     const paneId = `%${++paneSequence}`
     panes.set(paneId, request.command!.at(-1)!)
     return { state: 'succeeded', dispatch: 'executed', runtime: { backend: 'tmux', paneId } }
   })
-  const killHeld = vi.fn<NonNullable<ExternalResumeDeps['tmux']>['killHeld']>(async (runtime, token, current) => {
+  const killHeld = vi.fn<NonNullable<NonNullable<ExternalResumeDeps['backend']>['killHeld']>>(async (runtime, token, current) => {
     if (!current() || panes.has(runtime.paneId) && panes.get(runtime.paneId) !== token) return { state: 'failed', dispatch: 'not_started', reason: 'pane changed' }
     panes.delete(runtime.paneId); return { state: 'succeeded', dispatch: 'executed' }
   })
   const inspect = vi.fn(async (request: ExternalSessionRequest) => free(request))
   const deps: ExternalResumeDeps = {
-    registry, tmux: { create, killHeld }, inspect, generation: () => 1,
+    registry, backend: { create, killHeld }, inspect, generation: () => 1,
+    // Each pane's own backend: here the one adoption panes open on, while there is one.
+    backendFor: vi.fn(() => deps.backend ?? undefined),
     stopped: vi.fn(() => []), cancelled: () => cancelled,
     waiting: vi.fn(async row => panes.get(row.tmuxPane) === row.externalResume?.token),
     preflight: vi.fn(async () => null), announce: vi.fn(), launch: vi.fn(),
-    forget: vi.fn(id => { expect(rows.has(id)).toBe(false) }),
+    forget: vi.fn(async id => { expect(rows.has(id)).toBe(false) }),
     stopOwner: vi.fn(async (_owner, control) => {
       if (!control.current() || !await control.same()) return false
-      control.beforeSignal?.('SIGTERM'); control.afterSignal?.('SIGTERM')
+      await control.beforeSignal?.('SIGTERM'); await control.afterSignal?.('SIGTERM')
       inspect.mockImplementation(async request => free(request))
       return true
     }),
@@ -82,6 +100,40 @@ function setup() {
   }
   return { deps, registry, rows, panes, inspect, create, killHeld, controller, stage, cancelWork: () => { cancelled = true } }
 }
+
+it.each(['conversation', 'cancelled', 'signal owner'] as const)('holds external effects when %s changes during durable preparation', async change => {
+  const test = setup()
+  const persist = vi.mocked(test.registry.setExternalResume).getMockImplementation()!
+  if (change === 'signal owner') test.inspect.mockImplementation(async request => held(request))
+  vi.mocked(test.registry.setExternalResume).mockImplementation(async (id, intent, authority) => {
+    if (change === 'signal owner' ? intent.signal === 'prepared' : intent.phase === 'admitted') {
+      if (change === 'cancelled') test.cancelWork()
+      else test.inspect.mockImplementation(async request => change === 'signal owner'
+        ? { ...held(request), owner: { ...processOwner, pid: 8 } } as ExternalSessionAnswer
+        : { ...free(request), session: { ...fact, transcriptPath: join(cwd, 'replacement.jsonl') } } as ExternalSessionAnswer)
+    }
+    return persist(id, intent, authority)
+  })
+  const id = await test.stage(change === 'signal owner' ? { takeOver: 'now' } : {})
+  await test.controller.settled()
+  expect(test.rows.get(id)?.externalResume?.phase).not.toBe('admitted')
+  expect(test.rows.get(id)?.externalResume?.signal).not.toBe('sent')
+  expect(test.deps.launch).not.toHaveBeenCalled()
+})
+
+it('opens no conversation of an agent a stopped move may still run beside, by its id or an alias the search names', async () => {
+  for (const [asked, aliases] of [['conversation', []], ['other', ['conversation']]] as const) {
+    const test = setup()
+    test.deps.heldConversation = (sessionId) => sessionId === 'conversation' ? 'a1' : null
+    test.inspect.mockImplementation(async (request) => ({ ...free(request), session: { ...fact, sessionId: request.sessionId, aliases: [...aliases] } }) as ExternalSessionAnswer)
+    const warn = vi.mocked(console.warn)
+    warn.mockClear()
+    expect(await test.controller.create(input({ resumeSessionId: asked }))).toMatchObject({ ok: false, error: 'AGENT_BUSY' })
+    expect(test.create).not.toHaveBeenCalled()
+    expect(test.rows.size).toBe(0)
+    expect(warn).toHaveBeenCalledWith(moveHeldLine('a1'))
+  }
+})
 
 it('persists an inert held intent during search outage, then admits and launches the exact conversation', async () => {
   const test = setup(); test.inspect.mockResolvedValue(externalUnavailable('Reader unavailable.'))
@@ -111,7 +163,13 @@ it('preserves known refusals before creating a pane, but holds thrown or malform
   expect(await test.controller.create(input())).toMatchObject({ ok: false, error: 'SESSION_NOT_FOUND' })
   expect(test.create).not.toHaveBeenCalled()
   expect(await test.controller.create(input({ engine: 'terminal' }))).toMatchObject({ error: 'INVALID_SESSION' })
-  test.deps.tmux = null
+  test.deps.backend = null
+  expect(await test.controller.create(input())).toMatchObject({ error: 'TMUX_UNAVAILABLE' })
+  // The configured backend's own code where there is none (Windows: the pty host).
+  test.deps.noBackendCode = 'PTY_HOST_UNAVAILABLE'
+  expect(await test.controller.create(input())).toMatchObject({ error: 'PTY_HOST_UNAVAILABLE' })
+  // A backend that cannot close a waiting pane by its token is still tmux's refusal, as before.
+  test.deps.backend = { create: test.create } as never
   expect(await test.controller.create(input())).toMatchObject({ error: 'TMUX_UNAVAILABLE' })
 })
 
@@ -153,8 +211,8 @@ it('checks the prepared executable after durably saving a signal intent before t
   test.inspect.mockImplementation(async request => held(request))
   vi.mocked(test.deps.preflight).mockResolvedValue({ current: () => nativeCurrent })
   const save = vi.mocked(test.registry.setExternalResume).getMockImplementation()!
-  vi.mocked(test.registry.setExternalResume).mockImplementation((id, intent) => {
-    const row = save(id, intent)
+  vi.mocked(test.registry.setExternalResume).mockImplementation(async (id, intent, authority) => {
+    const row = await save(id, intent, authority)
     if (intent.signal === 'prepared') nativeCurrent = false
     return row
   })
@@ -258,7 +316,7 @@ it.each(['binding', 'stopped'] as const)('a new %s fences signals even after the
     if (kind === 'binding') test.rows.set('other', { agentId: 'other', sessionId: 'conversation' } as RegisteredSession)
     else vi.mocked(test.deps.stopped).mockReturnValue([{ sessionId: 'conversation' }])
     expect(control.current()).toBe(false)
-    expect(() => control.beforeSignal?.('SIGTERM')).toThrow('Signal intent could not be saved')
+    await expect(control.beforeSignal?.('SIGTERM')).rejects.toThrow('Signal intent could not be saved')
     return false
   })
   const id = await test.stage({ takeOver: 'idle' }); await test.controller.settled()
@@ -336,7 +394,7 @@ it('holds storage/preflight failures and known late refusals without launching o
   for (const mode of ['storage', 'null-commit', 'preflight', 'throws', 'late-missing'] as const) {
     const test = setup()
     if (mode === 'storage') vi.mocked(test.registry.setExternalResume).mockImplementation(() => { throw new Error('disk full') })
-    if (mode === 'null-commit') vi.mocked(test.registry.setExternalResume).mockReturnValue(null)
+    if (mode === 'null-commit') vi.mocked(test.registry.setExternalResume).mockResolvedValue(null)
     if (mode === 'preflight') vi.mocked(test.deps.preflight).mockResolvedValue({ detail: 'Engine unavailable.' })
     if (mode === 'throws') vi.mocked(test.deps.preflight).mockRejectedValue(new Error('preparation unreadable'))
     if (mode === 'late-missing') test.inspect.mockImplementationOnce(async request => free(request)).mockImplementation(async request => ({ ...free(request), session: null }))
@@ -349,7 +407,7 @@ it('holds storage/preflight failures and known late refusals without launching o
 it('does not begin stopping an owner when the quitting journal cannot commit', async () => {
   const test = setup(); test.inspect.mockImplementation(async request => held(request))
   const save = test.registry.setExternalResume
-  test.registry.setExternalResume = (id, intent) => intent.phase === 'quitting' ? null : save(id, intent)
+  test.registry.setExternalResume = async (id, intent, authority) => intent.phase === 'quitting' ? null : save(id, intent, authority)
   const id = await test.stage({ takeOver: 'idle' }); await test.controller.settled()
   expect(test.rows.get(id)?.externalResume?.phase).toBe('waiting')
   expect(test.deps.stopOwner).not.toHaveBeenCalled()
@@ -362,11 +420,39 @@ it('reserves stopped conversations before any pane exists and cleans up an alloc
   expect(await test.controller.create(input())).toMatchObject({ error: 'SESSION_IN_HARNESS' })
   expect(test.create).not.toHaveBeenCalled()
   vi.mocked(test.deps.stopped).mockReturnValue([])
-  vi.mocked(test.registry.openPendingAgent).mockReturnValue(null)
+  vi.mocked(test.registry.openPendingAgent).mockResolvedValue(null)
   expect(await test.controller.create(input())).toMatchObject({ ok: false })
   expect(test.panes.size).toBe(0)
   expect(test.killHeld).toHaveBeenCalledTimes(3)
   expect(test.deps.launch).not.toHaveBeenCalled()
+})
+
+it('opens and cancels an adoption on a ptyhost pane through that pane\'s own backend', async () => {
+  const test = setup(); test.inspect.mockResolvedValue(externalUnavailable())
+  const pty = { backend: 'ptyhost' as const, instance: 'p1', paneId: '%3' }
+  test.create.mockImplementationOnce(async request => {
+    test.panes.set(pty.paneId, request.command!.at(-1)!)
+    return { state: 'succeeded', dispatch: 'executed', runtime: pty }
+  })
+  const id = await test.stage(); await test.controller.settled()
+  expect(test.rows.get(id)!.runtimes).toEqual([pty])
+  const ptyKill = vi.fn(async (..._args: unknown[]) => ({ state: 'succeeded' as const, dispatch: 'executed' as const }))
+  vi.mocked(test.deps.backendFor).mockImplementation(runtime => runtime.backend === 'ptyhost' ? { killHeld: ptyKill } : undefined)
+  expect(await test.controller.cancel(test.rows.get(id)!)).toBe(true)
+  expect(ptyKill).toHaveBeenCalledExactlyOnceWith(pty, test.rows.get(id)?.externalResume?.token ?? expect.any(String), expect.any(Function))
+  expect(test.killHeld).not.toHaveBeenCalled()
+  expect(test.deps.forget).toHaveBeenCalledWith(id)
+})
+
+it('refuses to cancel when any of its panes is on a backend that cannot close a held pane', async () => {
+  const test = setup(); test.inspect.mockResolvedValue(externalUnavailable())
+  const id = await test.stage(); await test.controller.settled()
+  const row = test.rows.get(id)!
+  row.runtimes = [...row.runtimes, { backend: 'ptyhost', instance: 'p1', paneId: '%3' }]
+  vi.mocked(test.deps.backendFor).mockImplementation(runtime => runtime.backend === 'tmux' ? test.deps.backend! : { })
+  await expect(test.controller.cancel(row)).rejects.toThrow('The waiting pane could not be verified.')
+  expect(test.killHeld).not.toHaveBeenCalled()
+  expect(test.rows.has(id)).toBe(true)
 })
 
 it('refuses every unverified cancellation boundary without forgetting or archiving its intent', async () => {
@@ -374,10 +460,10 @@ it('refuses every unverified cancellation boundary without forgetting or archivi
     const test = setup(); test.inspect.mockResolvedValue(externalUnavailable())
     const id = await test.stage(); await test.controller.settled()
     const row = test.rows.get(id)!
-    if (failure === 'save') vi.mocked(test.registry.setExternalResume).mockReturnValue(null)
-    if (failure === 'tmux') test.deps.tmux = null
+    if (failure === 'save') vi.mocked(test.registry.setExternalResume).mockResolvedValue(null)
+    if (failure === 'tmux') test.deps.backend = null
     if (failure === 'route') row.runtimes = []
-    if (failure === 'commit') vi.mocked(test.registry.finishExternalCancellation).mockReturnValue(false)
+    if (failure === 'commit') vi.mocked(test.registry.finishExternalCancellation).mockResolvedValue(false)
     if (failure === 'replaced-during-close') test.killHeld.mockImplementation(async () => {
       test.rows.get(id)!.runtimes = [{ backend: 'tmux', paneId: '%99' }]
       return { state: 'succeeded', dispatch: 'executed' }
@@ -412,13 +498,13 @@ it('keeps exact signal intent and receipt failures from admitting an external co
     const test = setup(); test.inspect.mockImplementation(async request => held(request))
     vi.mocked(test.deps.stopOwner!).mockImplementation(async (_owner, control) => {
       expect(await control.same()).toBe(true)
-      if (failure === 'kill') { control.beforeSignal?.('SIGKILL'); control.afterSignal?.('SIGKILL'); return false }
+      if (failure === 'kill') { await control.beforeSignal?.('SIGKILL'); await control.afterSignal?.('SIGKILL'); return false }
       if (failure === 'cancel-then-false' || failure === 'cancel-then-true') { test.cancelWork(); return failure === 'cancel-then-true' }
-      if (failure === 'before') vi.mocked(test.registry.setExternalResume).mockReturnValue(null)
+      if (failure === 'before') vi.mocked(test.registry.setExternalResume).mockResolvedValue(null)
       if (failure === 'cancel-before') test.cancelWork()
-      control.beforeSignal?.('SIGTERM')
-      if (failure === 'after') vi.mocked(test.registry.setExternalResume).mockReturnValue(null)
-      control.afterSignal?.('SIGTERM')
+      await control.beforeSignal?.('SIGTERM')
+      if (failure === 'after') vi.mocked(test.registry.setExternalResume).mockResolvedValue(null)
+      await control.afterSignal?.('SIGTERM')
       return true
     })
     const id = await test.stage({ takeOver: 'idle' }); await test.controller.settled()
@@ -441,7 +527,7 @@ it('fences the last read, the last pane check, and a failed final durable admiss
     let paneChecks = 0
     vi.mocked(test.deps.waiting).mockImplementation(async () => { if (++paneChecks === 2 && point === 'pane') test.cancelWork(); return true })
     const persist = test.registry.setExternalResume
-    if (point === 'commit') test.registry.setExternalResume = (id, intent) => intent.phase === 'admitted' ? null : persist(id, intent)
+    if (point === 'commit') test.registry.setExternalResume = async (id, intent, authority) => intent.phase === 'admitted' ? null : persist(id, intent, authority)
     await test.stage(); await test.controller.settled()
     expect(test.deps.launch).not.toHaveBeenCalled()
     test.controller.stop()
@@ -539,4 +625,63 @@ it('launches a conversation held behind a record-less Claude in its folder once 
     await vi.advanceTimersByTimeAsync(4000)
     expect(test.deps.launch).toHaveBeenCalledOnce()
   } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+// A folder whose computer does not answer is asked again at every pass, so its adoption starts by itself when it does:
+// held for `folder` in the restore's words, and counted with the start's rows held for a folder (heldLaunches.ts).
+it.each(['first read', 'preflight', 'final read'] as const)('holds an adoption for its folder when its computer does not answer at the %s', async (at) => {
+  const test = setup()
+  // The request and the pass it starts are the person's: each read asks the folder with a call.
+  const asked = vi.mocked(checkFolderAgain)
+  if (at === 'first read') asked.mockResolvedValueOnce('folder').mockResolvedValue('not-answering')
+  if (at === 'preflight') vi.mocked(test.deps.preflight).mockResolvedValue({ ok: false, error: 'CWD_NOT_FOUND', detail: FOLDER_NOT_ANSWERING } as never)
+  if (at === 'final read') asked.mockResolvedValueOnce('folder').mockResolvedValueOnce('folder').mockResolvedValue('not-answering')
+  try {
+    const id = await test.stage(); await test.controller.settled()
+    expect(test.rows.get(id)).toMatchObject({ launch: { state: 'held', service: 'folder', detail: FOLDER_HELD }, externalResume: { phase: 'waiting' } })
+    expect(test.deps.launch).not.toHaveBeenCalled()
+  } finally { asked.mockReset() }
+})
+
+// The folder can take its 2 s bound: asked after the final read, the owner and turn it admitted on were that old.
+it('asks the folder before the final read, of the folder the conversation was read in', async () => {
+  vi.mocked(checkFolderAgain).mockClear()
+  const test = setup()
+  const id = await test.stage(); await test.controller.settled()
+  expect(test.rows.get(id)?.externalResume?.phase).toBe('admitted')
+  // The request's read, the first pass's read, then the final read: its folder is asked before it.
+  const asked = vi.mocked(checkFolderAgain).mock, read = test.inspect.mock
+  expect(asked.calls[2]).toEqual([cwd])
+  expect(asked.invocationCallOrder[2]).toBeLessThan(read.invocationCallOrder[2]!)
+})
+
+// A person's adoption means now: its folder's computer may answer again within the 1-15 minutes it is remembered not to.
+// The retry loop's passes, every 2 s, ask from that memory.
+it("a person's adoption asks its folder with a call, in its request and the pass it starts; the retry loop from memory", async () => {
+  const again = vi.mocked(checkFolderAgain), remembered = vi.mocked(checkFolder)
+  again.mockClear(); remembered.mockClear()
+  const test = setup()
+  // Found in its request; the pass it starts finds its computer not answering, and holds it.
+  again.mockResolvedValueOnce('folder').mockResolvedValueOnce('not-answering')
+  try {
+    const id = await test.stage(); await test.controller.settled()
+    expect(test.rows.get(id)).toMatchObject({ launch: { state: 'held', service: 'folder', detail: FOLDER_HELD } })
+    expect(again.mock.calls).toEqual([[cwd], [cwd]])
+    expect(remembered).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(2000); await test.controller.settled()
+    expect(test.rows.get(id)?.externalResume?.phase).toBe('admitted')
+    expect(again).toHaveBeenCalledTimes(2)
+    expect(remembered).toHaveBeenCalledWith(cwd)
+    expect(vi.mocked(test.deps.preflight).mock.calls.map((call) => call[3])).toEqual([false])
+  } finally { again.mockReset(); remembered.mockReset() }
+})
+
+it("the pass a person's adoption starts asks its preflight with a call; the retry loop's from memory", async () => {
+  const test = setup()
+  vi.mocked(test.deps.preflight).mockResolvedValueOnce({ detail: 'Waiting for the workspace operation to finish.' })
+  const id = await test.stage(); await test.controller.settled()
+  expect(test.rows.get(id)).toMatchObject({ launch: { state: 'held', detail: 'Waiting for the workspace operation to finish.' } })
+  await vi.advanceTimersByTimeAsync(2000); await test.controller.settled()
+  expect(test.rows.get(id)?.externalResume?.phase).toBe('admitted')
+  expect(vi.mocked(test.deps.preflight).mock.calls.map((call) => call[3])).toEqual([true, false])
 })

@@ -26,6 +26,7 @@
  * Moved out of `runForeground` (src/architecture.spec.ts).
  */
 
+import { errorKind } from '../lib/log.js'
 import { patientDeadline } from '../lib/patientExec.js'
 import { PROBE_ANSWER, PROBE_TIMEOUT_MS } from '../harnessd/protocol.js'
 
@@ -50,27 +51,33 @@ export interface UpdateHandoffDeps {
   log(line: string): void
   error(line: string): void
   teardownDeadlineMs?: number
+  /** What must finish before the teardown starts, outside its deadline and bounded by its own: a host move that holds
+   *  input, whose held keystrokes the teardown's closed connections would lose (lib/hostMove/mover.ts
+   *  `settleMovesForHandOver`). */
+  beforeTeardown?: () => Promise<void>
 }
 
 export function createUpdateHandoff(deps: UpdateHandoffDeps) {
   let started = false
   let restarting = false
   const deadlineMs = deps.teardownDeadlineMs ?? TEARDOWN_DEADLINE_MS
-  const message = (error: unknown): string => error instanceof Error ? error.message : String(error)
 
   /** Every step, in order, each failure said and passed; given up on, all the same, after the deadline. */
   const releaseAll = async (teardown: readonly TeardownStep[]): Promise<void> => {
-    let at = ''
+    try { await deps.beforeTeardown?.() } catch (error) { deps.error(`[update] the moves did not settle (${errorKind(error)}) — handing over all the same`) }
+    let at = '', abandoned = false
     const steps = (async () => {
       for (const [name, release] of teardown) {
+        if (abandoned) return
         at = name
-        try { await release() } catch (error) { deps.error(`[update] ${name} did not let go (${message(error)}) — handing over all the same`) }
+        try { await release() } catch (error) { deps.error(`[update] ${name} did not let go (${errorKind(error)}) — handing over all the same`) }
       }
       at = ''
     })()
     let timer: ReturnType<typeof setTimeout> | undefined
     const late = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
+        abandoned = true
         deps.error(`[update] the teardown did not finish within ${deadlineMs} ms (at ${at}) — handing over all the same`)
         resolve()
       }, deadlineMs)

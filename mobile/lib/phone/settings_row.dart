@@ -131,10 +131,15 @@ class SettingsRow extends StatelessWidget {
     this.destructive = false,
     this.nested = false,
     this.detailLines = 2,
+    this.below,
   });
 
   final String title;
   final String? detail;
+
+  /// Something under [title] that is not words: the chips a connector shows for the ways it is in
+  /// by. After [detail].
+  final Widget? below;
 
   /// The current setting, shown at the right. Paired with [onTap] it gets a chevron.
   final String? value;
@@ -216,6 +221,10 @@ class SettingsRow extends StatelessWidget {
                       height: 1.4,
                     ),
                   ),
+                ],
+                if (below case final below?) ...[
+                  const SizedBox(height: 5),
+                  below,
                 ],
               ],
             ),

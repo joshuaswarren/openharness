@@ -1,6 +1,7 @@
+import { stripVTControlCharacters } from 'node:util'
 import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   AskQuestionController,
   matchRow,
@@ -10,6 +11,7 @@ import {
   QuestionWatcher,
   questionRequestId,
   shapeQuestions,
+  type PaneView,
   type QuestionView,
   type ReviewView,
 } from './askQuestion.js'
@@ -317,9 +319,11 @@ describe('AskQuestionController.answer', () => {
 describe('an answer that arrives after its question changed', () => {
   // The person saw one approval; by the time their "Yes" arrived the agent had moved on to ANOTHER. The
   // old positional fallback typed that "Yes" into the new prompt — approving a command nobody was shown.
-  const promptA = (): string => permission('claude')
-  const promptB = (): string => permission('claude').replaceAll('curl -s https://api.coingecko.com/api/v3/simple/price?ids=bitcoin', 'rm -rf ~/projects')
-  const yesToA = { 'Approve Bash command: curl -s https://api.coingecko.com/api/v3/simple/price?ids=bitcoin': 'Yes' }
+  // Claude Code 2.1.357's, whose command card is whole: an older one's yes is the computer's (#6063).
+  const ordinary = readFileSync(join(__dirname, '../engines/claude/__fixtures__/permission-ordinary-2.1.357-100x30.txt'), 'utf8')
+  const promptA = (): string => ordinary
+  const promptB = (): string => ordinary.replaceAll('touch ordinary.txt', 'rm -rf ~/projects')
+  const yesToA = { 'Approve Bash command: touch ordinary.txt': 'Yes' }
 
   it('the two prompts are different dialogs with different ids', () => {
     expect(asQuestion(parseQuestionPane(promptB())).question).toBe('Approve Bash command: rm -rf ~/projects')
@@ -625,6 +629,18 @@ describe('the Command Code question dialog', () => {
     ])
   })
 
+  it('reads a tab bar whose first tab has a pipe in its name', () => {
+    expect(parseQuestionPane('● Read | write | ◯ Review\n\nWhich mode?\n\n❯ 1. Both\n  2. Read only\n'))
+      .toMatchObject({ kind: 'question', question: 'Which mode?' })
+  })
+
+  // Read as the tab bar, a tool line with a pipe made a question of any list an agent wrote under it, titled by the first
+  // text over the list, and rang the person's dial (#5828).
+  it.each(['claude', 'codex', 'commandcode', 'copilot', 'hermes', 'muse', 'opencode', 'agy'] as const)('%s: a tool line with a pipe is no tab bar', (engine) => {
+    const pane = '● Bash(git log | head -5)\n\n  Done. Next:\n\n  1. Fix the parser\n  2. Update the spec\n'
+    expect(parseEngineQuestionPane(engine, pane)).toBeNull()
+  })
+
   it('keeps the free-text row out of the options', () => {
     // Claude writes "Type something.", Command Code "Type something..." — treated as an option it would
     // both pollute the device's list and leave a voice answer nowhere to go.
@@ -699,7 +715,7 @@ describe('permission prompts, per engine', () => {
     },
     {
       engine: 'codex', fixture: 'codex',
-      question: "$ printf 'hi\\n' > /private/etc/harness-probe.txt",
+      question: "Approve Shell command: printf 'hi\\n' > /private/etc/harness-probe.txt",
       rows: [
         'Yes, proceed (y)',
         "Yes, and don't ask again for commands that start with `printf 'hi\\n' > /private/etc/harness-probe.txt` (p)",
@@ -807,6 +823,16 @@ describe('permission prompts vs the ask dialog', () => {
     const orphan = ['  1. Yes', '  2. No', '', '', '', '', '', ''].join('\n')
     expect(parseQuestionPane(orphan)).toBeNull()
   })
+
+  // Claude Code 2.1.339's multi-select footer says no Enter, `↑/↓ to navigate · Space to toggle · Esc to cancel` (#4872).
+  // Its words in a list of steps are not a footer: read as one, any engine's pane showing them held as a question.
+  it('does not read a list of steps that says to press Space as a question', () => {
+    const steps = ['To turn the lamp on:', '  1. Open the lamp menu', '  2. Press Space to toggle the light', ''].join('\n')
+    expect(parseQuestionPane(steps)).toBeNull()
+    // A step the pane wrapped starts its next row with the words, as a footer the pane wrapped does.
+    const wrapped = ['To turn the lamp on:', '  1. Open the lamp menu', '  2. Open the lamp settings, then press', '     Space to toggle the light', ''].join('\n')
+    expect(parseQuestionPane(wrapped)).toBeNull()
+  })
 })
 
 describe('answering a permission prompt from the device', () => {
@@ -864,12 +890,29 @@ describe('QuestionWatcher on a permission prompt', () => {
     expect(seen).toHaveLength(1)
     expect(seen[0].questions[0]).toMatchObject({
       q: 'Approve Bash command: curl -s https://api.coingecko.com/api/v3/simple/price?ids=bitcoin',
-      options: ['Yes', 'Yes, and don’t ask again for: curl *', 'No'],
+      // Claude Code 2.1.232 draws no dashed rules: its command can't be read whole, and its yes is the computer's (#6063).
+      options: ['Yes (answer on the computer)', 'Yes, and don’t ask again for: curl * (answer on the computer)', 'No'],
       multi: false,
     })
     // Same prompt still on screen ⇒ announced once, not every 1.5s tick.
     await tick()
     expect(seen).toHaveLength(1)
+  })
+
+  // Counted by engine alone, with nothing of the agent's or the dialog's, to see how many lose their yes from afar.
+  it('says once, by engine alone, that it is an approval the reader doesn\'t know', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    try {
+      const w = new QuestionWatcher({
+        getSession: () => ({ sessionId: 's1', tmuxPane: '%1', engine: 'claude' } as RegisteredSession),
+        capture: async () => permission('claude'),
+        hasDevice: () => true,
+        onQuestion: () => {},
+      })
+      const tick = (): Promise<void> => (w as unknown as { tick: (s: string) => Promise<void> }).tick('s1')
+      await tick(); await tick()
+      expect(log.mock.calls.filter(([line]) => /not known/.test(String(line))).map(([line]) => line)).toEqual(['[question] approval not known · claude'])
+    } finally { log.mockRestore() }
   })
 })
 
@@ -888,7 +931,9 @@ const engineOf = (file: string): Parameters<typeof parseEngineQuestionPane>[0] =
   const name = /^(?:permission|question)-([a-z]+)/.exec(file)![1]
   return (['single', 'multi', 'tabs', 'review'].includes(name) ? 'claude' : name) as Parameters<typeof parseEngineQuestionPane>[0]
 }
-const viewIn = (file: string, pane: string): QuestionView => asQuestion(parseEngineQuestionPane(engineOf(file), pane))
+/** What agy's record says waits, for its permission's capture (#6072). */
+const RECORDED = ['echo hello-from-agy']
+const viewIn = (file: string, pane: string): QuestionView => asQuestion(parseEngineQuestionPane(engineOf(file), pane, RECORDED))
 const idIn = (file: string, pane: string): string => questionRequestId('s1', viewIn(file, pane))
 /** main's fingerprint — the words, the options, the arity — which never saw the dialog below its first line. */
 const wordsOf = (view: QuestionView): string => `${view.question}|${view.rows.map((r) => r.label).join('|')}|${view.multi}`
@@ -897,7 +942,7 @@ const wordsOf = (view: QuestionView): string => `${view.question}|${view.rows.ma
 const OPEN = readdirSync(FIXTURES)
   .filter((file) => /^(permission|question)-.*\.txt$/.test(file))
   .filter((file) => {
-    const view = parseEngineQuestionPane(engineOf(file), paneOf(file))
+    const view = parseEngineQuestionPane(engineOf(file), paneOf(file), RECORDED)
     return view?.kind === 'question' && !view.partial && !!view.question && view.rows.length > 0
   })
   .sort()
@@ -1061,14 +1106,22 @@ describe('two different commands are still two requestIds', () => {
     // Claude titles the prompt by the command's FIRST line; the second is only in the dialog.
     { file: 'permission-claude.txt', from: '   curl -s https://api.coingecko.com/api/v3/simple/price?ids=bitcoin',
       to: ['   npm test &&\n   git push', '   npm test &&\n   rm -rf ~/work'] },
-    // Codex titles it by the line just above the rows — the LAST line — so the middle one differs.
-    { file: 'permission-codex.txt', from: "  $ printf 'hi\\n' > /private/etc/harness-probe.txt",
-      to: ['  $ npm test &&\n    git status &&\n    git push', '  $ npm test &&\n    rm -rf ~/work &&\n    git push'] },
     // Hermes titles it by the URL on the second line; the first (`curl -s`) is only in the dialog.
     { file: 'permission-hermes.txt', from: '│ curl -s ', to: ['│ curl -s ', '│ rm -rf  '] },
     // Muse: what is being reached, in the body above the command.
     { file: 'permission-muse.txt', from: 'network: example.com:443 https', to: ['network: example.com:443 https', 'network: evil.example:443 https'] },
   ]
+
+  // Codex's card is the whole command since #6063 (engines/permissionCommand.spec.ts): the middle row that differs is in
+  // its words as in its id.
+  it('permission-codex.txt: a different middle row reads on the card itself', () => {
+    const [a, b] = variants('permission-codex.txt', "  $ printf 'hi\\n' > /private/etc/harness-probe.txt",
+      ['  $ npm test &&\n    git status &&\n    git push', '  $ npm test &&\n    rm -rf ~/work &&\n    git push'])
+    // Not whole: its `don't ask again` row names another command's start.
+    expect(viewIn('permission-codex.txt', b)?.kind === 'question' && viewIn('permission-codex.txt', b)?.question)
+      .toBe('Not the whole command: Approve Shell command: npm test &&\n  rm -rf ~/work &&\n  git push')
+    expect(idIn('permission-codex.txt', a)).not.toBe(idIn('permission-codex.txt', b))
+  })
 
   it.each(cases)('$file: a different command below its first line', ({ file, from, to }) => {
     const [a, b] = variants(file, from, to)
@@ -1084,11 +1137,14 @@ describe('two different commands are still two requestIds', () => {
 
 describe('the review\'s simulation: a real QuestionWatcher and AskQuestionController over one pane', () => {
   // What the dial saw: the question re-announced on every poll, then its answer refused as STALE_QUESTION.
-  function world(engine: string, first: string) {
+  // `read`, when given, reads the screen in place of the engine's parser, for both halves.
+  function world(engine: string, first: string, read?: (screen: string) => PaneView) {
     let screen = first
     const session = { agentId: 'a1', sessionId: 's1', engine, active: true, tmuxPane: '%1' } as unknown as RegisteredSession
     const announced: string[] = []
+    const reader = read && { readQuestion: (_s: RegisteredSession, capture: string) => read(capture) }
     const watcher = new QuestionWatcher({
+      ...read && { readPane: (_s: RegisteredSession, capture: string) => ({ question: read(capture), dialog: null }) },
       getSession: () => session,
       capture: async () => screen,
       hasDevice: () => true,
@@ -1097,16 +1153,20 @@ describe('the review\'s simulation: a real QuestionWatcher and AskQuestionContro
     })
     const keys: string[] = []
     const controller = new AskQuestionController({
+      ...reader,
       getSession: () => session,
       capture: async () => screen,
       sendText: async () => true,
       // The keystroke answers the dialog: it leaves the pane.
       sendKey: async (_t, key) => { keys.push(key); screen = '❯ '; return true },
       wait: async () => {},
+      // As the core wires it: the answer's check reaches the id the watcher holds.
+      heldRequestId: (s, v) => watcher.heldRequestId(s, v),
     })
     return {
       announced,
       keys,
+      watcher,
       show: (pane: string) => { screen = pane },
       poll: () => (watcher as unknown as { tick: (s: string) => Promise<void> }).tick('s1'),
       controller,
@@ -1121,11 +1181,12 @@ describe('the review\'s simulation: a real QuestionWatcher and AskQuestionContro
     w.show(pane); await w.poll()
     expect(w.announced).toEqual([idIn('permission-claude.txt', pane)])
 
-    w.show(cursorMoves(pane)[1])   // the cursor is on "No" when the answer lands
+    w.show(cursorMoves(pane)[0])   // the cursor is on row 2 when the answer lands
     w.controller.remember(w.announced[0], 's1')
-    const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: 'Yes' } })
+    // Claude Code 2.1.232's yes is the computer's (#6063); its No is the dial's.
+    const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: 'No' } })
     expect(r).toEqual({ ok: true })
-    expect(w.keys).toEqual(['1'])
+    expect(w.keys).toEqual(['3'])
   })
 
   it.each([
@@ -1154,6 +1215,86 @@ describe('the review\'s simulation: a real QuestionWatcher and AskQuestionContro
     const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: 'Yes' } })
     expect(r).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
     expect(w.keys).toEqual([])
+  })
+
+  // Hermes and Copilot box an approval's command with no `$ ` line, and a long one pushes the title isApprovalDialog
+  // reads out of the dialog: it must still never keep its id once its command changes under the same words. Hermes
+  // titles it by the URL line, not the command above it; Copilot folds the boxed value into the question cut at 120
+  // characters, so a long one's tail is in the dialog alone.
+  const longSubject = (tail: string): string => `│ │ https://example.com/${'a'.repeat(110)}/${tail} `
+  it.each([
+    ['permission-hermes.txt', 'hermes', '│ curl -s ', '│ curl -s ', '│ rm -rf  ', 'Allow once'],
+    ['permission-copilot.txt', 'copilot', '│ │ https://example.com ', longSubject('push'), longSubject('wipe'), 'Yes'],
+  ])('%s: an approval whose command changes under the same words is a new ask, and the old answer is refused', async (file, engine, from, first, then, answer) => {
+    const pane = paneOf(file)
+    expect(pane).toContain(from)
+    const a = pane.replace(from, first), b = pane.replace(from, then)
+    expect(wordsOf(viewIn(file, a))).toBe(wordsOf(viewIn(file, b)))
+    const w = world(engine, a)
+    await w.poll()
+    w.show(b); await w.poll()
+    expect(w.announced).toEqual([idIn(file, a), idIn(file, b)])
+    expect(w.watcher.heldRequestId('s1', viewIn(file, b))).toBeUndefined()
+
+    const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: answer } })
+    expect(r).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
+    expect(w.keys).toEqual([])
+  })
+
+  // A dialog the test paints: its first line the question, its numbered lines the rows, the whole of it the dialog.
+  const painted = (permission: boolean) => (screen: string): PaneView => {
+    const lines = screen.split('\n')
+    const rows = lines.flatMap((line) => {
+      const row = /^(\d+)\. (.+)$/.exec(line)
+      return row ? [{ number: row[1], label: row[2], checked: false }] : []
+    })
+    return rows.length ? { kind: 'question', question: lines[0], rows, multi: false, typeRow: null, dialog: screen, ...(permission ? { permission } : {}) } : null
+  }
+  // `row <n>` is a line no rule of the signature strips: the stand-in for whatever moved the customer's dialog.
+  const drink = (n: number, question = 'Which drink?'): string => `${question}\nrow ${n}\n1. Tea\n2. Coffee`
+  const command = (n: number): string => `Run this command?\n$ npm test ${n}\n1. Yes\n2. No`
+  const idOfPainted = (screen: string, permission = false): string => questionRequestId('s1', asQuestion(painted(permission)(screen)))
+
+  it('a question whose signature moves each poll while its words and options do not is announced once, and its answer is typed', async () => {
+    const w = world('claude', drink(1), painted(false))
+    for (let n = 1; n <= 6; n++) { w.show(drink(n)); await w.poll() }
+    expect(w.announced).toEqual([idOfPainted(drink(1))])
+
+    w.show(drink(9))
+    const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: 'Coffee' } })
+    expect(r).toEqual({ ok: true })
+    expect(w.keys).toEqual(['2'])
+  })
+
+  it('a permission dialog whose body moves is a new ask each time: announced anew, and the old answer refused', async () => {
+    const w = world('claude', command(1), painted(true))
+    for (let n = 1; n <= 3; n++) { w.show(command(n)); await w.poll() }
+    expect(w.announced).toEqual([1, 2, 3].map((n) => idOfPainted(command(n), true)))
+    expect(new Set(w.announced).size).toBe(3)
+
+    const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: 'Yes' } })
+    expect(r).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
+    expect(w.keys).toEqual([])
+    expect(w.watcher.heldRequestId('s1', asQuestion(painted(true)(command(3))))).toBeUndefined()
+  })
+
+  it('a question whose words change is a new question, under its own id', async () => {
+    const w = world('claude', drink(1), painted(false))
+    await w.poll()
+    w.show(drink(1, 'Which snack?')); await w.poll()
+    expect(w.announced).toEqual([idOfPainted(drink(1)), idOfPainted(drink(1, 'Which snack?'))])
+
+    const r = await w.controller.answer({ agentId: 'a1', requestId: w.announced[0], answers: { x: 'Tea' } })
+    expect(r).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
+    expect(w.keys).toEqual([])
+  })
+
+  it('a question that leaves for two polls and comes back is announced again, under the id its words give', async () => {
+    const w = world('claude', drink(1), painted(false))
+    await w.poll()
+    w.show(''); await w.poll(); await w.poll()
+    w.show(drink(4)); await w.poll()
+    expect(w.announced).toEqual([idOfPainted(drink(1)), `gone:${idOfPainted(drink(1))}`, idOfPainted(drink(4))])
   })
 })
 
@@ -1248,13 +1389,19 @@ describe('every captured dialog keeps its requestId', () => {
   // Pinned from this parser before the sweep below: main's fingerprint and the dialog's signature. Bounding
   // a dialog by the one above it only ever cuts what an EARLIER dialog left on the pane, so no capture of a
   // single dialog may change id: a moved id is a question re-announced to every client, and an answer in
-  // flight refused as stale. A new fixture is pinned here by being added to the folder.
+  // flight refused as stale. A new fixture is pinned here by being added to the folder. An approval's mark is another
+  // in each process (engines/kit/requestMark.ts), so its id is pinned without it.
+  const pinnedIn = (file: string, pane: string): string => {
+    const { mark: _, ...view } = viewIn(file, pane)
+    return questionRequestId('s1', { ...view, dialog: view.dialog?.replace(/ command-[0-9a-f]{8}$/, '') })
+  }
   const PINNED: Record<string, string> = {
-    'permission-agy.txt': 'q_bca21c05',
+    'permission-agy.txt': 'q_d17f9d16',
     'permission-claude-edit.txt': 'q_1e726361',
     'permission-claude-plan.txt': 'q_5a686475',
     'permission-claude.txt': 'q_3e2bb796',
-    'permission-codex.txt': 'q_0472f3a7',
+    // Moved once by #6063: the card reads the command, not the line over its rows.
+    'permission-codex.txt': 'q_db163989',
     'permission-commandcode.txt': 'q_f044b488',
     'permission-copilot.txt': 'q_62873249',
     'permission-cursor.txt': 'q_e2102acb',
@@ -1290,14 +1437,15 @@ describe('every captured dialog keeps its requestId', () => {
   })
 
   it.each(OPEN)('%s: alone, and under an answered prompt in scrollback', (file) => {
-    expect(idIn(file, paneOf(file))).toBe(PINNED[file])
-    expect(idIn(file, [...answered, paneOf(file)].join('\n'))).toBe(PINNED[file])
+    expect(pinnedIn(file, paneOf(file))).toBe(PINNED[file])
+    expect(pinnedIn(file, [...answered, paneOf(file)].join('\n'))).toBe(PINNED[file])
+    expect(idIn(file, [...answered, paneOf(file)].join('\n'))).toBe(idIn(file, paneOf(file)))
   })
 
   it('reads muse\'s approval, not the answered question above it (regression)', () => {
     const pane = [paneOf('question-muse.txt'), paneOf('permission-muse.txt')].join('\n')
     expect(viewIn('permission-muse.txt', pane)).toMatchObject({ question: '$ curl -s https://example.com', rows: [{ label: 'Yes, proceed (y)' }, { label: expect.stringMatching(/^Yes, don't ask again/) }, { label: expect.stringMatching(/^No/) }] })
-    expect(idIn('permission-muse.txt', pane)).toBe(PINNED['permission-muse.txt'])
+    expect(idIn('permission-muse.txt', pane)).toBe(idIn('permission-muse.txt', paneOf('permission-muse.txt')))
   })
 
   it('reads Command Code\'s footer-less question, not the answered question above it (regression)', () => {
@@ -1315,7 +1463,7 @@ describe('the dialog read is the LAST one on the pane (regression: an answered d
   const ALL = readdirSync(FIXTURES).filter((file) => /^(permission|question)-.*\.txt$/.test(file)).sort()
   /** What a client is shown, and the id its answer comes back under. */
   const readIn = (file: string, pane: string) => {
-    const view = parseEngineQuestionPane(engineOf(file), pane)
+    const view = parseEngineQuestionPane(engineOf(file), pane, RECORDED)
     return view?.kind === 'question' && view.question ? { ...view, id: questionRequestId('s1', view) } : view
   }
   /**
@@ -1346,8 +1494,12 @@ describe('the dialog read is the LAST one on the pane (regression: an answered d
     expect(readIn(file, own)).toEqual(alone)
     for (const other of ALL.filter((name) => name !== file)) {
       // The whole capture under the other's whole capture, and this dialog alone right under the other's.
-      expect({ other, read: readIn(file, [paneOf(other), paneOf(file)].join('\n')) }).toEqual({ other, read: alone })
-      expect({ other, read: readIn(file, [paneOf(other).trimEnd(), own].join('\n')) }).toEqual({ other, read: alone })
+      const under = [[paneOf(other), paneOf(file)], [paneOf(other).trimEnd(), own]].map((both) => readIn(file, both.join('\n')))
+      // Under the end of a dialog, which a command can hold, or a row that reads as a question agy repeats, an agy command is
+      // approved on the computer alone (#6060).
+      if (file === 'permission-agy.txt' && /^(?: {2}↑\/↓ Navigate|\? )/m.test(stripVTControlCharacters(paneOf(other)))) {
+        for (const read of under) expect(read).toMatchObject({ permission: true, whole: false, rows: [{ onComputer: true }, { onComputer: true }, { onComputer: true }, { number: '4' }] })
+      } else expect({ other, under }).toEqual({ other, under: [alone, alone] })
     }
   })
 })

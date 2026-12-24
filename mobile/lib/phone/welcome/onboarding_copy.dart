@@ -25,6 +25,14 @@
 /// account to sign in with, and where Add Phone is (owner, 2026-10-12, after trying it):
 /// until the phone adds the computer itself, the computer signs in on its own, and that is where
 /// people stood stuck.
+/// Exception approved by the owner, Tony, 2026-10-22: one suggestion with a Send button above the
+/// mic in the first session, once — Desktop's pre-typed starter when the pane has one, otherwise the
+/// first of the New Harness first-task ideas. It goes after Send or a spoken message; no cycling and
+/// no other additions were approved.
+/// Owner, 2026-10-23: that session (OpenCode, Claude Code, Codex) opens with the keyboard up over the
+/// task typed into the prompt — Claude Code's and Codex's typed by the phone — and its mic pretends:
+/// no microphone and no permission prompt, a second tap sends the prompt as it stands. In the terminal
+/// only: in that session's chat the mic records, and what is said or typed replaces the task.
 abstract final class OnboardingCopy {
   /// ① The welcome's headline: everything lit, the promise.
   static const welcome =
@@ -52,9 +60,9 @@ abstract final class OnboardingCopy {
   /// ② The address, as written on the button that sends it: short enough to type off the phone.
   static const goAddress = 'autonomous.ai/go';
 
-  /// ② The address the button sends — the download for whatever computer opens it. The main site
-  /// sends `/go` on to Harness's download page (`harness.autonomous.ai/desktop`), which picks the
-  /// file for the computer that opens it.
+  /// ② The address the button sends. The main site sends `/go` on to
+  /// `harness.autonomous.ai/desktop`, which redirects to the Harness Device guide at `/device`; it
+  /// offers the Harness Device app for the computer that opens it.
   static const goUrl = 'https://autonomous.ai/go';
 
   /// ② Under the picture, while the laptop breathes.
@@ -63,7 +71,7 @@ abstract final class OnboardingCopy {
   /// ② The first step under the link: getting Harness from it — the link is the download, and the
   /// step says so (owner, 2026-10-19) (`set_up_computer.dart`'s [goToSteps]; the second is signing
   /// in with this account). Under the camera, the note under the first step's address.
-  static const installStep = 'Download and install Harness';
+  static const installStep = 'Download and install Tim';
 
   /// ② Right under the account the steps name, at home: the question, and the way out after it.
   static const notYou = 'Not you?';
@@ -79,6 +87,6 @@ abstract final class OnboardingCopy {
   /// What the phone says by the mic the first time it opens a session — one line, once.
   static const micSendIt = 'Send it, or say anything.';
   static const micPickUp = 'Pick up where you left off.';
-  static const micSayWhat = 'Say what to build.';
+  static const micSayWhat = 'Say what to build, or send this:';
   static const micTalk = 'Talk to it.';
 }

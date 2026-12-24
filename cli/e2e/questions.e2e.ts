@@ -8,11 +8,15 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, onTestFailed } from 'vitest'
-import { LocalClient, type Frame } from './harness/client.js'
+import { LocalClient, payloadOf, type Frame } from './harness/client.js'
 import { IsolatedDaemon, until } from './harness/daemon.js'
 
 type Engine = 'claude' | 'codex'
 const engines: Engine[] = ['claude', 'codex']
+// A fake key, joined at run time so no line holds it whole, and whether any 6 characters of it show in a text.
+const fake = (...parts: string[]) => parts.join('')
+const KEY = fake('sk-', 'F4keKey0'.repeat(4))
+const leaks = (text: string, key: string) => Array.from({ length: key.length - 5 }, (_, i) => key.slice(i, i + 6)).some((part) => text.includes(part))
 
 const row = async (client: LocalClient, agentId: string) =>
   ((await client.request<{ agents: Array<Record<string, any>> }>('agents_list', { includeStopped: true }, 30_000)).agents)
@@ -67,7 +71,7 @@ describe('an agent asks a question', () => {
     expect((await row(client, agent.id))?.status).toBe('active')
 
     const ended = client.next(isTurn('turn_ended', agent.id), 45_000, 'turn_ended')
-    const result = await answer(client, agent.id, question.payload.requestId, { [shaped.q]: 'Coffee' })
+    const result = await answer(client, agent.id, payloadOf(question).requestId, { [shaped.q]: 'Coffee' })
     expect(result.error, JSON.stringify(result)).toBeUndefined()
     await ended
     expect(await d.capture(agent.tmuxPane)).toContain('you chose Coffee')
@@ -105,14 +109,43 @@ describe('an agent asks a question', () => {
       const question = await asked
       const shaped = question.payload?.questions?.[0]
       expect(shaped?.q).toContain('printf hi')
-      expect(question.payload.permission).toEqual({ dialog: expect.stringContaining('printf hi'), resolution: 'desktop' })
+      expect(payloadOf(question).permission).toEqual({ dialog: expect.stringContaining('printf hi'), resolution: 'desktop', command: 'printf hi', whole: true })
       expect(shaped?.options).toHaveLength(3)
       const ended = client.next(isTurn('turn_ended', agent.id), 45_000, 'turn_ended')
-      const result = await answer(client, agent.id, question.payload.requestId, { [shaped.q]: shaped.options[choice] })
+      const result = await answer(client, agent.id, payloadOf(question).requestId, { [shaped.q]: shaped.options[choice] })
       expect(result.error, JSON.stringify(result)).toBeUndefined()
       await ended
       expect(await d.capture(agent.tmuxPane)).toContain(outcome)
     }
+    client.close()
+  })
+
+  // What a mask hides is not seen, so such a command is not whole (#6063): its Yes is the computer's, its No is free.
+  it.each(engines)('%s: a permission whose command holds a key reaches the window masked and not whole: Yes is refused, No goes through, nothing runs', async (engine) => {
+    const d = await fresh()
+    const client = await LocalClient.connect(d)
+    const agent = await create(d, client, engine, `permit-key-${engine}`)
+    const command = `export OPENAI_API_KEY=${KEY} && printf hi`
+    const asked = client.next((frame) => frame.type === 'commander_question' && frame.agentId === agent.id, 30_000, 'commander_question')
+    client.send('message', { agentId: agent.id, content: `!permit ${command}` })
+    const question = await asked
+    const shaped = question.payload?.questions?.[0]
+    // Masked in what a client shows: the question, its rows and the command. The painted dialog beside them stays as
+    // drawn, as before #6063 (paneQuestionMask.ts: an approval's id rests on it).
+    expect(leaks(JSON.stringify([question.payload?.questions, payloadOf(question).permission?.command]), KEY)).toBe(false)
+    expect(shaped?.q).toContain('[secret]')
+    expect(shaped?.q.startsWith('Not the whole command: ')).toBe(true)
+    expect(payloadOf(question).permission).toMatchObject({ whole: false })
+    const yes = await answer(client, agent.id, payloadOf(question).requestId, { [shaped.q]: shaped.options[0] })
+    expect(yes, JSON.stringify(yes)).toMatchObject({ error: 'ANSWER_FAILED', detail: expect.stringContaining('on the computer') })
+    const ended = client.next(isTurn('turn_ended', agent.id), 45_000, 'turn_ended')
+    const no = shaped.options.find((label: string) => /^No\b/.test(label))
+    const result = await answer(client, agent.id, payloadOf(question).requestId, { [shaped.q]: no })
+    expect(result.error, JSON.stringify(result)).toBeUndefined()
+    await ended
+    const pane = await d.tmux.run('capture-pane', '-p', '-J', '-t', agent.tmuxPane)
+    expect(pane).toContain('did not run')
+    expect(pane).not.toContain(`ran ${command}`)
     client.close()
   })
 
@@ -129,7 +162,7 @@ describe('an agent asks a question', () => {
     expect(await d.capture(agent.tmuxPane)).not.toContain('you chose')
     // The real question is still open, and still answerable.
     const ended = client.next(isTurn('turn_ended', agent.id), 45_000, 'turn_ended')
-    expect((await answer(client, agent.id, question.payload.requestId, { [shaped.q]: 'Tea' })).error).toBeUndefined()
+    expect((await answer(client, agent.id, payloadOf(question).requestId, { [shaped.q]: 'Tea' })).error).toBeUndefined()
     await ended
     expect(await d.capture(agent.tmuxPane)).toContain('you chose Tea')
     client.close()
@@ -151,9 +184,7 @@ describe('an agent asks a question', () => {
       const refused = client.frames.slice(from).find((frame) => frame.type === 'error' && frame.agentId === agent.id)
       return refused ? String(refused.payload?.message) : null
     }, 20_000, 250)
-    expect(outcome).toBe(engine === 'claude'
-      ? 'Claude Code is asking for permission. Answer it first, in the app or in its terminal, then send the message again.'
-      : 'Codex is asking for approval. Answer it first, in the app or in its terminal, then send the message again.')
+    expect(outcome).toBe(`${engine === 'claude' ? 'Claude Code' : 'Codex'} is asking for permission. Answer it first, in the app or in its terminal, then send the message again.`)
     // Still asking: the answer goes through its own path, and No leaves the command unrun.
     const ended = client.next(isTurn('turn_ended', agent.id), 45_000, 'turn_ended')
     expect((await answer(client, agent.id, String(question.payload?.requestId), { [shaped.q]: shaped.options[2] })).error).toBeUndefined()
@@ -190,7 +221,7 @@ describe('an agent asks a question', () => {
     client.close()
   })
 
-  it.each(engines)('%s: a request that opens between a message\'s paste and its Enter gets no Enter: the message waits unsent, and the person is told', async (engine) => {
+  it.each(engines)('%s: a request that opens between a message\'s paste and its Enter gets no Enter: the message waits, the person is told, and it is sent once they answered', async (engine) => {
     const name = engine === 'claude' ? 'Claude Code' : 'Codex'
     const d = await fresh()
     const client = await LocalClient.connect(d)
@@ -201,9 +232,9 @@ describe('an agent asks a question', () => {
     client.send('message', { agentId: agent.id, content: '!permitnext printf hi' })
     await started
     const asked = client.next((frame) => frame.type === 'commander_question' && frame.agentId === agent.id, 30_000, 'commander_question')
-    const refused = client.next((frame) => frame.type === 'error' && frame.agentId === agent.id, 30_000, 'the refusal')
+    const held = client.next((frame) => frame.type === 'error' && frame.agentId === agent.id, 30_000, 'the notice')
     client.send('message', { agentId: agent.id, content: 'first line\nsecond line' })
-    expect(String((await refused).payload?.message)).toBe(`${name} asked for permission just as your message was typed, so it was not sent; it waits in ${name}'s prompt. Answer the request in the app or in its terminal, then press Enter in its terminal to send the message, or clear it there.`)
+    expect(String((await held).payload?.message)).toBe(`${name} asked for permission just as your message was typed. Answer it, and your message is sent.`)
     expect(await d.capture(agent.tmuxPane)).not.toContain('ran printf hi')
     // Still asking, and answered through its own path: No.
     const question = await asked
@@ -212,13 +243,12 @@ describe('an agent asks a question', () => {
     expect((await answer(client, agent.id, String(question.payload?.requestId), { [shaped.q]: shaped.options[2] })).error).toBeUndefined()
     await ended
     expect(await d.capture(agent.tmuxPane)).toContain('did not run printf hi')
-    // The message waits in the composer, unsent, and the daemon presses nothing; Enter in the terminal sends it.
-    await until('the message to wait in the composer', async () => (await d.capture(agent.tmuxPane)).includes('second line') || null, 15_000, 250)
-    await new Promise((resolve) => setTimeout(resolve, 5_000))
-    expect(client.frames.some((frame) => isTurn('turn_started', agent.id)(frame) && String(frame.payload?.userMessage).includes('second line'))).toBe(false)
-    const sent = client.next((frame) => isTurn('turn_started', agent.id)(frame) && String(frame.payload?.userMessage).includes('second line'), 30_000, 'the message sent')
-    await d.tmux.run('send-keys', '-t', agent.tmuxPane, 'Enter')
-    await sent
+    // Nothing was pressed into the request (its answer was No), and the message goes in alone once it is gone, once (#5716).
+    const isSent = (frame: Frame) => isTurn('turn_started', agent.id)(frame) && String(frame.payload?.userMessage).includes('second line')
+    const sent = await client.waitFor(isSent, 30_000, 'the message sent', 0)
+    expect(sent.payload?.userMessage).toBe('first line\nsecond line')
+    await client.waitFor(isTurn('turn_ended', agent.id), 45_000, 'its turn to end', client.frames.indexOf(sent) + 1)
+    expect(client.frames.filter(isSent)).toHaveLength(1)
     client.close()
   })
 

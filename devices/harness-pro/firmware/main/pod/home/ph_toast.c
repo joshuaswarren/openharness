@@ -37,8 +37,8 @@ int ph_toast(pod_out_frame_t *f, const pod_model_t *m, const pod_unread_t *u, ui
     if (!line[0]) snprintf(line, sizeof line, "%s", u->kind == POD_UNREAD_FAILED ? "Failed" : "Done");
     ph_text(s, tx, y + 42, tw, &ph_sb_26, PH_TOAST_NAME, name);
     ph_text(s, tx, y + 77, tw, &ph_rg_28, PH_TOAST_INK, line);
-    // the bar: a track the full width of the inset, the fill the share of the time left
     const int bx = TX + PAD, bw = TW - 2 * PAD, by = y + TH - BAR_H - BAR_LIFT;
+    // the bar: a track the full width of the inset, the fill the share of the time left
     ht_pro_rect(s, bx, by, bw, BAR_H, BAR_H / 2, C(ph_mix(0xFFFFFF, PH_TOAST_FILL, 8)));
     const int32_t left = POD_TOAST_MS - age;
     const int fw = left <= 0 ? 0 : left >= (int32_t)POD_TOAST_MS ? bw : (int)((int64_t)bw * left / POD_TOAST_MS);

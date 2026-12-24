@@ -18,11 +18,6 @@ import { annotate, glanceFor } from './gridAnnotation.js'
 import { presentGridSections, resetGridModels, type GridModelsService, type GridSection } from './gridModels.js'
 import type { RegisteredSession } from './registry.js'
 
-// Every look starts the fake `grid`, a node process, for its list and each grid's info: the seam under test
-// is that subprocess, as in gridReads.spec.ts. A one-look case took 0.3 to 0.5 s under 12 busy loops (load
-// 50 to 72) and past vitest's 5 s in a full run under more. Room for a loaded machine, not for a hang.
-vi.setConfig({ testTimeout: 30_000 })
-
 const OWN = 'mine', OWN_ID = 'net-own', TEAM = 'team', TEAM_ID = 'net-team'
 const EMAIL = 'me@example.com', TOKEN = 'grid-token-123'
 const OVERVIEW = '/relay/v1/grid/overview', MODELS = '/relay/v1/models'
@@ -61,7 +56,16 @@ const section = (sections: GridSection[], name: string): GridSection => sections
 async function look(opts: { wake?: string[] } = {}): Promise<GridSection[]> {
   await service.sections(OWN, opts)
   await service.settled()
-  return service.sections(OWN, { refresh: false })
+  return shown()
+}
+
+/** What a picker is shown now, once the reads that came due at this clock have landed. The answer is the second
+ *  ask's: every grid was just read at this clock, so nothing is due and it starts no read, and no answer here
+ *  depends on whether a read's network call or `grid` process returns before it is built. */
+async function shown(): Promise<GridSection[]> {
+  await service.sections(OWN)
+  await service.settled()
+  return service.sections(OWN)
 }
 
 const later = (seconds = 125): void => { clock += seconds * 1000 }
@@ -129,7 +133,7 @@ describe('an explicit wake', () => {
     expect(requests(TEAM_ID, MODELS).length).toBeLessThanOrEqual(1)
 
     await service.settled()
-    const after = await service.sections(OWN, { refresh: false })
+    const after = await shown()
     expect(section(after, TEAM)).toMatchObject({ state: 'awake', models: [{ id: 'big-model', node: 'rig' }] })
     expect(section(after, TEAM)).not.toHaveProperty('wakeOutcome')
     // Exactly one credentialed read, marked as a wake; the re-reads carry nothing and stop at nodes seen.
@@ -175,9 +179,9 @@ describe('an explicit wake', () => {
     await look()
     await look({ wake: [TEAM] })
     later(300)
-    expect(section(await service.sections(OWN, { refresh: false }), TEAM).wakeOutcome).toBe('not_started')
+    expect(section(await shown(), TEAM).wakeOutcome).toBe('not_started')
     later(301)
-    expect(section(await service.sections(OWN, { refresh: false }), TEAM)).not.toHaveProperty('wakeOutcome')
+    expect(section(await shown(), TEAM)).not.toHaveProperty('wakeOutcome')
 
     await look({ wake: [TEAM] })
     answer(TEAM_ID, OVERVIEW, awake([node('rig', ['big-model'])]))
@@ -193,8 +197,12 @@ describe('an explicit wake', () => {
     let overviews = 0
     answer(OWN_ID, OVERVIEW, () => ++overviews < 2 ? asleep() : awake([node('mac', ['small-q4'])]))
 
-    expect(section(await look({ wake: [OWN] }), OWN)).toMatchObject({ state: 'awake', models: [{ id: 'small-q4', node: 'mac' }] })
+    await service.sections(OWN, { wake: [OWN] })
+    await service.settled()
     expect(requests(OWN_ID, OVERVIEW).length - before).toBe(2)
+    // Up and serving, and its owner's status says so: the next look shows what the wake found.
+    grid.replan(plan('running'))
+    expect(section(await shown(), OWN)).toMatchObject({ state: 'awake', models: [{ id: 'small-q4', node: 'mac' }] })
   })
 })
 
@@ -310,7 +318,7 @@ describe('computers of mine that seem offline', () => {
     await look()
   }
   const own = async (rowState: boolean) =>
-    section(presentGridSections(await service.sections(OWN, { refresh: false }), { rowState }), OWN).models
+    section(presentGridSections(await shown(), { rowState }), OWN).models
 
   it('labels a row whose computer read offline in two lists 60 s apart — never removes it', async () => {
     await ownAsleep()
@@ -371,7 +379,7 @@ describe('computers of mine that seem offline', () => {
     answer(TEAM_ID, OVERVIEW, asleep())
     await look()
     studioOfflineTwice()
-    const team = section(presentGridSections(await service.sections(OWN, { refresh: false }), { rowState: true }), TEAM)
+    const team = section(presentGridSections(await shown(), { rowState: true }), TEAM)
     expect(team.models).toEqual([{ id: 'big-model', node: 'studio' }])
   })
 
@@ -393,7 +401,7 @@ describe('the note on an agent already on a model', () => {
     answer(OWN_ID, OVERVIEW, asleep())
     await look()
     studioOfflineTwice()
-    await service.sections(OWN, { refresh: false })
+    await shown()
 
     expect(service.annotation(onOwn('big-model'))).toEqual({
       state: 'asleep', note: { reason: 'offline', model: 'Big-Model', machine: 'Studio' },
@@ -435,7 +443,7 @@ describe('the note on an agent already on a model', () => {
     answer(OWN_ID, OVERVIEW, asleep())
     await look()
     studioOfflineTwice()
-    await service.sections(OWN, { refresh: false })
+    await shown()
     const glances = service.glances()
     expect(glances.map((g) => g.id).sort()).toEqual([OWN_ID, TEAM_ID])
     const onTeam = (model: string | null) => ({ baseUrl: `${relay.base}/g/${TEAM_ID}/relay`, model })
@@ -521,12 +529,25 @@ describe('a credentialed read\'s answer', () => {
     await vi.waitFor(async () => expect(await service.contextWindow(TEAM_REF, 'big-model')).toBe(131072))
     expect(await service.contextWindow(TEAM_REF, 'odd')).toBeUndefined()
   })
+
+  // A prewarm's read outlived settled() and the afterEach that awaits it: its fake `grid` was still writing
+  // into the fixture's folder when dispose() removed it (ENOTEMPTY, cli-tests shard 2 on PR #3334).
+  it('has landed once settled() resolves, so none outlives the test that fired it', async () => {
+    answer(TEAM_ID, OVERVIEW, asleep(record(60, [{ name: 'rig', models: ['big-model'] }])))
+    await look()
+    answer(TEAM_ID, MODELS, { status: 200, body: { data: [{ id: 'big-model', context_window: 32_768 }] } })
+
+    expect(await service.retargetPrewarm(TEAM_REF, 'big-model')).toBe('fired')
+    await service.settled()
+
+    expect(await service.contextWindow(TEAM_REF, 'big-model')).toBe(32_768)
+  })
 })
 
 describe('what goes stale with no read to say so', () => {
-  it('a wake\'s outcome running out, and the machine list going stale, are pushed', async () => {
-    const pushed: number[] = []
-    service.onChange(() => pushed.push(clock))
+  it('a wake\'s outcome running out, and the machine list going stale, are each a change', async () => {
+    const changes: number[] = []
+    service.onChange(() => changes.push(clock))
     await look()
     await look({ wake: [TEAM] })
     const outcome = later_.find((entry) => entry.ms >= 10 * 60_000)
@@ -535,13 +556,13 @@ describe('what goes stale with no read to say so', () => {
     const stale = later_.find((entry) => entry.ms >= 3 * 60_000 && entry.ms < 10 * 60_000)
     expect(stale).toBeDefined()
 
-    await vi.waitFor(() => expect(pushed.length).toBeGreaterThan(0))
-    pushed.length = 0
+    await vi.waitFor(() => expect(changes.length).toBeGreaterThan(0))
+    changes.length = 0
     later(601)
     outcome!.run()
-    await vi.waitFor(() => expect(pushed.length).toBe(1))
-    expect(section(await service.sections(OWN, { refresh: false }), TEAM)).not.toHaveProperty('wakeOutcome')
+    await vi.waitFor(() => expect(changes.length).toBe(1))
+    expect(section(await shown(), TEAM)).not.toHaveProperty('wakeOutcome')
     stale!.run()
-    await vi.waitFor(() => expect(pushed.length).toBe(2))
+    await vi.waitFor(() => expect(changes.length).toBe(2))
   })
 })

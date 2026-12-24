@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto'
 import { constants, type BigIntStats } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { basename, extname, isAbsolute, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { basename, dirname, extname, isAbsolute, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { tempRoots, withinRoots } from './pathContainment.js'
+import { agentTmpRoot } from './agentTmp.js'
+import { checkFolder, checkFolderAgain } from './folderCheck.js'
+import { within, withinRoots } from './pathContainment.js'
+import { accountHome } from './accountHome.js'
 
 // Base64 inside an E2EE JSON envelope stays below 256 KiB per reply. The client
 // requests bounded chunks, so neither machine holds an entire video in memory.
@@ -45,7 +48,7 @@ function resolveTarget(root: string, target: string): { path: string; workspaceO
   } else if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
     fail('MEDIA_INVALID_REQUEST')
   }
-  if (path.startsWith('~/')) path = resolve(homedir(), path.slice(2))
+  if (path.startsWith('~/')) path = resolve(accountHome(), path.slice(2))
   if (!extensions.has(extname(path).toLowerCase())) fail('MEDIA_UNSUPPORTED')
   return isAbsolute(path) ? { path, workspaceOnly: false } : { path: resolve(root, path), workspaceOnly: true }
 }
@@ -100,6 +103,17 @@ export interface MediaPreviewChunk {
 }
 
 /**
+ * Where agents drop the files they make. macOS gives each user a private `/var/folders/…` as
+ * `tmpdir()`, but an agent told to "save it to /tmp" writes to `/tmp` itself, so both are roots, beside the folder
+ * Harness keeps for its agents' files (./agentTmp.ts), which the daemon's `tmpdir()` is not. Here, beside its one
+ * reader, so the folder's code stays out of every process that checks a path (./pathContainment.ts).
+ */
+export function tempRoots(): string[] {
+  const agents = agentTmpRoot()
+  return [tmpdir(), '/tmp', ...agents ? [agents] : []]
+}
+
+/**
  * Stateless bounded reads: cancelling stops future requests, and disconnects leave no file handles or
  * transfer sessions behind on the remote machine.
  *
@@ -123,9 +137,14 @@ export async function readMediaPreviewChunk(
     fail('MEDIA_INVALID_REQUEST')
   }
   const { path: requestedPath, workspaceOnly } = resolveTarget(root, target)
+  // The folder of the file is asked with a call first, its agent's own for one inside it: on Windows in the core's
+  // process, where a call on a share whose computer does not answer holds a pool thread for 43 s (lib/folderCheck.ts). A
+  // file named by its full path elsewhere is resolved before the fence, so its own folder is asked too.
+  const folder = within(root, requestedPath) ? root : dirname(requestedPath)
+  if (await checkFolderAgain(folder) === 'not-answering') fail('MEDIA_READ_FAILED')
   try {
     const canonicalPath = await realpath(requestedPath)
-    if (!(await withinRoots(canonicalPath, workspaceOnly ? [root] : [root, ...extraRoots]))) fail('MEDIA_INVALID_REQUEST')
+    if (!(await withinRoots(canonicalPath, workspaceOnly ? [root] : [root, ...extraRoots], checkFolder))) fail('MEDIA_INVALID_REQUEST')
     // Resolve symlinks once, then refuse a last-component swap. NONBLOCK avoids
     // hanging on a FIFO before fstat can reject anything other than a file.
     const file = await open(canonicalPath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW)

@@ -2,12 +2,18 @@
 import type { LiveEvent } from '../kit/events.js'
 import type { LiveTurn } from '../facets/live.js'
 import type { RegisteredSession } from '../../lib/registry.js'
-import { record, sessionEvent } from './protocol.js'
+import { record, sessionEvent, subagentFinished } from './protocol.js'
 import type { RuntimeRecord } from '../facets/runtime.js'
 import { runtimeRecord } from './runtimeProtocol.js'
 import type { TranscriptClose } from '../../lib/transcriptControls.js'
+import { fileId, type FileId } from '../../lib/transcriptBoundary.js'
 
-export const LIVE_VERSION = 1
+/**
+ * 2: a stamp's and a close boundary's device and inode are exact decimal text. A core and a worker can be of two builds
+ * during an update on macOS and Linux (each process runs the bundle on disk as it starts, harnessd/master.ts); each
+ * refuses the other's version.
+ */
+export const LIVE_VERSION = 2
 export const LIVE_CAPABILITIES = 'engine_live_capabilities'
 export const LIVE_PREPARE = 'engine_live_prepare'
 export const LIVE_READ = 'engine_live_read'
@@ -28,8 +34,9 @@ export const LIVE_IN_FLIGHT = 1
 export type LiveSession = Pick<RegisteredSession, 'agentId' | 'sessionId' | 'engine' | 'transcriptPath'
   | 'codexHome' | 'cwd' | 'model' | 'cliVersion'>
 
-/** Bytes at the cursor, including file identity. Appends do not change it; replacement/truncation does. */
-export interface LiveStamp { device: number; inode: number; bytes: number; digest: string }
+/** Bytes at the cursor, including file identity. Appends do not change it; replacement/truncation does. The device and
+ *  inode are exact decimal text: NTFS gives file ids above 2^53, which a Number rounds (lib/transcriptBoundary.ts `FileId`). */
+export interface LiveStamp { device: FileId; inode: FileId; bytes: number; digest: string }
 export interface LiveCursor {
   /** Changes even for empty polls: acknowledging an empty page permits observing later appends. */
   serial: number
@@ -57,6 +64,9 @@ export interface LiveFrame {
   observe: boolean
   events: LiveEvent[]
   failure?: string
+  /** See `LiveRead.at` and `LiveRead.over`. */
+  at?: number
+  over?: true
   replay: boolean
   turn: LiveTurn
 }
@@ -78,9 +88,10 @@ export interface LivePage {
 export function liveTurn(value: unknown): value is LiveTurn {
   return record(value) && typeof value.identity === 'string' && value.identity.length <= 512
     && typeof value.turnOpen === 'boolean' && typeof value.continued === 'boolean'
+    && (value.openedAt === undefined || Number.isSafeInteger(value.openedAt))
 }
 export function liveStamp(value: unknown): value is LiveStamp | null {
-  return value === null || (record(value) && Number.isSafeInteger(value.device) && Number.isSafeInteger(value.inode)
+  return value === null || (record(value) && fileId(value.device) && fileId(value.inode)
     && typeof value.bytes === 'number' && Number.isInteger(value.bytes) && value.bytes > 0 && value.bytes <= 512
     && typeof value.digest === 'string' && /^[a-f0-9]{64}$/.test(value.digest))
 }
@@ -101,8 +112,7 @@ export function liveEvent(value: unknown): value is LiveEvent {
   const p = value.payload
   if (value.type === 'turn_started') return typeof p.userMessage === 'string'
   if (value.type === 'turn_ended') return p.aborted === undefined || p.aborted === true
-  return value.type === 'subagent_finished' && typeof p.id === 'string' && typeof p.status === 'string'
-    && (p.summary === undefined || typeof p.summary === 'string')
+  return subagentFinished(value)
 }
 
 export function livePage(value: unknown): value is LivePage {
@@ -115,7 +125,8 @@ export function livePage(value: unknown): value is LivePage {
     && value.frames.every(f => record(f) && typeof f.raw === 'string' && typeof f.profile === 'boolean'
       && typeof f.observe === 'boolean' && typeof f.replay === 'boolean' && liveTurn(f.turn)
       && (f.runtime === undefined || f.runtime === null || runtimeRecord(f.runtime))
-      && (f.failure === undefined || typeof f.failure === 'string') && Array.isArray(f.events) && f.events.every(liveEvent))
+      && (f.failure === undefined || typeof f.failure === 'string') && (f.at === undefined || Number.isSafeInteger(f.at))
+      && (f.over === undefined || f.over === true) && Array.isArray(f.events) && f.events.every(liveEvent))
 }
 
 export interface LivePull {

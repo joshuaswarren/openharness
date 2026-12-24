@@ -1,19 +1,22 @@
 /** Native plugin bytes are engine declarations. Installing them never loads an interpreter. */
 import { mkdirSync } from 'node:fs'
-import { HookPreparationHeld, inspectHookFile, type HookFilePublication, runHookPreparation, type HookPreparationAttempt, type HookPreparationOptions } from './nativeHookFiles.js'
+import { dirname } from 'node:path'
+import { errorKind, fileTag } from '../../lib/log.js'
+import { HookPreparationHeld, directoryChanged, inspectHookFile, type HookFilePublication, runHookPreparation, type HookPreparationAttempt, type HookPreparationOptions } from './nativeHookFiles.js'
 
 export interface NativePlugin {
   file: string
-  template: readonly (string | { argument: 'port' | 'credential' | 'version' })[]
+  template: readonly (string | { argument: 'port' | 'credential' | 'version' | 'socket' })[]
   directories?: readonly { path: string; mode?: number }[]
   messages: { current: string; installed: string; after: readonly string[]; failed: string }
 }
-export interface NativePluginValues { port: string; credential: string; version: string }
+/** `socket`: the daemon's private socket as JSON, or `null` where it can have none (Windows, or a home too long as well). Absent reads as `null`. */
+export interface NativePluginValues { port: string; credential: string; version: string; socket?: string }
 export interface PreparedNativePlugin { verify(): void; commit(attempt: HookPreparationAttempt): Promise<HookFilePublication> }
 
 /** Joining parts once keeps a path's contents literal, even when it resembles a template argument. */
 export function nativePluginSource(rule: NativePlugin, values: NativePluginValues): string {
-  return rule.template.map(part => typeof part === 'string' ? part : values[part.argument]).join('')
+  return rule.template.map(part => typeof part === 'string' ? part : values[part.argument] ?? 'null').join('')
 }
 
 /** Observe every destination before a multi-file installation changes any of them. */
@@ -32,10 +35,12 @@ export function prepareNativePlugin(rule: NativePlugin, values: NativePluginValu
     observed.verify()
     for (const directory of current ? [] : rule.directories ?? []) {
       attempt.verify(); attempt.check()
-      mkdirSync(directory.path, { recursive: true, mode: directory.mode })
+      const created = mkdirSync(directory.path, { recursive: true, mode: directory.mode })
+      if (created) directoryChanged(attempt, dirname(created))
     }
     const published = await observed.replace(source, attempt)
-    console.log(current ? rule.messages.current : rule.messages.installed.replace('{file}', () => rule.file))
+    // The file by its hash: its path names the person's home.
+    console.log(current ? rule.messages.current : rule.messages.installed.replace('{file}', () => fileTag(rule.file)))
     if (!current) for (const line of rule.messages.after) console.log(line)
     return published
   } }
@@ -46,7 +51,7 @@ export async function installNativePlugin(rule: NativePlugin, values: NativePlug
     const published = await prepareNativePlugin(rule, values).commit(attempt)
     published.verify(); return true
   }, { ...options, identity: nativePluginSource(rule, values) }) }
-  catch (err) { console.error(rule.messages.failed, err); return false }
+  catch (err) { console.error(rule.messages.failed, err instanceof HookPreparationHeld ? err.hold : errorKind(err)); return false }
 }
 
 export interface NativePluginRemoval {
@@ -77,5 +82,5 @@ export async function removeNativePlugin(rule: NativePluginRemoval): Promise<boo
     const removed = await prepareNativePluginRemoval(rule).commit(attempt)
     removed.verify(); return true
   }, { identity: JSON.stringify(rule) }) }
-  catch (err) { console.error(rule.failed, err); return false }
+  catch (err) { console.error(rule.failed, err instanceof HookPreparationHeld ? err.hold : errorKind(err)); return false }
 }

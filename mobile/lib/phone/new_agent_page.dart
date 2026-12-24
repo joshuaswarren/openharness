@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 
+import 'package:harness_mobile/accounts/account_lines.dart';
+import 'package:harness_mobile/accounts/accounts_controller.dart';
+import 'package:harness_mobile/accounts/accounts_models.dart';
 import 'package:harness_mobile/core/codex_profiles.dart';
 import 'package:harness_mobile/core/first_task.dart';
+import 'package:harness_mobile/core/first_engine.dart';
 import 'package:harness_mobile/core/models.dart';
 import 'package:harness_mobile/core/permission_modes.dart';
 import 'package:harness_mobile/shared/theme/app_theme.dart';
@@ -18,6 +23,7 @@ import 'package:harness_mobile/widgets/remote_folder_picker.dart';
 
 import '../demo/sample_mode.dart' show SampleMode;
 import 'agent_index.dart';
+import 'first_task_suggestion.dart';
 import 'branch_picker_sheet.dart';
 import 'phone_navigation.dart';
 import 'new_agent_attachments.dart';
@@ -28,7 +34,9 @@ import 'new_agent_chooser.dart';
 import 'settings_page.dart' show PhoneSettingsButton;
 import 'tty.dart';
 import 'tty_controls.dart';
+import 'voice_bar_line.dart';
 import 'voice_input_controller.dart';
+import 'voice_mic_action.dart' show beginWords, voiceSwipeDown;
 
 /// Starting an agent from the phone: a folder on that machine, and an engine to
 /// run there.
@@ -38,7 +46,7 @@ import 'voice_input_controller.dart';
 /// browser, and rebuilt after it, loses the other choice on the way.
 ///
 /// Agent, computer and project are the default flow, the desktop header's three
-/// pills in its order. Model, approvals, Codex profile, branch and the
+/// pills in its order. Model, approvals, Codex account, branch and the
 /// independent worktree toggle live under Options, as on desktop.
 class NewAgentPage extends StatefulWidget {
   const NewAgentPage({
@@ -98,15 +106,17 @@ class _NewAgentPageState extends State<NewAgentPage> {
   /// "New project", or the repository's name.
   String? _projectLabel;
 
-  /// Claude until somebody picks another — the engine most agents are started with.
-  String? _engine = 'claude';
+  /// What the form opens on until somebody picks another: [_defaultEngine], read again whenever
+  /// this computer's engines arrive or the computer changes ([_adoptDefaultEngine]). OpenCode is the
+  /// answer before the computer has said anything.
+  String? _engine = 'opencode';
 
   /// A plain shell is chosen rather than an agent — the desktop's `isTerminal`.
   ///
   /// ⚠️ **A terminal takes none of an agent's choices, so the form asks for none.** The machine opens
   /// it in a folder that exists, or at home with none (`cli/src/core/agents/launches.ts`): a project
   /// is optional, New Folder and Clone are refused (`INVALID_PROJECT_SOURCE`, it does not prepare
-  /// one), and a shell has no model, approvals, Codex profile, branch, worktree or first task. Each
+  /// one), and a shell has no model, approvals, Codex account, branch, worktree or first task. Each
   /// of those is left out of the request rather than sent and refused, and its row is not drawn.
   /// The choices themselves are kept, as the desktop keeps them, so picking an agent again finds
   /// the form as it was.
@@ -116,12 +126,20 @@ class _NewAgentPageState extends State<NewAgentPage> {
   bool _optionsOpen = false;
   GridModel? _model;
 
-  /// Codex state folders this machine reported, and the one chosen. Null is the
-  /// machine's own default `CODEX_HOME`, which is what the desktop dialog calls
-  /// "default profile" and what it starts on.
-  List<LocalCodexProfile> _codexProfiles = const [];
-  LocalCodexProfile? _codexProfile;
-  bool _codexProfilesLoaded = false;
+  /// The folders of this machine's Codex accounts, as its CLI lists them (`codex_profiles_list`), matched to its
+  /// accounts by id ([_codexAccounts]). Never shown: a person picks an account by its name.
+  List<LocalCodexProfile> _codexFolders = const [];
+  bool _codexFoldersLoading = false, _codexFoldersFailed = false;
+  int _codexFoldersRead = 0;
+
+  /// The accounts [_codexFolders] are known to answer for: those there were as they were asked for, and those they
+  /// name. Null until they were read.
+  Set<String>? _codexFoldersFor;
+
+  /// The Codex account picked for the agent, or System default where it is null and [_codexAccountPicked]. With none
+  /// picked, the agent starts on the account its computer starts new agents on (Settings ▸ Accounts).
+  LocalCodexProfile? _codexAccount;
+  bool _codexAccountPicked = false;
 
   /// How far the harness may go without asking — the desktop's Approvals row.
   ///
@@ -183,7 +201,14 @@ class _NewAgentPageState extends State<NewAgentPage> {
   @override
   void initState() {
     super.initState();
+    widget.notifier.accounts.addListener(_accountsChanged);
     _restoreDraft();
+    if (!_engineChosen) _engine = _defaultEngine();
+    // The last agent started from this phone, the desktop's `agentPreference`: read from disk once,
+    // and [_engine] follows it if it lands before anybody has picked.
+    unawaited(
+      widget.notifier.agentPreference.load().then((_) => _adoptDefaultEngine()),
+    );
     // After the first frame, not during it: `probeEngines` can notify synchronously, and a notify
     // while this page is still being mounted marks the listeners above it dirty mid-build — the
     // "setState() called during build" assertion.
@@ -197,26 +222,50 @@ class _NewAgentPageState extends State<NewAgentPage> {
         if (mounted) setState(() {});
       }),
     );
-    // The last agent started from this phone, the desktop's `agentPreference`. A draft being
-    // restored keeps its own.
-    if (newAgentDraft == null) {
-      final preference = widget.notifier.agentPreference;
-      unawaited(
-        preference.load().then((_) {
-          final remembered = preference.value;
-          if (!mounted || remembered == null || _engineChosen) return;
-          setState(() => _engine = remembered);
-        }),
-      );
-    }
   }
 
-  /// Whether the engine was picked on this page — a remembered one arriving late must not undo it.
+  /// Whether the engine was picked on this page. A pick is never undone: not by a remembered agent
+  /// arriving late, nor by the computer's engines, nor by moving to another computer.
   bool _engineChosen = false;
+
+  /// What the desktop's New Harness opens on: the agent last started from this phone while this
+  /// computer can still run it, otherwise [firstEngine] — Claude Code or Codex when installed and
+  /// signed in there, else OpenCode.
+  String _defaultEngine() {
+    final remembered = widget.notifier.agentPreference.value;
+    if (remembered != null && _rememberedUsable(remembered)) return remembered;
+    return firstEngine(_machine?.engines);
+  }
+
+  /// Whether this computer can run [id]: installed, and signed in where it reports that. A computer
+  /// that has not answered yet, or an older one that reports no sign-in at all (null), has not said
+  /// "no" — it is not treated as signed out.
+  bool _rememberedUsable(String id) {
+    if (isTerminalEngine(id)) return true;
+    final engines = _machine?.engines;
+    if (engines == null || !engines.loaded) return true;
+    final engine = engines[id];
+    return engine != null && engine.installed && engine.signedIn != false;
+  }
+
+  /// Opens on [_defaultEngine] while nothing was picked. Run when the computer's engines or the
+  /// remembered agent arrive and when the computer changes — never from [build].
+  void _adoptDefaultEngine() {
+    if (!mounted || _engineChosen) return;
+    final next = _defaultEngine();
+    if (next == _engine) return;
+    setState(() {
+      _permissionMode = kDefaultPermissionMode;
+      _engine = next;
+    });
+  }
 
   @override
   void dispose() {
     _holdCheck?.cancel();
+    widget.notifier.accounts
+      ..removeListener(_accountsChanged)
+      ..closeFor(this);
     _keepDraft();
     _task.dispose();
     _attachments.dispose();
@@ -272,30 +321,44 @@ class _NewAgentPageState extends State<NewAgentPage> {
     final voice =
         _voiceIfAny ??
         (_ownVoice = VoiceInputController(
-          transcriber: (wav, lang) =>
-              widget.notifier.api.transcribeVoice(wav, lang: lang),
+          transcriber: (wav, lang, {required fallback, required cancel}) =>
+              widget.notifier.api.transcribeVoice(
+                wav,
+                lang: lang,
+                fallback: fallback,
+                cancel: cancel,
+              ),
+          stream: widget.notifier.voiceStream,
         ));
     if (widget.voice == null) setState(() {});
     if (voice.status == VoiceInputStatus.listening) {
-      unawaited(
-        voice.submit((text) async {
-          if (!mounted) return false;
-          final said = text.trim();
-          final before = _task.text.trimRight();
-          final next = before.isEmpty ? said : '$before $said';
-          _task.value = TextEditingValue(
-            text: next,
-            selection: TextSelection.collapsed(offset: next.length),
-          );
-          _taskEdited(next);
-          return true;
-        }),
-      );
+      unawaited(voice.submit(_addToTask));
+      return;
+    }
+    // A take kept here or on a terminal page (the pager's controller): the tap sends it into the
+    // task, as the terminal's mic sends it to its agent. A new take would drop it.
+    if (voice.kept != null) {
+      unawaited(voice.retryKept(_addToTask));
       return;
     }
     if (voice.status == VoiceInputStatus.idle) {
+      beginWords(voice);
       unawaited(voice.startListening());
     }
+  }
+
+  /// What was said goes on the end of the task.
+  Future<bool> _addToTask(String text) async {
+    if (!mounted) return false;
+    final said = text.trim();
+    final before = _task.text.trimRight();
+    final next = before.isEmpty ? said : '$before $said';
+    _task.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _taskEdited(next);
+    return true;
   }
 
   /// Takes back what the form was left holding — see [NewAgentDraft].
@@ -322,6 +385,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
     }
     _machineId = draft.machineId;
     _engine = draft.engine;
+    _engineChosen = draft.engineChosen;
     _permissionMode = draft.permissionMode;
     _folder = draft.folder;
     _exactFolder = draft.exactFolder;
@@ -333,7 +397,8 @@ class _NewAgentPageState extends State<NewAgentPage> {
     _placeholder = draft.placeholder;
     _git = draft.git;
     _gitFolder = draft.gitFolder;
-    _codexProfile = draft.codexProfile;
+    _codexAccount = draft.codexAccount;
+    _codexAccountPicked = draft.codexAccountPicked;
     _model = draft.model;
     _task.text = draft.task ?? '';
   }
@@ -354,6 +419,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
     newAgentDraft = NewAgentDraft(
       machineId: _machineId,
       engine: _engine,
+      engineChosen: _engineChosen,
       permissionMode: _permissionMode,
       folder: _folder,
       exactFolder: _exactFolder,
@@ -367,24 +433,30 @@ class _NewAgentPageState extends State<NewAgentPage> {
       // Only an answer is kept. A read still out, or one that failed, comes back as no read at
       // all, so Start asks again instead of taking "not a repository" from it — see [_gitSettled].
       gitFolder: _gitLoading || _gitFailed ? null : _gitFolder,
-      codexProfile: _codexProfile,
+      codexAccount: _codexAccount,
+      codexAccountPicked: _codexAccountPicked,
       model: _model,
       task: _task.text,
     );
   }
 
-  /// What this form needs to hear from [_machineId]: its engines and its Codex profiles.
+  /// What this form needs to hear from [_machineId]: its engines, its accounts and their folders.
   void _askMachine() {
     // Which engines this machine actually has. Best effort: an unanswered probe
     // leaves the list to the engines its own agents are already running, and a
     // machine with neither still gets the browse-and-create path.
-    unawaited(widget.notifier.probeEngines(_machineId));
-    unawaited(_loadCodexProfiles());
+    unawaited(
+      widget.notifier
+          .probeEngines(_machineId)
+          .then((_) => _adoptDefaultEngine()),
+    );
+    unawaited(widget.notifier.accounts.openFor(this, _machineId));
+    unawaited(_loadCodexFolders());
   }
 
   /// Moves the form to another machine.
   ///
-  /// ⚠️ Every folder choice goes with the old machine — a path, a Recent entry and a Codex profile
+  /// ⚠️ Every folder choice goes with the old machine — a path, a Recent entry and a Codex account
   /// all name something on THAT computer, and carried over they would point at nothing, or at a
   /// different folder that happens to share the path. The engine stays: it names a program, not a
   /// place.
@@ -409,12 +481,16 @@ class _NewAgentPageState extends State<NewAgentPage> {
       _worktree = false;
       _branchRef = null;
       _branchName = null;
-      _codexProfiles = const [];
-      _codexProfile = null;
-      _codexProfilesLoaded = false;
+      _codexFolders = const [];
+      _codexFoldersFor = null;
+      _codexFoldersLoading = false;
+      _codexFoldersFailed = false;
+      _codexAccount = null;
+      _codexAccountPicked = false;
       _model = null;
       _error = null;
     });
+    _adoptDefaultEngine();
     _askMachine();
   }
 
@@ -485,6 +561,30 @@ class _NewAgentPageState extends State<NewAgentPage> {
         defaultRef: info.defaultRef,
         root: checkout,
       );
+    }
+    // ⚠️ **"Not a repository" is also what a GONE folder answers** (`cli/src/lib/gitProject.ts`).
+    // Phone New Harness, 2026-12-02: the remembered folder was a deleted worktree, Start sent it as
+    // `cwd`, and the machine refused with CWD_NOT_FOUND. Asked inside this read, so Start, which
+    // waits for it, never sends the folder while the check is out. Only an explicit NOT_FOUND drops
+    // it from the form: a machine that could not say leaves the folder as it was. History keeps it,
+    // as an unplugged drive answers the same and comes back.
+    if (!info.isGit && !info.unavailable) {
+      final listing = await widget.notifier.listRemoteFolder(machineId, folder);
+      if (!mounted || machineId != _machineId || folder != _folder) return;
+      if (listing['error'] == 'NOT_FOUND') {
+        final machine = _machine?.machine.displayName ?? 'the computer';
+        setState(() {
+          _gitLoading = false;
+          _gitFolder = null;
+          _folder = null;
+          // The sentence asks for another project, so no default may take its place unasked —
+          // a form back from its draft has applied none yet ([_applyDefaultProject]).
+          _projectDefaulted = true;
+          _error =
+              '${_basename(folder)} is no longer on $machine. Choose another project.';
+        });
+        return;
+      }
     }
     setState(() {
       _gitLoading = false;
@@ -575,46 +675,157 @@ class _NewAgentPageState extends State<NewAgentPage> {
     return named ?? ref.replaceFirst(RegExp(r'^refs/(heads|remotes)/'), '');
   }
 
-  /// Discovery runs on the MACHINE, never on this device — the phone has no
-  /// Codex config of its own and the agent will not run here anyway.
-  Future<void> _loadCodexProfiles() async {
+  /// Reads the folders of [_machineId]'s accounts. Discovery runs on the MACHINE, never on this device: the phone has no
+  /// Codex config of its own, and the agent will not run here anyway.
+  Future<void> _loadCodexFolders() async {
+    // Counted before anything else: a read for a machine the form has since moved off, or one a later read for the
+    // same machine overtook (moved off and back), belongs to nobody.
+    final read = ++_codexFoldersRead;
+    // Only the person's own: another's folders are the owner's, and Account is not offered there ([_showsAccount]).
+    if (_machine?.machine.isOwn != true) return;
     final machineId = _machineId;
-    final result = await widget.notifier.listCodexProfiles(machineId);
-    // A late answer from a machine the form has since moved off belongs to nobody.
-    if (!mounted || machineId != _machineId) return;
-    final raw = result['profiles'] as List<dynamic>? ?? const [];
-    final loaded = raw.map(
-      (entry) =>
-          LocalCodexProfile.fromJson(Map<String, dynamic>.from(entry as Map)),
-    );
-    // Keyed by path: the machine can report one folder under two labels.
-    final profiles = {for (final p in loaded) p.path: p}.values.toList();
+    final asked = codexAccountIds(widget.notifier.accounts.of(machineId));
     setState(() {
-      _codexProfiles = profiles;
-      _codexProfilesLoaded = true;
-      // Exactly one, and there is nothing to choose between — the desktop
-      // dialog settles on it the same way.
-      if (profiles.length == 1) _codexProfile = profiles.single;
+      _codexFoldersLoading = true;
+      _codexFoldersFailed = false;
     });
+    final result = await widget.notifier.listCodexProfiles(machineId);
+    if (!mounted || read != _codexFoldersRead) return;
+    final failed = result['error'] is String;
+    setState(() {
+      if (!failed) {
+        _codexFolders = [
+          for (final raw in result['profiles'] as List<dynamic>? ?? const [])
+            LocalCodexProfile.fromJson(Map<String, dynamic>.from(raw as Map)),
+        ];
+        _codexFoldersFor = {
+          ...asked,
+          for (final each in _codexFolders) ?each.id,
+        };
+      }
+      _codexFoldersFailed = failed;
+      _codexFoldersLoading = false;
+    });
+    // Accounts that came while they were read.
+    _accountsChanged();
   }
 
-  /// Codex can be pointed at a state folder; nothing else can, and the CLI has
-  /// to be new enough to be told.
-  bool get _showsCodexProfile =>
-      _engine == 'codex' &&
-      _model == null &&
-      _machine?.engines['codex']?.supportsCodexHome == true;
+  /// An account added since the folders were read, here or from another computer, has no folder here yet: they are read
+  /// again, once for each account the last read was not asked for. Not after a read that failed: that one is read again
+  /// by Try again, and asked again at once it would ask on for as long as it fails.
+  void _accountsChanged() {
+    final known = _codexFoldersFor;
+    if (!mounted ||
+        known == null ||
+        _codexFoldersLoading ||
+        _codexFoldersFailed) {
+      return;
+    }
+    if (!known.containsAll(
+      codexAccountIds(widget.notifier.accounts.of(_machineId)),
+    )) {
+      unawaited(_loadCodexFolders());
+    }
+  }
+
+  /// Try again: the computer's accounts, and their folders.
+  void _readAccountsAgain() {
+    unawaited(widget.notifier.accounts.openFor(this, _machineId));
+    unawaited(_loadCodexFolders());
+  }
+
+  /// A line under Account, in red, with [action] beside it.
+  Widget _accountNote(Tty tty, String line, [Widget? action]) => Padding(
+    padding: const EdgeInsets.fromLTRB(
+      Tty.origin + TtyFormRow.labelWidth,
+      0,
+      Tty.origin,
+      10,
+    ),
+    child: Row(
+      children: [
+        Flexible(
+          child: TtyText(line, color: tty.red, size: TtySize.meta),
+        ),
+        if (action != null) ...[const SizedBox(width: 12), action],
+      ],
+    ),
+  );
+
+  /// [_machineId]'s Codex accounts that an agent can start on, by name, in the Accounts page's order: each one its folder
+  /// list has. The same list Settings ▸ Accounts shows, never one of the phone's own.
+  List<LocalCodexProfile> get _codexAccounts => accountFolders(
+    widget.notifier.accounts.of(_machineId),
+    AccountEngine.codex,
+    _codexFolders,
+  );
+
+  String get _noAnswer =>
+      'No answer from ${_machine?.machine.displayName ?? 'the computer'}';
+
+  /// The account the agent starts on, by its name: the one picked, else the one its computer starts new agents on.
+  String get _accountValue {
+    if (_codexAccountPicked) {
+      final picked = _codexAccount;
+      if (picked == null) return kSystemDefault;
+      // Its name now: it may have been renamed since, here or on another computer.
+      return _codexAccounts
+              .where((each) => each.id == picked.id)
+              .firstOrNull
+              ?.label ??
+          picked.label;
+    }
+    final accounts = widget.notifier.accounts;
+    return switch (accounts.startsOn(_machineId, 'codex')) {
+      null => kSystemDefault,
+      (account: final account?) => accountName(account),
+      _ when accounts.statusOf(_machineId) == AccountsStatus.failed =>
+        _noAnswer,
+      _ => 'Reading…',
+    };
+  }
+
+  /// The account Account shows as chosen: its id, '' for System default, or null where that isn't known yet.
+  String? get _currentAccount {
+    if (_codexAccountPicked) return _codexAccount?.id ?? '';
+    return switch (widget.notifier.accounts.startsOn(_machineId, 'codex')) {
+      null => '',
+      (account: final account?) => account.isDefault ? '' : account.id,
+      _ => null,
+    };
+  }
+
+  /// Why the account picked would start no agent now: signed out or removed since, here or on another computer.
+  String? get _accountProblem => _showsAccount
+      ? codexPickProblem(widget.notifier.accounts, _machineId, _codexAccount)
+      : null;
+
+  /// Codex starts on an account; nothing else here does, and one on a model of its own starts on none. Only on the
+  /// person's own computers: whose accounts those are is the owner's to know and pick (#5852).
+  bool get _showsAccount =>
+      _engine == 'codex' && _model == null && _machine?.machine.isOwn == true;
+
+  /// The computer's CLI lists its Codex accounts and starts one in an account's folder: an account can be picked there.
+  bool get _canPickAccount =>
+      _machine?.engines['codex']?.supportsCodexHome == true &&
+      widget.notifier.accounts.statusOf(_machineId) !=
+          AccountsStatus.unsupported;
+
+  /// Why Account offers System default alone, once the computer has said what its CLI can do.
+  String? get _accountUpdate =>
+      _canPickAccount || _machine?.engines.loaded != true
+      ? null
+      : pickUpdateLine(_machine!.machine.displayName);
 
   MachineState? get _machine => widget.notifier.stateOf(_machineId);
 
   /// Whether this machine can make a folder of its own — a fresh project, or a clone.
   ///
-  /// ⚠️ Gated because an older CLI fails in a way that BLAMES THE PERSON. It ignores
-  /// `projectSource`, finds no `cwd`, and refuses with INVALID_CWD, which the app renders as "the
-  /// project folder is unavailable on this machine, choose another folder and try again" — advice
-  /// about a folder they never chose, for a problem that is not theirs to fix.
-  ///
-  /// ⚠️ The desktop offers both unconditionally and has the same hole. Worth carrying over there.
+  /// ⚠️ Gated because an older CLI cannot. It ignores `projectSource`, finds no `cwd`, and refuses
+  /// with INVALID_CWD, which the app used to render as "the project folder is unavailable on this
+  /// machine, choose another folder and try again": advice about a folder they never chose. That
+  /// refusal now names the update (`AppNotifier._creationFailureMessage`), but a row that can only
+  /// fail is better not offered.
   bool get _canMakeProject => _machine?.projectFolderAvailable ?? false;
 
   /// Why the two rows are unavailable, or null while they are not.
@@ -931,6 +1142,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
                       branchName: _branchName,
                       placeholder: _placeholder ?? 'new-branch',
                     ));
+    final messenger = ScaffoldMessenger.maybeOf(context);
     final error = await widget.notifier.createAgent(
       _machineId,
       engine: engine,
@@ -941,9 +1153,10 @@ class _NewAgentPageState extends State<NewAgentPage> {
       // Omitted for an engine with no modes, rather than sent as the default: the CLI refuses a
       // mode an engine lacks, and "the default" is the machine's to decide there.
       permissionMode: _permissionModes.isEmpty ? null : _permissionMode,
-      // Only for Codex, and only when chosen: omitted, the machine launches
-      // with its own default CODEX_HOME.
-      codexHome: _showsCodexProfile ? _codexProfile?.path : null,
+      // Only for Codex: the picked account's folder, none for System default. With no pick it starts on the account
+      // new agents start on there.
+      codexHome: _showsAccount && _canPickAccount ? _codexAccount?.path : null,
+      accountPicked: _showsAccount && _codexAccountPicked,
       model: _model,
       deskTabId: widget.deskTabId,
       newDeskTab: widget.newDeskTab,
@@ -955,6 +1168,10 @@ class _NewAgentPageState extends State<NewAgentPage> {
       // to the machine.
       name: task.isEmpty ? null : taskProjectTitle(task),
     );
+    // Left while its account was asked for: said on the app's messenger, which outlives this form.
+    if (!mounted && creation.heldByAccount && error != null) {
+      messenger?.showSnackBar(SnackBar(content: Text(error)));
+    }
     _answered(creation, engine, error);
   }
 
@@ -994,6 +1211,12 @@ class _NewAgentPageState extends State<NewAgentPage> {
       // by accident. See [NewAgentDraft].
       newAgentDraft = null;
       unawaited(widget.notifier.agentPreference.select(engine));
+      // Started, but the tab it was for filled up meanwhile: it opens in none, and is said why on
+      // the app's messenger, which outlives this form.
+      if (creation.deskRefusal case final refusal?) {
+        ScaffoldMessenger.maybeOf(context)
+            ?.showSnackBar(SnackBar(content: Text(refusal)));
+      }
       _deliverFiles(creation);
       _open(creation.agentId);
       return;
@@ -1006,6 +1229,8 @@ class _NewAgentPageState extends State<NewAgentPage> {
         _creating = false;
         _error = null;
         _failure = null;
+        // The bar's start, kept across the checks below: it fills from the first answer.
+        if (_held == null) _heldSince = DateTime.now();
         _held = error;
       });
       _holdCheck?.cancel();
@@ -1030,6 +1255,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
 
   /// What the machine holds the request on, while it does (an engine installing): shown as a wait.
   String? _held;
+  DateTime _heldSince = DateTime.now();
   Timer? _holdCheck;
 
   /// The files [creation] is to be handed once it exists, and the task that follows them — kept
@@ -1086,6 +1312,10 @@ class _NewAgentPageState extends State<NewAgentPage> {
 
   /// The rows take no taps: a request is on its way, or one is waiting to be checked on.
   bool get _locked => _creating || _checking;
+
+  /// A press is under way — not the check a held request makes by itself every few seconds, which
+  /// changes nothing on screen: the attach and mic buttons blinked with each one.
+  bool get _pressed => _creating && _held == null;
 
   /// The press under way is a check on [_creation], not a new request — the desktop's
   /// `_checkingLaunch`, so the button says Checking rather than Starting.
@@ -1282,7 +1512,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                       : () => unawaited(_chooseProject()),
                                 ),
                                 // The owner's default flow matches desktop: choose agent and project.
-                                // Worktree, approvals and profile stay behind Options. A terminal has
+                                // Worktree, approvals and account stay behind Options. A terminal has
                                 // none of them ([_terminal]), so it has no Options either: a row that
                                 // opened onto nothing, or onto rows that would be ignored, is noise.
                                 if (!_terminal)
@@ -1321,14 +1551,33 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                         ? null
                                         : () => unawaited(_chooseApprovals()),
                                   ),
-                                if (_optionsOpen && _showsCodexProfile)
+                                if (_optionsOpen && _showsAccount) ...[
                                   TtyFormRow(
-                                    label: 'profile',
-                                    value: _codexProfile?.label ?? 'Default',
+                                    label: 'account',
+                                    value: _accountValue,
+                                    detail: _accountUpdate,
+                                    valueColor: _accountProblem == null
+                                        ? null
+                                        : tty.red,
                                     onTap: _locked
                                         ? null
-                                        : () => unawaited(_chooseProfile()),
+                                        : () => unawaited(_chooseAccount()),
                                   ),
+                                  if (_accountProblem case final problem?)
+                                    _accountNote(tty, problem),
+                                  if (_codexFoldersFailed && _canPickAccount)
+                                    _accountNote(
+                                      tty,
+                                      'Could not load accounts.',
+                                      TtyTextButton(
+                                        label: kTryAgain,
+                                        size: TtySize.meta,
+                                        onPressed: _locked
+                                            ? null
+                                            : _readAccountsAgain,
+                                      ),
+                                    ),
+                                ],
                                 if (_optionsOpen && !_terminal) ...[
                                   TtyFormRow(
                                     label: 'branch',
@@ -1336,7 +1585,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                     value: _gitLoading
                                         ? 'Reading…'
                                         : _gitFailed
-                                        ? 'No answer from the computer'
+                                        ? _noAnswer
                                         : info != null
                                         ? _branchTitle
                                         : _project != null
@@ -1399,19 +1648,15 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                   if (nothingRunning &&
                                       !_terminal &&
                                       _task.text.trim().isEmpty &&
-                                      !_creating)
+                                      !_pressed)
                                     Padding(
                                       padding: const EdgeInsets.only(bottom: 8),
                                       child: Wrap(
                                         spacing: 8,
                                         runSpacing: 8,
                                         children: [
-                                          for (final idea in const [
-                                            'Explain this project to me',
-                                            'Find a bug and fix it',
-                                            'Run the tests',
-                                          ])
-                                            _Suggestion(
+                                          for (final idea in firstTaskIdeas)
+                                            FirstTaskSuggestion(
                                               text: idea,
                                               onTap: () => setState(() {
                                                 _task.value = TextEditingValue(
@@ -1456,6 +1701,12 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                           ),
                                       ],
                                     ),
+                                    // The take's line above the field and its mic, as above the
+                                    // terminal's (#5723).
+                                    if (_voiceIfAny case final voice?) ...[
+                                      const SizedBox(height: 8),
+                                      VoiceStatusText(voice: voice),
+                                    ],
                                     const SizedBox(height: 6),
                                     TtyField(
                                       controller: _task,
@@ -1468,7 +1719,7 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                           Align(
                                             alignment: Alignment.bottomRight,
                                             child: AttachmentButton(
-                                              onTap: _creating
+                                              onTap: _pressed
                                                   ? null
                                                   : () => unawaited(_attach()),
                                             ),
@@ -1479,8 +1730,8 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                             listenable:
                                                 _voiceIfAny ?? const _Silent(),
                                             builder: (context, _) {
-                                              final status =
-                                                  _voiceIfAny?.status;
+                                              final voice = _voiceIfAny;
+                                              final status = voice?.status;
                                               return TtyFieldMic(
                                                 live:
                                                     status ==
@@ -1489,7 +1740,11 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                                     status ==
                                                         VoiceInputStatus
                                                             .starting,
-                                                onTap: _creating ? null : _talk,
+                                                retry: voice?.kept != null,
+                                                onTap: _pressed ? null : _talk,
+                                                onSwipeDown: voice == null
+                                                    ? null
+                                                    : voiceSwipeDown(voice),
                                               );
                                             },
                                           ),
@@ -1504,34 +1759,23 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                         padding: const EdgeInsets.only(top: 4),
                                         child: AttachmentList(
                                           attachments: _attachments,
-                                          enabled: !_creating,
+                                          enabled: !_pressed,
                                         ),
                                       ),
                                   ],
+                                  // Held (an engine installing): its line over a bar, in place of the
+                                  // button. The checks every few seconds go on underneath, so the
+                                  // screen no longer flips between Check status and Checking….
                                   if (_held != null && _error == null)
                                     Padding(
                                       key: const ValueKey('new-agent-held'),
                                       padding: const EdgeInsets.only(top: 8),
-                                      child: Row(
-                                        children: [
-                                          SizedBox.square(
-                                            dimension: 12,
-                                            child: CircularProgressIndicator(
-                                              strokeWidth: 1.6,
-                                              color: tty.dim,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 10),
-                                          Expanded(
-                                            child: Text(
-                                              _held!,
-                                              style: tty.style(
-                                                color: tty.dim,
-                                                size: TtySize.meta,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
+                                      child: Text(
+                                        _held!,
+                                        style: tty.style(
+                                          color: tty.dim,
+                                          size: TtySize.meta,
+                                        ),
                                       ),
                                     ),
                                   if (_error != null)
@@ -1546,29 +1790,37 @@ class _NewAgentPageState extends State<NewAgentPage> {
                                       ),
                                     ),
                                   const SizedBox(height: 10),
-                                  TtyPrimaryButton(
-                                    // Says what it will do: check on a request still unanswered, start,
-                                    // or choose what is still missing first.
-                                    label: _checking
-                                        ? 'Check status'
-                                        : _failed
-                                        ? 'Try Again'
-                                        : ready
-                                        ? 'Start'
-                                        : _engine == null
-                                        ? 'Choose an agent'
-                                        : 'Choose a project',
-                                    busy: _creating,
-                                    busyLabel: _checkingLaunch
-                                        ? 'Checking…'
-                                        : 'Starting…',
-                                    // Never a dead button: with a choice missing, Start opens its chooser.
-                                    onPressed: () => unawaited(_start()),
-                                  ),
+                                  if (_held != null && _error == null)
+                                    _HeldProgress(
+                                      key: const ValueKey('new-agent-held-bar'),
+                                      since: _heldSince,
+                                    )
+                                  else
+                                    TtyPrimaryButton(
+                                      // Says what it will do: check on a request still unanswered, start,
+                                      // or choose what is still missing first.
+                                      label: _checking
+                                          ? 'Check status'
+                                          : _failed
+                                          ? 'Try Again'
+                                          : ready && _accountProblem != null
+                                          ? 'Choose an account'
+                                          : ready
+                                          ? 'Start'
+                                          : _engine == null
+                                          ? 'Choose an agent'
+                                          : 'Choose a project',
+                                      busy: _creating,
+                                      busyLabel: _checkingLaunch
+                                          ? 'Checking…'
+                                          : 'Starting…',
+                                      // Never a dead button: with a choice missing, Start opens its chooser.
+                                      onPressed: () => unawaited(_start()),
+                                    ),
                                   // A request the machine holds before starting anything (an engine it is
                                   // installing) can still be called off — the desktop's Cancel request.
                                   if (_creation?.canCancelPending == true &&
-                                      !_creating)
+                                      (!_creating || _held != null))
                                     Center(
                                       child: TtyTextButton(
                                         key: const ValueKey(
@@ -1608,7 +1860,9 @@ class _NewAgentPageState extends State<NewAgentPage> {
       machineId: machineId,
       engine: engine,
       selected: _model,
-      profileLabel: engine == 'codex' ? _codexProfile?.label : null,
+      accountLabel: engine == 'codex' && _codexAccountPicked
+          ? _accountValue
+          : null,
     );
     if (choice == null ||
         !mounted ||
@@ -1721,6 +1975,17 @@ class _NewAgentPageState extends State<NewAgentPage> {
       await _chooseProject();
       return;
     }
+    if (_showsAccount && _codexAccount != null) {
+      // Read again first: the account may have been signed out or removed since, here or on another computer.
+      await widget.notifier.accounts.openFor(this, _machineId);
+      if (!mounted) return;
+    }
+    if (_accountProblem != null) {
+      // Said under Account, which is opened to choose another.
+      setState(() => _optionsOpen = true);
+      await _chooseAccount();
+      return;
+    }
     await _create();
   }
 
@@ -1735,15 +2000,16 @@ class _NewAgentPageState extends State<NewAgentPage> {
       kTerminalEngine,
     };
     final ordered = [
+      ?_engine,
       for (final id in recent)
-        if (ids.contains(id)) id,
-      ...(ids
-          .where((id) => !recent.contains(id) && !isTerminalEngine(id))
-          .toList()
-        ..sort((a, b) => _engineName(a).compareTo(_engineName(b)))),
+        if (ids.contains(id) && id != _engine) id,
+      ...ids.where(
+        (id) => id != _engine && !recent.contains(id) && !isTerminalEngine(id),
+      ),
       // After every agent, as the desktop lists it: a plain shell, for when none of them is wanted.
       // Among the recents instead once it has been started here, as any agent is.
-      if (!recent.contains(kTerminalEngine)) kTerminalEngine,
+      if (_engine != kTerminalEngine && !recent.contains(kTerminalEngine))
+        kTerminalEngine,
     ];
     final picked = await showNewAgentChooser<String>(
       context,
@@ -1940,32 +2206,43 @@ class _NewAgentPageState extends State<NewAgentPage> {
     setState(() => _permissionMode = picked);
   }
 
-  Future<void> _chooseProfile() async {
-    final picked = await showNewAgentChooser<_ProfileChoice>(
+  /// Account: System default, then the computer's Codex accounts by name. One nobody can use is greyed with why, and
+  /// takes no tap. Values are account ids, '' for System default: the sheet answers null when it is put away.
+  Future<void> _chooseAccount() async {
+    final accounts = _canPickAccount
+        ? _codexAccounts
+        : const <LocalCodexProfile>[];
+    final current = _currentAccount;
+    final picked = await showNewAgentChooser<String>(
       context,
-      title: 'Profile',
-      hint: 'Search profiles',
+      title: 'Account',
+      hint: 'Search accounts',
       items: [
         ChooserItem(
-          value: const _ProfileChoice(null),
-          title: 'Default',
-          subtitle: _codexProfilesLoaded ? null : 'Looking for others…',
+          value: '',
+          title: kSystemDefault,
+          subtitle: _codexFoldersLoading ? 'Looking for others…' : null,
           icon: LucideIcons.user300,
-          selected: _codexProfile == null,
+          selected: current == '',
         ),
-        for (final profile in _codexProfiles)
+        for (final account in accounts)
           ChooserItem(
-            value: _ProfileChoice(profile),
-            title: profile.label,
-            subtitle: profile.path,
+            value: account.id!,
+            title: account.label,
+            subtitle: account.note,
             icon: LucideIcons.user300,
-            selected: _codexProfile == profile,
+            selected: current == account.id,
+            enabled: account.why == null,
           ),
       ],
     );
-    // Put away without a pick: the profile stays what it was. Default is a pick, of no profile.
+    // Put away without a pick: the account stays what it was.
     if (picked == null || !mounted) return;
-    setState(() => _codexProfile = picked.profile);
+    setState(() {
+      _codexAccountPicked = true;
+      _codexAccount = accounts.where((each) => each.id == picked).firstOrNull;
+      _error = null;
+    });
   }
 
   /// The branch row: the picker, and the name dialog behind its first entry.
@@ -2172,15 +2449,6 @@ class _ProjectChoice {
   final String? folder;
 }
 
-/// What the Profile chooser hands back: a profile, or none for Default. Wrapped because the sheet
-/// answers null when it is put away, and Default read that way reset a profile nobody unchose — the
-/// model sheet's [NewAgentModelChoice] for the same reason.
-class _ProfileChoice {
-  const _ProfileChoice(this.profile);
-
-  final LocalCodexProfile? profile;
-}
-
 /// A computer's project choice, held while the form is on another computer — see
 /// `_projectsByMachine`.
 typedef _KeptProject = ({
@@ -2200,31 +2468,54 @@ class _Silent implements Listenable {
   void removeListener(VoidCallback listener) {}
 }
 
-/// A first task to tap — fills the task field.
-class _Suggestion extends StatelessWidget {
-  const _Suggestion({required this.text, required this.onTap});
+/// The bar under a held request (an engine installing). The machine says that it installs, not how
+/// far it has got, so the bar is paced rather than measured: quick at first, slower as it goes, and
+/// never full — done is the harness opening.
+class _HeldProgress extends StatefulWidget {
+  const _HeldProgress({super.key, required this.since});
 
-  final String text;
-  final VoidCallback onTap;
+  final DateTime since;
+
+  /// Half the bar in about this long; most installs are done well before it is near the end.
+  static const _halfway = Duration(seconds: 40);
+
+  @override
+  State<_HeldProgress> createState() => _HeldProgressState();
+}
+
+class _HeldProgressState extends State<_HeldProgress> {
+  late final Timer _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _tick = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tick.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final tty = Tty.of(context);
+    final seconds =
+        DateTime.now().difference(widget.since).inMilliseconds / 1000;
+    final half = _HeldProgress._halfway.inSeconds;
+    final value = 0.95 * (1 - math.pow(0.5, seconds / half));
     return Semantics(
-      button: true,
-      label: text,
-      excludeSemantics: true,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 36),
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: tty.dim),
-          ),
-          child: TtyText(text, size: TtySize.meta, color: tty.text),
+      label: 'Installing',
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(3),
+        child: LinearProgressIndicator(
+          value: value.toDouble(),
+          minHeight: 6,
+          color: tty.green,
+          backgroundColor: tty.green.withValues(alpha: 0.18),
         ),
       ),
     );

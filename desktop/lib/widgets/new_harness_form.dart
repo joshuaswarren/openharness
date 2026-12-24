@@ -1,7 +1,5 @@
 import 'dart:async';
 
-import '../super_tabs/project_visibility.dart';
-
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -11,10 +9,13 @@ import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:xterm/xterm.dart' show TerminalTheme;
 
+import '../accounts/account_lines.dart';
 import '../shortcuts/app_keymap.dart';
 import '../shortcuts/keymap.dart';
 import '../core/dsh_catalog.dart';
+import '../core/runtime_platform.dart';
 import '../shared/theme/app_theme.dart' as grid;
+import '../shared/widgets/app_menu.dart';
 import '../terminal/terminal_text.dart';
 import '../terminal/terminal_theme.dart';
 import '../terminal/terminal_theme_store.dart';
@@ -23,6 +24,7 @@ import '../state/device_form.dart';
 import 'box_chrome.dart' show kTerminalCornerRadius, terminalPaneBorder;
 import 'dsh_install_panel.dart' show describeInstallFailure;
 import 'desktop_chrome.dart';
+import 'finger_target.dart';
 import 'new_harness_attachments.dart';
 import 'new_harness_paste.dart';
 import 'engine_identity.dart';
@@ -37,7 +39,6 @@ class NewHarnessForm extends StatefulWidget {
     required this.onCreated,
     this.onBrowse,
     this.onStore,
-    this.onLinkProfile,
     this.onNeedsForm,
     this.devicePort,
     this.desktop = false,
@@ -49,7 +50,7 @@ class NewHarnessForm extends StatefulWidget {
   final VoidCallback onClose;
   final VoidCallback onCreated;
   final FutureOr<void> Function()? onBrowse;
-  final VoidCallback? onStore, onLinkProfile, onNeedsForm;
+  final VoidCallback? onStore, onNeedsForm;
   final DeviceFormPort? devicePort;
   final bool desktop;
 
@@ -86,10 +87,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
   final _headerMachineFocus = FocusNode(debugLabel: 'New harness computer');
   final _headerMachineAnchor = GlobalKey();
   bool get _desktopStartEnabled =>
-      !box.busy &&
-      !box.linkingProfile &&
-      box.requiredChoice == null &&
-      !box.taskTooLong;
+      !box.busy && box.requiredChoice == null && !box.taskTooLong;
   FocusNode get _desktopDefaultFocus => box.takesTask
       ? _taskFocus
       : _desktopStartEnabled
@@ -165,25 +163,22 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     });
   }
 
-  /// How often a request the machine holds is asked after ([_followHeld]).
-  @visibleForTesting
-  static Duration heldFollowInterval = const Duration(seconds: 3);
-
   Timer? _heldFollow;
 
-  /// A request the machine holds starts by itself (an agent it is installing,
-  /// a model waking). Asked after while this form is open, so the harness
+  /// A request the machine holds or is starting completes by itself (an agent
+  /// installing, a model waking, a worktree being made). Asked after while
+  /// this form is open, including after the initial startup wait, so the harness
   /// opens when it has started; before, it started with no pane and the form
   /// went on saying it would, until Check status was pressed
   /// ([NewHarnessController.followHeld]).
   void _followHeld() {
-    if (!box.canCancelPending) {
+    if (!box.canFollowPending) {
       _heldFollow?.cancel();
       _heldFollow = null;
       return;
     }
     if (_heldFollow != null) return;
-    _heldFollow = Timer(heldFollowInterval, () async {
+    _heldFollow = Timer(NewHarnessController.heldFollowInterval, () async {
       _heldFollow = null;
       if (!mounted) return;
       final outcome = await box.followHeld();
@@ -369,6 +364,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
   String? _blocked(_Row row) => switch (row) {
     _Row.branch || _Row.worktree when box.checkingGit => '',
     _Row.branch when box.gitError != null => box.gitError,
+    _Row.branch || _Row.worktree when box.noCommitsYet => 'No commits yet',
     _Row.branch when !box.isGitProject => 'Not a Git repository',
     _Row.worktree when box.gitError != null => box.gitError,
     _Row.worktree when box.inWorktree => 'Already a worktree',
@@ -384,7 +380,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     _Row.branch => 'Branch',
     _Row.worktree => 'Worktree',
     _Row.approvals => 'Approvals',
-    _Row.profile => widget.desktop ? 'Account' : 'Profile',
+    _Row.profile => 'Account',
     _Row.start => box.actionLabel,
   };
 
@@ -400,8 +396,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     _Row.branch => box.branchRowLabel,
     _Row.worktree => box.worktree ? '[x]' : '[ ]',
     _Row.approvals => box.modeLabel,
-    _Row.profile =>
-      box.profileLabel ?? (widget.desktop ? 'Default account' : 'Default'),
+    _Row.profile => box.profileLabel ?? kSystemDefault,
     _Row.start => box.checking ? box.pendingActionLabel : _label(row),
   };
 
@@ -409,7 +404,6 @@ class NewHarnessFormState extends State<NewHarnessForm> {
   // Until those surfaces have a semantic remote, keep them explicit on desktop.
   static const _desktopDoors = {
     NewHarnessController.browseId,
-    NewHarnessController.linkProfileId,
     NewHarnessController.storeId,
     NewHarnessController.manageModelsId,
   };
@@ -454,7 +448,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       'next': at(index + 1),
       'position': index < 0 ? 0 : index + 1,
       'total': count,
-      'busy': box.busy || box.linkingProfile,
+      'busy': box.busy,
       'canQuery':
           !box.locked &&
           !_isComposing() &&
@@ -464,7 +458,6 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       'query': box.query,
       'enabled':
           !box.busy &&
-          !box.linkingProfile &&
           blocked == null &&
           !desktop &&
           (!_picking || option?.enabled == true),
@@ -554,7 +547,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
   }
 
   void _moveRow(int delta) {
-    if (box.busy || box.linkingProfile) return;
+    if (box.busy) return;
     final rows = _rows;
     setState(() {
       _row = rows[(rows.indexOf(_row) + delta) % rows.length];
@@ -788,11 +781,10 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     NewHarnessController.repositoryId,
     NewHarnessController.existingProjectId,
     NewHarnessController.changeMachineId,
-    NewHarnessController.linkProfileId,
-    NewHarnessController.refreshProfilesId,
     NewHarnessController.storeId,
     NewHarnessController.manageModelsId,
     NewHarnessController.refreshModelsId,
+    NewHarnessController.retryProfilesId,
   };
   bool _isDoor(NewHarnessOption option) => _doors.contains(option.id);
 
@@ -819,16 +811,12 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       unawaited(box.refreshModels());
       return;
     }
+    if (option.id == NewHarnessController.retryProfilesId) {
+      unawaited(box.loadProfiles());
+      return;
+    }
     if (option.id == NewHarnessController.storeId) {
       widget.onStore?.call();
-      return;
-    }
-    if (option.id == NewHarnessController.linkProfileId) {
-      widget.onLinkProfile?.call();
-      return;
-    }
-    if (option.id == NewHarnessController.refreshProfilesId) {
-      unawaited(box.refreshProfiles());
       return;
     }
     if (option.id == NewHarnessController.browseId) {
@@ -905,33 +893,6 @@ class NewHarnessFormState extends State<NewHarnessForm> {
   /// ([NewHarnessController.useExistingFolder]).
   Future<void> _start({bool existingFolder = false}) async {
     if (box.busy) return;
-    bool? resendAttachments;
-    if (box.needsAttachmentReview) {
-      resendAttachments = await showDialog<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('Check file delivery'),
-          content: const Text(
-            'The files and first message may already have reached the harness. Open it from Recent harnesses to check. Before sending again, clear any unfinished text in its terminal.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('Already sent'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('Send again'),
-            ),
-          ],
-        ),
-      );
-      if (!mounted || resendAttachments == null) return;
-    }
     _restoreChoiceFocus = false;
     if (box.requiredChoice case final choice?) {
       box.focusField(choice.field);
@@ -943,8 +904,8 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     }
     _checkingLaunch = box.checking;
     final outcome = existingFolder
-        ? await box.useExistingFolder(resendAttachments: resendAttachments)
-        : await box.create(resendAttachments: resendAttachments);
+        ? await box.useExistingFolder()
+        : await box.create();
     if (!mounted) return;
     switch (outcome) {
       case NewHarnessOutcome.created:
@@ -1361,6 +1322,11 @@ class NewHarnessFormState extends State<NewHarnessForm> {
         )
       : terminalContentStyle(color: color ?? _theme.foreground);
 
+  /// The search line, at the size of every other field on desktop.
+  TextStyle _queryInk(Color color) => widget.desktop
+      ? _ink(color).copyWith(fontSize: grid.AppType.bodySize)
+      : _ink(color);
+
   /// THE GRID. A terminal has two units and positions nothing in pixels:
   ///
   /// * [_cell] — one character wide, in the terminal's own face and size.
@@ -1630,7 +1596,11 @@ class NewHarnessFormState extends State<NewHarnessForm> {
           key: _desktopCanvasKey,
           children: [
             Align(
-              alignment: const Alignment(0, -.12),
+              // A Windows new tab starts at one fixed line under the tabs:
+              // centred, its top moved with the length of the list below it.
+              alignment: widget.embedded && RuntimePlatform.isWindows
+                  ? Alignment.topCenter
+                  : const Alignment(0, -.12),
               child: SizedBox(
                 width: (constraints.maxWidth - (widget.embedded ? 48 : 0))
                     .clamp(0.0, 680.0),
@@ -1652,7 +1622,16 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                             policy: OrderedTraversalPolicy(),
                             child: SingleChildScrollView(
                               controller: _fieldsScroll,
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              // On a Windows new tab the form is the page
+                              // under the caption row, and 12 put its pickers
+                              // right against the tabs (owner, 2026-11-03).
+                              padding: EdgeInsets.only(
+                                top:
+                                    widget.embedded && RuntimePlatform.isWindows
+                                    ? 32
+                                    : 12,
+                                bottom: 12,
+                              ),
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
                                 children: [
@@ -1675,11 +1654,16 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                                         ),
                                       ),
                                     ],
+                                    // Only an error can repeat the required
+                                    // choice's reason; a status always shows.
                                     if (!choosing &&
                                         (box.error != null ||
                                             box.status != null) &&
-                                        box.error !=
-                                            box.requiredChoice?.message) ...[
+                                        (box.error == null ||
+                                            box.error !=
+                                                box
+                                                    .requiredChoice
+                                                    ?.message)) ...[
                                       const SizedBox(height: 12),
                                       _status(),
                                     ],
@@ -1778,132 +1762,133 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     );
   }
 
-  Widget _desktopHeader() {
+  String get _desktopProjectName {
     final folder = box.project.folder;
     final lastPart = folder
         ?.split(RegExp(r'[/\\]'))
         .where((p) => p.isNotEmpty)
         .lastOrNull;
     // A guest starts in its workspace or a folder the owner shares (NewHarnessController.asGuest).
-    final projectName = box.asGuest
+    // Not its generated name (claude-2026-11-07-13-54): Start creates it.
+    if (box.project.generated != null) return 'New folder';
+    return box.asGuest
         ? lastPart ?? 'My workspace'
         : box.project.name ??
               lastPart ??
               box.project.repository?.name ??
               'Choose repo';
+  }
+
+  Widget _desktopHeader() {
+    final projectName = _desktopProjectName;
+    // A phone has room for neither the capsules side by side nor a mouse's
+    // target: there each is a line of its own, a finger tall.
+    final phone = workspaceIsCompact(context);
+    Widget fields(List<Widget> children) => phone
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 8,
+            children: children,
+          )
+        : Wrap(spacing: 8, runSpacing: 8, children: children);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Expanded(
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              _desktopField(
-                order: 1,
-                anchor: _desktopAnchors[_Row.agent]!,
-                child: _desktopChoiceButton(
-                  _Row.agent,
-                  AppIcons.code,
-                  capsule: true,
-                ),
+          child: fields([
+            _desktopField(
+              order: 1,
+              finger: phone,
+              anchor: _desktopAnchors[_Row.agent]!,
+              child: _desktopChoiceButton(
+                _Row.agent,
+                AppIcons.code,
+                capsule: true,
               ),
-              // A cloud agent runs in its maker's cloud, never on a computer:
-              // the place is said where the computer is, and does not change.
-              if (box.isCloud)
-                _desktopField(
-                  order: 2,
-                  anchor: _headerMachineAnchor,
+            ),
+            // A cloud agent runs in its maker's cloud, never on a computer:
+            // the place is said where the computer is, and does not change.
+            if (box.isCloud)
+              _desktopField(
+                order: 2,
+                finger: phone,
+                anchor: _headerMachineAnchor,
+                child: DesktopPill(
+                  key: const ValueKey('new-harness-field-machine'),
+                  focusNode: _headerMachineFocus,
+                  label: cloudPlaceOf(box.engine),
+                  semanticLabel: 'Runs in ${cloudPlaceOf(box.engine)}',
+                  icon: AppIcons.monitor,
+                  capsule: true,
+                  tooltip: '${box.agentLabel} runs on its maker\'s servers',
+                  textSize: 13,
+                  surfaceColor: DesktopChrome.surface,
+                  onPressed: null,
+                ),
+              )
+            else
+              _desktopField(
+                order: 2,
+                finger: phone,
+                anchor: _headerMachineAnchor,
+                child: _desktopMachineAnchor(
                   child: DesktopPill(
                     key: const ValueKey('new-harness-field-machine'),
                     focusNode: _headerMachineFocus,
-                    label: cloudPlaceOf(box.engine),
-                    semanticLabel: 'Runs in ${cloudPlaceOf(box.engine)}',
-                    icon: AppIcons.monitor,
+                    label: _repoMachineLabel(box.machineId),
+                    semanticLabel:
+                        'Computer, ${_repoMachineLabel(box.machineId)}',
+                    icon: box.app.stateOf(box.machineId)?.isLocalMachine == true
+                        ? AppIcons.laptop
+                        : AppIcons.monitor,
+                    menu: true,
                     capsule: true,
-                    tooltip: '${box.agentLabel} runs on its maker\'s servers',
+                    tooltip: 'Choose computer',
                     textSize: 13,
                     surfaceColor: DesktopChrome.surface,
-                    onPressed: null,
-                  ),
-                )
-              else
-                _desktopField(
-                  order: 2,
-                  anchor: _headerMachineAnchor,
-                  child: _desktopMachineAnchor(
-                    child: DesktopPill(
-                      key: const ValueKey('new-harness-field-machine'),
-                      focusNode: _headerMachineFocus,
-                      label: _repoMachineLabel(box.machineId),
-                      semanticLabel:
-                          'Computer, ${_repoMachineLabel(box.machineId)}',
-                      icon:
-                          box.app.stateOf(box.machineId)?.isLocalMachine == true
-                          ? AppIcons.laptop
-                          : AppIcons.monitor,
-                      menu: true,
-                      capsule: true,
-                      tooltip: 'Choose computer',
-                      textSize: 13,
-                      surfaceColor: DesktopChrome.surface,
-                      onPressed: box.locked
-                          ? null
-                          : () => _headerMachineMenu.isOpen
-                                ? _headerMachineMenu.close()
-                                : _headerMachineMenu.open(),
-                    ),
-                  ),
-                ),
-              // Fo takes no repository; a cloud coding agent works on the chosen
-              // repository's GitHub copy, never on this computer's folder.
-              if ((!box.isCloud || cloudAgentTakesRepository(box.engine)) &&
-                  (!box.asGuest ||
-                      box.fields.contains(NewHarnessField.projectMenu)))
-                _desktopField(
-                  order: 3,
-                  anchor: _desktopAnchors[_Row.project]!,
-                  maxWidth: 340,
-                  child: Tooltip(
-                    message: box.isCloud
-                        ? (box.cloudRepository == null
-                              ? 'Choose a repository on GitHub, or a folder whose remote is on GitHub'
-                              : 'Works on ${box.cloudRepository}. Changes not pushed stay on this computer.')
-                        : '',
-                    child: _desktopChoiceButton(
-                      _Row.project,
-                      AppIcons.folder,
-                      label: box.isCloud
-                          ? box.cloudRepository
-                                    ?.replaceFirst(
-                                      RegExp(
-                                        r'^(https://github\.com/|git@github\.com:)',
-                                      ),
-                                      '',
-                                    )
-                                    .replaceFirst(RegExp(r'\.git$'), '') ??
-                                projectName
-                          : projectName,
-                      capsule: true,
-                    ),
-                  ),
-                ),
-              if (box.integration?.projectVisibility case final visibility?)
-                FocusTraversalOrder(
-                  order: const NumericFocusOrder(3.5),
-                  child: ProjectVisibility(
-                    key: const ValueKey('new-harness-project-visibility'),
-                    value: visibility,
-                    onChanged:
-                        box.locked || box.integration!.projectVisibilityLocked
+                    onPressed: box.locked
                         ? null
-                        : (value) => setState(
-                            () => box.integration!.projectVisibility = value,
-                          ),
+                        : () => _headerMachineMenu.isOpen
+                              ? _headerMachineMenu.close()
+                              : _headerMachineMenu.open(),
                   ),
                 ),
-            ],
-          ),
+              ),
+            // Fo takes no repository; a cloud coding agent works on the chosen
+            // repository's GitHub copy, never on this computer's folder.
+            if ((!box.isCloud || cloudAgentTakesRepository(box.engine)) &&
+                (!box.asGuest ||
+                    box.fields.contains(NewHarnessField.projectMenu)))
+              _desktopField(
+                order: 3,
+                finger: phone,
+                anchor: _desktopAnchors[_Row.project]!,
+                maxWidth: 340,
+                child: Tooltip(
+                  message: box.isCloud
+                      ? (box.cloudRepository == null
+                            ? 'Choose a repository on GitHub, or a folder whose remote is on GitHub'
+                            : 'Works on ${box.cloudRepository}. Changes not pushed stay on this computer.')
+                      : '',
+                  child: _desktopChoiceButton(
+                    _Row.project,
+                    AppIcons.folder,
+                    label: box.isCloud
+                        ? box.cloudRepository
+                                  ?.replaceFirst(
+                                    RegExp(
+                                      r'^(https://github\.com/|git@github\.com:)',
+                                    ),
+                                    '',
+                                  )
+                                  .replaceFirst(RegExp(r'\.git$'), '') ??
+                              projectName
+                        : projectName,
+                    capsule: true,
+                  ),
+                ),
+              ),
+          ]),
         ),
         if (!widget.embedded) ...[
           const SizedBox(width: 8),
@@ -1970,36 +1955,51 @@ class NewHarnessFormState extends State<NewHarnessForm> {
         child: _desktopLaunchActions(),
       );
     }
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
-      children: [
-        Expanded(
-          // Right after the task it sits under, so Start stays last.
-          child: FocusTraversalOrder(
-            order: const NumericFocusOrder(4.5),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                NewHarnessAttachButton(
-                  attachments: attachments,
-                  enabled: !box.locked,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: NewHarnessAttachmentChips(
+    return LayoutBuilder(
+      builder: (context, constraints) => Row(
+        crossAxisAlignment: CrossAxisAlignment.end,
+        children: [
+          Expanded(
+            // Right after the task it sits under, so Start stays last.
+            child: FocusTraversalOrder(
+              order: const NumericFocusOrder(4.5),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  NewHarnessAttachButton(
                     attachments: attachments,
                     enabled: !box.locked,
                   ),
-                ),
-              ],
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: NewHarnessAttachmentChips(
+                      attachments: attachments,
+                      enabled: !box.locked,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
-        ),
-        const SizedBox(width: 12),
-        _desktopLaunchActions(),
-      ],
+          const SizedBox(width: 12),
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              // Keep the attachment target reachable when enlarged text
+              // makes the action group wrap inside a narrow composer.
+              maxWidth: math.max(
+                0,
+                constraints.maxWidth - grid.AppControl.height - 6 - 12,
+              ),
+            ),
+            child: _desktopLaunchActions(),
+          ),
+        ],
+      ),
     );
   }
+
+  /// Both computer menus' width.
+  static const double _machineMenuWidth = AppDropdown.defaultWidth;
 
   Widget _desktopTaskBox() => ListenableBuilder(
     listenable: _taskFocus,
@@ -2016,49 +2016,60 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       ),
       clipBehavior: Clip.antiAlias,
       child: Padding(
-        padding: const EdgeInsets.all(14),
+        // The left 6 + the text's 7 puts the line on the 📎's ink, not its hit area.
+        padding: const EdgeInsets.fromLTRB(6, 10, 8, 8),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             FocusTraversalOrder(
               order: const NumericFocusOrder(4),
-              child: TextField(
-                key: const ValueKey('new-harness-task'),
-                controller: _taskText,
-                focusNode: _taskFocus,
-                canRequestFocus: box.takesTask,
-                minLines: 2,
-                maxLines: 7,
-                textInputAction: TextInputAction.send,
-                readOnly: box.locked || !box.takesTask,
-                style: DesktopChrome.text(size: 15),
-                cursorColor: DesktopChrome.accent,
-                onChanged: box.setTask,
-                onSubmitted: (_) {
-                  if (!_isComposing() && !_picking) unawaited(_start());
-                },
-                onTapOutside: (_) {},
-                decoration: InputDecoration(
-                  // An agent that takes no first message is not a terminal: with Kilo chosen
-                  // the box said a terminal would open (a fresh Ubuntu VM, 2026-10-12).
-                  hintText: box.takesTask
-                      ? 'What would you like to work on?'
-                      : box.isTerminal
-                      ? 'Open a terminal in this repo'
-                      : 'Type to ${box.agentLabel} once it opens',
-                  hintStyle: DesktopChrome.text(
-                    size: 15,
-                    color: DesktopChrome.muted,
+              child: Padding(
+                padding: const EdgeInsets.only(left: 7),
+                child: TextField(
+                  key: const ValueKey('new-harness-task'),
+                  controller: _taskText,
+                  focusNode: _taskFocus,
+                  canRequestFocus: box.takesTask,
+                  // Three rows to start, growing to seven as it is typed
+                  // (anh Dee, 11-07, #4196; #2947 had cut it to one).
+                  minLines: 3,
+                  maxLines: 7,
+                  textInputAction: TextInputAction.send,
+                  readOnly: box.locked || !box.takesTask,
+                  style: DesktopChrome.text(size: 13),
+                  cursorColor: DesktopChrome.accent,
+                  onChanged: box.setTask,
+                  onSubmitted: (_) {
+                    if (!_isComposing() && !_picking) unawaited(_start());
+                  },
+                  onTapOutside: (_) {},
+                  decoration: InputDecoration(
+                    // An agent that takes no first message is not a terminal: with Kilo chosen
+                    // the box said a terminal would open (a fresh Ubuntu VM, 2026-10-12).
+                    hintText: box.takesTask
+                        ? 'What would you like to work on?'
+                        : box.isTerminal
+                        ? 'Open a terminal in this repo'
+                        : 'Type to ${box.agentLabel} once it opens',
+                    hintStyle: DesktopChrome.text(
+                      size: 13,
+                      color: DesktopChrome.hint,
+                    ),
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    isCollapsed: true,
+                    // Else the theme's field padding and minimum height come
+                    // back through applyDefaults and the line sits in a tall box.
+                    contentPadding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    visualDensity: VisualDensity.standard,
+                    filled: false,
                   ),
-                  border: InputBorder.none,
-                  enabledBorder: InputBorder.none,
-                  focusedBorder: InputBorder.none,
-                  isCollapsed: true,
-                  filled: false,
                 ),
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             _desktopTaskActions(),
           ],
         ),
@@ -2153,7 +2164,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
               ),
             ),
           if (!box.isCloud &&
-              (box.isGitProject || box.checkingGit || box.gitError != null))
+              (box.choosesBranch || box.checkingGit || box.gitError != null))
             _desktopField(
               order: 9,
               anchor: _desktopAnchors[_Row.branch]!,
@@ -2176,6 +2187,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: CrossAxisAlignment.start,
               spacing: 16,
               children: [controls, gitControls],
             ),
@@ -2185,17 +2197,22 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     },
   );
 
+  /// One control of the box. With [finger] (a phone) it takes its line's
+  /// whole width and a finger's height.
   Widget _desktopField({
     required double order,
     required GlobalKey anchor,
     required Widget child,
     double maxWidth = 280,
+    bool finger = false,
   }) => FocusTraversalOrder(
     order: NumericFocusOrder(order),
     child: ConstrainedBox(
       key: anchor,
-      constraints: BoxConstraints(maxWidth: maxWidth),
-      child: child,
+      constraints: BoxConstraints(
+        maxWidth: finger ? double.infinity : maxWidth,
+      ),
+      child: fingerTarget(enabled: finger, child),
     ),
   );
 
@@ -2255,6 +2272,8 @@ class NewHarnessFormState extends State<NewHarnessForm> {
 
   Widget _desktopLaunchActions() => Wrap(
     spacing: 8,
+    runSpacing: 8,
+    alignment: WrapAlignment.end,
     crossAxisAlignment: WrapCrossAlignment.center,
     children: [
       if (box.canCancelPending) _cancelPendingButton(),
@@ -2293,11 +2312,9 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ).copyWith(
                 side: WidgetStateProperty.resolveWith(
-                  (states) => BorderSide(
+                  (states) => const BorderSide(
                     width: grid.AppDesktop.focusWidth,
-                    color: states.contains(WidgetState.focused)
-                        ? Colors.white
-                        : Colors.transparent,
+                    color: Colors.transparent,
                   ),
                 ),
                 backgroundColor: WidgetStateProperty.resolveWith(
@@ -2325,7 +2342,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                 ),
                 const SizedBox(width: 8),
               ],
-              Text(label),
+              Flexible(child: Text(label)),
             ],
           ),
         ),
@@ -2335,22 +2352,25 @@ class NewHarnessFormState extends State<NewHarnessForm> {
 
   Rect _desktopChooserBounds(BoxConstraints constraints) {
     final preferredWidth = switch (box.field) {
-      NewHarnessField.harness || NewHarnessField.agent => 304.0,
-      NewHarnessField.model => 440.0,
-      NewHarnessField.projectMenu => math.max(
-        400.0,
+      // The computer menus' width: pickers side by side read as one set.
+      NewHarnessField.harness ||
+      NewHarnessField.agent ||
+      NewHarnessField.projectMenu ||
+      NewHarnessField.project ||
+      NewHarnessField.machine => math.max(
+        _machineMenuWidth,
         _desktopTextSize('Search repos', 14).width + 96,
       ),
-      NewHarnessField.project => 400.0,
-      NewHarnessField.mode => 380.0,
-      NewHarnessField.profile => 320.0,
-      _ => 360.0,
+      // Only what must show a second column on one row goes wider.
+      NewHarnessField.model => 340.0,
+      NewHarnessField.mode => 300.0,
+      _ => _machineMenuWidth,
     };
     final width = (constraints.maxWidth - 24).clamp(0.0, preferredWidth);
     final maximum = (constraints.maxHeight - 24).clamp(0.0, 420.0);
     // Include the search controls, its vertical padding, list padding, and rim.
     // Refresh is taller than one text line, even when only two rows remain.
-    var contentHeight = _desktopSearchHeight + 20 + 2;
+    var contentHeight = _desktopSearchHeight + 2 + 2;
     if (!_desktopRepositoryEntry) contentHeight += 12;
     if (box.options.isEmpty && !_desktopRepositoryEntry) contentHeight += 48;
     for (var i = 0; i < box.options.length && contentHeight < maximum; i++) {
@@ -2443,7 +2463,8 @@ class NewHarnessFormState extends State<NewHarnessForm> {
               ),
             ),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 10),
+              // With its rule, one row's height.
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 1),
               child: SizedBox(
                 height: _desktopSearchHeight,
                 child: _searchBar(),
@@ -2632,14 +2653,14 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       : _desktopLineHeight('Ag', 11) + 12;
   double _desktopHeadingGap(int i) => _desktopModelRows && i > 0 ? 6 : 0;
   double get _desktopSearchHeight =>
-      _desktopLineHeight('Ag', 14).clamp(32.0, double.infinity);
+      _desktopLineHeight('Ag', 14).clamp(28.0, double.infinity);
   bool _desktopRecentDivider(int i) =>
       box.field == NewHarnessField.projectMenu &&
       i > 0 &&
       !box.options[i].synthetic &&
       box.options[i - 1].synthetic;
   double _desktopChoiceHeight(int i) =>
-      (_desktopModelRows ? 20 : 16) +
+      (_desktopModelRows ? 16 : 11) +
       _desktopLineHeight(
         _desktopOptionTitle(box.options[i]),
         _desktopTitleSize,
@@ -2661,7 +2682,9 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       return 'Open Folder…';
     }
     final folder = option.project?.folder;
-    if (box.field == NewHarnessField.projectMenu && folder != null) {
+    if (box.field == NewHarnessField.projectMenu &&
+        folder != null &&
+        option.id != NewHarnessController.pasteOpenId) {
       return folder
               .split(RegExp(r'[/\\]'))
               .where((part) => part.isNotEmpty)
@@ -2702,12 +2725,9 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     if (option.id == NewHarnessController.changeMachineId) {
       return AppIcons.monitor;
     }
-    if (option.id == NewHarnessController.refreshProfilesId ||
-        option.id == NewHarnessController.refreshModelsId) {
+    if (option.id == NewHarnessController.refreshModelsId ||
+        option.id == NewHarnessController.retryProfilesId) {
       return AppIcons.refreshCw;
-    }
-    if (option.id == NewHarnessController.linkProfileId) {
-      return AppIcons.plus;
     }
     if (option.id == NewHarnessController.storeId) return AppIcons.layoutGrid;
     return switch (box.field) {
@@ -2723,31 +2743,38 @@ class NewHarnessFormState extends State<NewHarnessForm> {
     };
   }
 
-  Widget _desktopOption(NewHarnessOption option) {
+  Widget _desktopOption(NewHarnessOption option) =>
+      _HoverBuilder(builder: (hovered) => _desktopOptionRow(option, hovered));
+
+  Widget _desktopOptionRow(NewHarnessOption option, bool hovered) {
     final title = _desktopOptionTitle(option);
     final highlighted = identical(option, box.selected);
-    final ink = highlighted
-        ? DesktopChrome.onSelection
-        : DesktopChrome.foreground;
-    final muted = highlighted
-        ? DesktopChrome.selectionDetail
-        : DesktopChrome.muted;
+    // A refused paste is the answer to what was typed, not a choice: its two
+    // lines say why, and it keeps a quiet fill instead of the selection's.
+    final refused = option.id == NewHarnessController.pasteInvalidId;
+    final current = box.isCurrent(option) && !_isDoor(option);
+    // Blue is for the row under the pointer or the arrows, as in every other
+    // dropdown. The current choice wears the quiet wash and its check.
+    final active =
+        !refused && !box.locked && (hovered || (highlighted && !current));
+    final ink = active ? DesktopChrome.onSelection : DesktopChrome.foreground;
+    final muted = active ? DesktopChrome.selectionDetail : DesktopChrome.muted;
     final titleStyle = DesktopChrome.text(
       size: _desktopTitleSize,
       color: option.enabled ? ink : muted,
     );
     final detail = _desktopOptionDetail(option);
     final meta = _desktopModelRows ? option.meta : null;
-    final current = box.isCurrent(option) && !_isDoor(option);
     final note = box.field == NewHarnessField.machine
         ? _unlinked(option)
               ? 'Not linked'
               : box.app.stateOf(option.id)?.isOffline == true
               ? 'Offline'
               : null
-        : !option.enabled
+        : !option.enabled && !refused
         ? option.why
-        : null;
+        // An account the person paused is picked as any other, and says so where another says why it can't be (#5904).
+        : option.profile?.note;
     return Semantics(
       key: ValueKey('new-harness-option-${option.id}'),
       selected: highlighted,
@@ -2762,8 +2789,12 @@ class NewHarnessFormState extends State<NewHarnessForm> {
           if (!option.enabled) option.why else ?note,
         ].join('\n'),
         child: Material(
-          color: highlighted
+          color: active
               ? DesktopChrome.activeSelection
+              : current
+              ? DesktopChrome.selection
+              : highlighted
+              ? DesktopChrome.foreground.withValues(alpha: .06)
               : Colors.transparent,
           borderRadius: BorderRadius.circular(DesktopChrome.rowRadius),
           child: InkWell(
@@ -2772,14 +2803,14 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                 ? SystemMouseCursors.basic
                 : SystemMouseCursors.click,
             borderRadius: BorderRadius.circular(DesktopChrome.rowRadius),
-            hoverColor: DesktopChrome.foreground.withValues(alpha: .06),
+            hoverColor: Colors.transparent,
             splashFactory: NoSplash.splashFactory,
             onTap: !box.locked ? () => _acceptChoice(option) : null,
             child: Padding(
               key: highlighted ? _choiceKey : null,
               padding: EdgeInsets.symmetric(
                 horizontal: 10,
-                vertical: _desktopModelRows ? 10 : 8,
+                vertical: _desktopModelRows ? 8 : 5.5,
               ),
               child: Row(
                 children: [
@@ -3070,10 +3101,8 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       liveRegion: box.busy,
       excludeSemantics: true,
       selected: on,
-      enabled: !box.busy && !box.linkingProfile && box.requiredChoice == null,
-      onTap: !box.busy && !box.linkingProfile && box.requiredChoice == null
-          ? _start
-          : null,
+      enabled: !box.busy && box.requiredChoice == null,
+      onTap: !box.busy && box.requiredChoice == null ? _start : null,
       child: Padding(
         key: _itemKeys[_Row.start],
         // One blank row between the last field and the action.
@@ -3081,9 +3110,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           excludeFromSemantics: true,
-          onTap: !box.busy && !box.linkingProfile && box.requiredChoice == null
-              ? _start
-              : null,
+          onTap: !box.busy && box.requiredChoice == null ? _start : null,
           child: Container(
             color: on ? _activeFill : Colors.transparent,
             padding: EdgeInsets.symmetric(horizontal: _margin),
@@ -3283,7 +3310,9 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       box.error ?? box.status!,
       key: const ValueKey('new-harness-status'),
       style: _ink(
-        box.error != null
+        // A request the machine is holding is going fine: "Installing Hermes.
+        // The harness starts once it is installed." read as a failure in red.
+        box.error != null && !box.canFollowPending
             ? widget.desktop
                   ? Theme.of(context).colorScheme.error
                   : _theme.red
@@ -3415,11 +3444,10 @@ class NewHarnessFormState extends State<NewHarnessForm> {
   }
 
   // Computer selection belongs to the header, independently of repo search.
-  Widget _desktopMachineAnchor({required Widget child}) => MenuAnchor(
+  Widget _desktopMachineAnchor({required Widget child}) => AppDropdown(
     controller: _headerMachineMenu,
     childFocusNode: _headerMachineFocus,
-    consumeOutsideTap: true,
-    alignmentOffset: const Offset(8, 0),
+    width: _machineMenuWidth,
     onOpen: () => setState(() {}),
     onClose: () {
       if (!mounted) return;
@@ -3429,127 +3457,35 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       _chooserTraversal = null;
       _focusEditor();
     },
-    style: MenuStyle(
-      alignment: Alignment.bottomLeft,
-      backgroundColor: WidgetStatePropertyAll(DesktopChrome.surface),
-      surfaceTintColor: const WidgetStatePropertyAll(Colors.transparent),
-      elevation: const WidgetStatePropertyAll(grid.AppMenu.elevation),
-      maximumSize: const WidgetStatePropertyAll(Size(264, 420)),
-      padding: const WidgetStatePropertyAll(EdgeInsets.all(6)),
-      shape: WidgetStatePropertyAll(
-        DesktopChrome.shape(radius: DesktopChrome.menuRadius),
-      ),
-    ),
-    menuChildren: [
+    children: [
       for (final option in box.machineChoices)
-        MenuItemButton(
+        AppMenuItem(
           key: ValueKey('new-harness-machine-option-${option.id}'),
-          autofocus: option.id == box.machineId && option.enabled,
-          onPressed: option.enabled && !box.locked
-              ? () {
-                  _selectRepoMachine(option.id);
-                }
+          autofocus: option.id == box.machineId,
+          selected: option.id == box.machineId,
+          icon: box.app.stateOf(option.id)?.isLocalMachine == true
+              ? AppIcons.laptop
+              : AppIcons.monitor,
+          label: _repoMachineLabel(option.id),
+          detail: !option.enabled
+              ? box.app.stateOf(option.id)?.needsLink == true
+                    ? 'Not linked'
+                    : 'Offline'
+              : box.app.stateOf(option.id)?.isLocalMachine == true
+              ? option.title
               : null,
-          style:
-              MenuItemButton.styleFrom(
-                foregroundColor: DesktopChrome.foreground,
-                disabledForegroundColor: DesktopChrome.muted,
-                enabledMouseCursor: SystemMouseCursors.click,
-                disabledMouseCursor: SystemMouseCursors.basic,
-                side: BorderSide.none,
-                backgroundColor: option.id == box.machineId
-                    ? DesktopChrome.selection
-                    : Colors.transparent,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                textStyle: DesktopChrome.text(size: 13),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(DesktopChrome.rowRadius),
-                ),
-              ).copyWith(
-                foregroundColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.disabled)
-                      ? DesktopChrome.muted
-                      : states.contains(WidgetState.focused) ||
-                            states.contains(WidgetState.hovered)
-                      ? DesktopChrome.onSelection
-                      : DesktopChrome.foreground,
-                ),
-                iconColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.disabled)
-                      ? DesktopChrome.muted
-                      : states.contains(WidgetState.focused) ||
-                            states.contains(WidgetState.hovered)
-                      ? DesktopChrome.onSelection
-                      : DesktopChrome.muted,
-                ),
-                backgroundColor: WidgetStateProperty.resolveWith(
-                  (states) => states.contains(WidgetState.disabled)
-                      ? Colors.transparent
-                      : states.contains(WidgetState.focused) ||
-                            states.contains(WidgetState.hovered)
-                      ? DesktopChrome.activeSelection
-                      : option.id == box.machineId
-                      ? DesktopChrome.selection
-                      : Colors.transparent,
-                ),
-              ),
-          child: SizedBox(
-            width: 232,
-            child: Row(
-              children: [
-                Icon(
-                  box.app.stateOf(option.id)?.isLocalMachine == true
-                      ? AppIcons.laptop
-                      : AppIcons.monitor,
-                  size: 16,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _repoMachineLabel(option.id),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (!option.enabled ||
-                          box.app.stateOf(option.id)?.isLocalMachine ==
-                              true) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          !option.enabled
-                              ? box.app.stateOf(option.id)?.needsLink == true
-                                    ? 'Not linked'
-                                    : 'Offline'
-                              : option.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: grid.AppType.caption(height: 1.35),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SizedBox(
-                  width: 16,
-                  child: option.id == box.machineId
-                      ? Icon(AppIcons.check, size: 16)
-                      : null,
-                ),
-              ],
-            ),
-          ),
+          onPressed: option.enabled && !box.locked
+              ? () => _selectRepoMachine(option.id)
+              : null,
         ),
     ],
     child: child,
   );
 
   Widget _searchBar() {
+    // On desktop, the glyph and text stand on the rows' own columns, unless a
+    // Back button needs the glyph's place. The outer 8 is the chooser's padding.
+    final back = widget.desktop && _desktopNestedChooser;
     return Padding(
       key: _searchKey,
       padding: EdgeInsets.symmetric(horizontal: widget.desktop ? 8 : _margin),
@@ -3560,7 +3496,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
         textBaseline: TextBaseline.alphabetic,
         children: [
           SizedBox(
-            width: widget.desktop ? 32 : _gutter,
+            width: widget.desktop ? (back ? 32 : 16) : _gutter,
             child: widget.desktop
                 ? _desktopNestedChooser
                       ? ExcludeFocus(
@@ -3586,7 +3522,11 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                             ),
                           ),
                         )
-                      : Icon(AppIcons.search, size: 16, color: _faint)
+                      : Icon(
+                          AppIcons.search,
+                          size: 16,
+                          color: widget.desktop ? DesktopChrome.hint : _faint,
+                        )
                 : Text(
                     '>',
                     key: const ValueKey('new-harness-prompt'),
@@ -3594,7 +3534,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                     style: _ink(_picking ? _theme.foreground : _faint),
                   ),
           ),
-          if (widget.desktop) const SizedBox(width: 8),
+          if (widget.desktop) SizedBox(width: back ? 8 : 10),
           Expanded(
             child: Actions(
               actions: {
@@ -3617,7 +3557,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                 focusNode: _inputFocus,
                 readOnly: box.locked,
                 showCursor: _picking,
-                style: _ink(_theme.foreground),
+                style: _queryInk(_theme.foreground),
                 cursorColor: widget.desktop
                     ? DesktopChrome.foreground
                     : _theme.cursor,
@@ -3634,7 +3574,9 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                 onTapOutside: (_) {},
                 decoration: InputDecoration(
                   hintText: _promptHint,
-                  hintStyle: _ink(_faint),
+                  hintStyle: _queryInk(
+                    widget.desktop ? DesktopChrome.hint : _faint,
+                  ),
                   hintMaxLines: 1,
                   isDense: true,
                   isCollapsed: true,
@@ -3662,10 +3604,10 @@ class NewHarnessFormState extends State<NewHarnessForm> {
                 onTap: box.refreshingChoices ? null : box.refreshChoices,
                 child: widget.desktop
                     ? Padding(
-                        padding: const EdgeInsets.all(8),
+                        padding: const EdgeInsets.all(6),
                         child: Icon(
                           AppIcons.refreshCw,
-                          size: 18,
+                          size: 16,
                           color: _faint,
                         ),
                       )
@@ -3843,7 +3785,7 @@ class NewHarnessFormState extends State<NewHarnessForm> {
       _activateRow(
         !box.isTerminal
             ? _Row.model
-            : box.isGitProject
+            : box.choosesBranch
             ? _Row.branch
             : _Row.project,
       );
@@ -3914,6 +3856,27 @@ class NewHarnessFormState extends State<NewHarnessForm> {
 
 /// An install's running clock, ticking itself so the form does not rebuild
 /// every second. Disposed with the install pane.
+/// Hands [builder] whether the pointer is on it.
+class _HoverBuilder extends StatefulWidget {
+  const _HoverBuilder({required this.builder});
+
+  final Widget Function(bool hovered) builder;
+
+  @override
+  State<_HoverBuilder> createState() => _HoverBuilderState();
+}
+
+class _HoverBuilderState extends State<_HoverBuilder> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+    onEnter: (_) => setState(() => _hovered = true),
+    onExit: (_) => setState(() => _hovered = false),
+    child: widget.builder(_hovered),
+  );
+}
+
 class _Elapsed extends StatefulWidget {
   const _Elapsed({required this.run, required this.style});
 

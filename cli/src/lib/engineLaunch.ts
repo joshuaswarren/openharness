@@ -9,15 +9,21 @@ import { homedir } from 'node:os'
 import { isAbsolute, basename, dirname, join } from 'node:path'
 import { baseNode } from '../harnessd/baseNode.js'
 import { env } from '../config/env.js'
+import { harnessPathText } from '../config/harnessHome.js'
 import { launchContract, launchField } from '../engines/launches.js'
-import { startupFunctions, startupNeedsScript, startupRuns } from '../engines/kit/launchStartup.js'
-import { screenArgs, screenEnvPrefix, screenPrelude } from '../engines/kit/launchScreen.js'
-import { isTerminalEngine, type AgentEngine } from '../engines/types.js'
+import { runEnvPrefix, startupFunctions, startupNeedsScript, startupRuns } from '../engines/kit/launchStartup.js'
+import { screenArgs, screenEnvPrefix, screenPrelude, screenVariables } from '../engines/kit/launchScreen.js'
+import { isTerminalEngine, PROCESS_ENGINES, type AgentEngine } from '../engines/types.js'
 import { isOpencodeV2 } from '../engines/opencode/contract.js'
+import { OPENCLAW_LAUNCH } from '../engines/openclaw/contract.js'
 import { binaryOnPath, resolveBinaryOnPath } from './binaryOnPath.js'
+import { notStoreAppAlias } from './windows/storeAppAlias.js'
+import { windowsEngineArgv } from './windows/launch.js'
+import { nativeLaunchConfirmed, windowsHeldPaneArgv, windowsStartupArgs } from './windows/engineStart.js'
+import { defaultWindowsShell } from './windows/shell.js'
 import { engineBin } from './engineBin.js'
 import { launchModelArgs, type LaunchModel } from './launchModel.js'
-import { engineInstallPaths, npmEnginePrefix, type EngineInstallRecipe } from './engineInstall.js'
+import { engineInstallPaths, engineInstallRecipe, npmEnginePrefix, type EngineInstallRecipe } from './engineInstall.js'
 import { engineLabel } from './agentNames.js'
 import { GRID_NO_UPDATE_CHECK_VAR, gridBinaryPath } from './gridBinary.js'
 import { loginShellEnvironment } from './loginShellEnv.js'
@@ -28,6 +34,10 @@ import { shellSingleQuote } from './shellQuote.js'
 import { browserPrelude } from './browserShim.js'
 import { currentUserShell } from './userShell.js'
 import { harnessPaneOwner } from './harnessSessionLabel.js'
+import { errorKind } from './log.js'
+import { atomicWriteFile } from './secureState.js'
+import { askShell } from './askShell.js'
+import { removeQuietly } from './removePath.js'
 
 export { shellSingleQuote }
 
@@ -41,6 +51,7 @@ export const BYPASS_PERMISSION_FLAGS: Readonly<Record<AgentEngine, string[] | nu
   opencode: ['--auto'],
   // No permission-prompt system to bypass (pi), or config-file based rather than a flag (hermes).
   pi: null,
+  omp: null,
   hermes: null,
   // Unconfirmed — do not guess a flag for a CLI we haven't verified.
   commandcode: null,
@@ -51,6 +62,8 @@ export const BYPASS_PERMISSION_FLAGS: Readonly<Record<AgentEngine, string[] | nu
   grok: null,
   agy: null,
   copilot: null,
+  // OpenClaw's tools run in its Gateway under the Gateway's own exec policy; the TUI has no flag for it.
+  openclaw: null,
   // A shell has no permissions to bypass.
   terminal: null,
 }
@@ -89,9 +102,10 @@ export function permissionModeApproves(mode: string): boolean {
  * rather than guess, the way `gridLaunch.ts` refuses an engine with no endpoint contract.
  *
  * An entry is the argv placed BEFORE the text: a flag (`['--prompt']`) or nothing at all for an
- * engine that reads a bare positional. Each entry cites where it was read from.
+ * engine that reads a bare positional. `'typed'`: the engine takes it, but not in argv; Harness types it
+ * into the pane once the engine can take it ([typedFirstPrompt]). Each entry cites where it was read from.
  */
-export const FIRST_PROMPT_ARGS: Readonly<Record<AgentEngine, readonly string[] | null>> = {
+export const FIRST_PROMPT_ARGS: Readonly<Record<AgentEngine, readonly string[] | 'typed' | null>> = {
   ...launchField('firstPromptArgs'),
   // `opencode --help`: `--prompt  prompt to use`, a TUI flag — the interactive session starts with
   // the message submitted. A flag rather than a positional because opencode's own positional is
@@ -100,6 +114,8 @@ export const FIRST_PROMPT_ARGS: Readonly<Record<AgentEngine, readonly string[] |
   // No documented first-prompt argument for an interactive launch. Not guessed.
   cursor: null,
   pi: null,
+  // `omp --help`: ARGUMENTS MESSAGES. A bare positional starts the turn.
+  omp: [],
   // `hermes chat --help`: "-q, --query QUERY  Query to run. On a real TTY the prompt seeds an
   // interactive session (first turn)". Measured on a live pane: the prompt is answered and the TUI
   // stays open for the next turn, which is also what lets a fork of a Hermes agent hand off.
@@ -112,6 +128,7 @@ export const FIRST_PROMPT_ARGS: Readonly<Record<AgentEngine, readonly string[] |
   grok: null,
   agy: null,
   copilot: null,
+  openclaw: OPENCLAW_LAUNCH.firstPrompt,
   terminal: null,
 }
 
@@ -123,7 +140,10 @@ export const MAX_FIRST_PROMPT_CHARS = 2000
 export class FirstPromptUnsupportedError extends Error {
   readonly code = 'PROMPT_UNSUPPORTED' as const
   constructor(readonly engine: AgentEngine) {
-    super(`${engine} has no documented way to start with a first prompt, so the agent was not created.`)
+    // What to do instead, not only what is missing (prompt_unsupported, Oct 21–27).
+    const takers = PROCESS_ENGINES.filter(supportsFirstPrompt).map(engineLabel)
+    super(`${engineLabel(engine)} cannot start with a first message. Start it without one and type the message once it opens, `
+      + `or choose ${takers.slice(0, -1).join(', ')} or ${takers.at(-1)} to start with one.`)
     this.name = 'FirstPromptUnsupportedError'
   }
 }
@@ -132,12 +152,19 @@ export function supportsFirstPrompt(engine: AgentEngine): boolean {
   return FIRST_PROMPT_ARGS[engine] !== null
 }
 
-/** The argv that hands `prompt` to `engine` as its first message. Throws [FirstPromptUnsupportedError]
- *  for an engine with no contract, so a caller cannot build an argv that silently drops the prompt. */
+/** The argv that hands `prompt` to `engine` as its first message: none for a typed one, which the pane
+ *  gets instead. Throws [FirstPromptUnsupportedError] for an engine with no contract, so a caller cannot
+ *  build an argv that silently drops the prompt. */
 export function firstPromptArgs(engine: AgentEngine, prompt: string): string[] {
   const lead = FIRST_PROMPT_ARGS[engine]
   if (lead === null) throw new FirstPromptUnsupportedError(engine)
-  return [...lead, prompt]
+  return lead === 'typed' ? [] : [...lead, prompt]
+}
+
+/** The first prompt a launch of `engine` leaves to be typed into its pane, since its argv does not carry it;
+ *  `undefined` when there is none or the argv carries it. */
+export function typedFirstPrompt(engine: AgentEngine, prompt: string | undefined): string | undefined {
+  return FIRST_PROMPT_ARGS[engine] === 'typed' && prompt ? prompt : undefined
 }
 
 /**
@@ -158,6 +185,7 @@ export const NAMED_AGENT_ARGS: Readonly<Record<AgentEngine, readonly string[] | 
   codex: null,
   cursor: null,
   pi: null,
+  omp: null,
   hermes: null,
   commandcode: null,
   devin: null,
@@ -167,6 +195,8 @@ export const NAMED_AGENT_ARGS: Readonly<Record<AgentEngine, readonly string[] | 
   grok: null,
   agy: null,
   copilot: null,
+  // OpenClaw's agents are its own state (`agent:<id>:…` keys), not personas a pane opens as.
+  openclaw: null,
   terminal: null,
 }
 
@@ -212,13 +242,19 @@ export interface LaunchCommandOptions {
    *  untouched ([LAUNCH_FORK_FLAG]). Takes precedence over `resumeSessionId`. */
   forkSessionId?: string
   /**
+   * The Harness agent this launch is for. An engine whose new sessions Harness names opens one under it when it
+   * resumes none ([LAUNCH_NEW_SESSION]), so a relaunch before the session is bound reopens the same conversation.
+   */
+  agentId?: string
+  /**
    * The message the session opens with, already submitted — see [FIRST_PROMPT_ARGS]. Appended LAST,
    * after every flag, because two of the three engines take it positionally and a positional is only
    * unambiguous once the options are exhausted.
    *
-   * A launch option and nothing more: it is never written to the registry row, so a relaunch (which
-   * resumes a session that already has its first turn) never repeats it. Never logged either — it is
-   * what the user typed.
+   * A launch option and nothing more for an engine that takes it in argv: it is never written to the
+   * registry row, so a relaunch (which resumes a session that already has its first turn) never repeats
+   * it. A typed one ([typedFirstPrompt]) is not in argv at all. Never logged either — it is what the
+   * user typed.
    */
   firstPrompt?: string
   /**
@@ -241,6 +277,13 @@ export interface LaunchCommandOptions {
    * never travels this way.
    */
   extraArgs?: readonly string[]
+  /**
+   * The words the machine's owner added to this agent (`registry` `launchArgs`), appended after everything else: the
+   * extra arguments, the model and the first prompt. Last, so a trailing flag that takes a value fails loudly at
+   * startup instead of swallowing an argument Harness itself added, and a flag of theirs cannot be read as a value of
+   * Harness's. Checked by `checkLaunchWords` before they get here.
+   */
+  ownerArgs?: readonly string[]
   /**
    * A shell line to run in the pane BEFORE the engine, from `engineInstall.ts` — the engine is not on
    * this machine yet and the user agreed to fetch it.
@@ -331,7 +374,17 @@ export const LAUNCH_RESUME_FLAG: Readonly<Partial<Record<AgentEngine, string[]>>
   agy: ['--conversation'],
   copilot: ['--resume'],
   devin: ['--resume'],
+  // No flag: the full key is the TUI's positional target, after its `tui` (OPENCLAW_LAUNCH).
+  openclaw: [],
 }
+
+/**
+ * The arguments that come right after the binary, ahead of a resume (OpenClaw's `tui`), and the ones that open a new
+ * session Harness names after the agent when the launch resumes or forks none. A bare `openclaw tui` opens the last
+ * session any TUI used, which may be another agent's.
+ */
+const LAUNCH_BASE_ARGS: Readonly<Partial<Record<AgentEngine, readonly string[]>>> = { openclaw: OPENCLAW_LAUNCH.base }
+const LAUNCH_NEW_SESSION: Readonly<Partial<Record<AgentEngine, (agentId: string) => string[]>>> = { openclaw: OPENCLAW_LAUNCH.newSession }
 
 /**
  * "Open a NEW session that starts with everything session <id> has" — a fork, per engine. Confirmed
@@ -360,7 +413,11 @@ export function supportsNativeFork(engine: AgentEngine): boolean {
 
 /** The executable argv, before the interactive-shell wrapper is applied. */
 export function buildEngineCommandArgv(engine: AgentEngine, opts: LaunchCommandOptions = {}): string[] {
-  const argv = [opts.native?.executable?.command ?? engineBin(engine)]
+  // An OpenClaw run on its own folder: `tui --local`, which takes its session by name only (OPENCLAW_LAUNCH).
+  const local = engine === 'openclaw' && !!opts.native?.openclawLocal
+  // Windows: the flags its declared startup puts first (Codex's `--no-daemon`), which a launch script probes for elsewhere.
+  const argv = [opts.native?.executable?.command ?? engineBin(engine), ...(process.platform === 'win32' ? windowsStartupArgs(engine, opts.native) : []),
+    ...LAUNCH_BASE_ARGS[engine] ?? [], ...(local ? OPENCLAW_LAUNCH.local : [])]
   // A fork is a resume that leaves the source alone; the two are exclusive, and the fork wins.
   const fork = opts.forkSessionId ? LAUNCH_FORK_FLAG[engine] : undefined
   const resumeFlag = fork ? fork.lead : opts.resumeSessionId ? LAUNCH_RESUME_FLAG[engine] : undefined
@@ -379,14 +436,19 @@ export function buildEngineCommandArgv(engine: AgentEngine, opts: LaunchCommandO
     if (flags) argv.push(...flags)
   }
   if (!resumeIsSubcommand && resumeFlag && sessionArg) {
-    argv.push(...resumeFlag, sessionArg, ...(fork?.after ?? []))
+    argv.push(...local ? OPENCLAW_LAUNCH.resumeLocal(sessionArg) : [...resumeFlag, sessionArg], ...(fork?.after ?? []))
   }
+  const newSession = LAUNCH_NEW_SESSION[engine]
+  if (newSession && opts.agentId && !(resumeFlag && sessionArg)) argv.push(...newSession(opts.agentId))
   // Ahead of the extra arguments, so a grid's or a harness's own value for the same key is the one that holds.
   argv.push(...screenArgs(launchContract(engine)))
   if (opts.extraArgs?.length) argv.push(...opts.extraArgs)
   if (opts.launchModel) argv.push(...launchModelArgs(engine, opts.launchModel))
   if (opts.firstPrompt) argv.push(...firstPromptArgs(engine, opts.firstPrompt))
-  return argv
+  if (opts.ownerArgs?.length) argv.push(...opts.ownerArgs)
+  // Windows: the engine's .exe, or the node script its npm shim runs; never the .ps1 PowerShell would pick, and never
+  // a batch file cmd.exe would read the first message through (lib/windows/launch.ts).
+  return windowsEngineArgv(engine, argv)
 }
 
 export interface InteractiveEngineShell {
@@ -418,6 +480,11 @@ export function isPosixShell(path: string): boolean {
 }
 
 export function interactiveEngineShell(shell: string | undefined = undefined): InteractiveEngineShell | null {
+  // Windows has no shell that runs these scripts. Its SHELL, where one is set at all, is not one: OpenSSH for Windows
+  // sets `c:\windows\system32\cmd.exe`, and every launch, probe and environment read went to `cmd.exe -c`, which
+  // reads `-c` as nothing and the script as a command (measured on the Windows 11 VM, 2026-10-15). So never one there:
+  // each caller has its no-shell path (lib/windows/engineStart.ts).
+  if (process.platform === 'win32') return null
   const candidate = shell === undefined ? currentUserShell() : shell
   if (!candidate || !isAbsolute(candidate)) return null
   const name = basename(candidate).toLowerCase()
@@ -471,7 +538,7 @@ export function zshNewUserGuard(environment: NodeJS.ProcessEnv = process.env): s
     const file = join(folder, '.zshenv')
     let current: string | null = null
     try { current = readFileSync(file, 'utf8') } catch { /* not written yet */ }
-    if (current !== ZSH_GUARD_ZSHENV) writeFileSync(file, ZSH_GUARD_ZSHENV, { mode: 0o600 })
+    if (current !== ZSH_GUARD_ZSHENV) atomicWriteFile(file, ZSH_GUARD_ZSHENV, 'cache')
   } catch {
     // A ZDOTDIR without its .zshenv would leave the person's own ZDOTDIR unrestored: launch as before.
     return []
@@ -517,6 +584,7 @@ function launchFile(content: (path: string) => string): string {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   sweepLaunchFiles(directory)
   const file = join(directory, `${randomUUID()}.sh`)
+  // not a state file: a fresh name, complete before tmux is started with it
   writeFileSync(file, content(file), { mode: 0o600 })
   return file
 }
@@ -549,6 +617,40 @@ function sourcedOnce(script: string): string {
 }
 
 /**
+ * A pane's command for each attempt of its create (createAgentPane.ts `argv`): [first], built before the pane, then a
+ * launch built again ([build]) for each retry, with a one-time file of its own: the shell of the pane before it removed
+ * its file as it read it, and a retry handed that argv ran a file already gone (CI, cli/e2e/scale.e2e.ts, 2026-11-19).
+ * A pane closed at once (its registration refused) may never have read its file: the retry removes it, which nothing
+ * else would before the sweep an hour on. A launch with no such file (Windows, or no data folder) runs again as it is:
+ * on Windows the pane's other launch facts were read from it (`windowsPaneLaunch`'s `held`).
+ */
+export function launchAttempts(first: string[], build: () => string[]): (attempt: number) => string[] {
+  let last = first
+  return (attempt) => {
+    const file = attempt === 1 ? null : launchFileOf(last)
+    if (!file) return last
+    removeQuietly(file) // the sweep takes it
+    last = build()
+    return last
+  }
+}
+
+/** The one-time file [argv] names: the argument `sourcedOnce` or `throughPosixShell` made, exactly; null without one. */
+function launchFileOf(argv: readonly string[]): string | null {
+  for (const arg of argv) {
+    const name = /([\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}\.sh)'$/.exec(arg)?.[1]
+    if (!name) continue
+    const file = join(env.ADAPTER_DATA_DIR, 'launch', name)
+    const quoted = shellSingleQuote(file)
+    if (arg === `. ${quoted}` || arg === `exec ${posixRunner()} ${quoted}`) return file
+  }
+  return null
+}
+
+/** What the held shell of a launch the native guard held says, and the row of that launch (lib/restoreAgents.ts). */
+export const STARTING_AGAIN = 'Starting again.'
+
+/**
  * Full argv for a fresh tmux pane. `exec` replaces the shell with the engine,
  * preserving process discovery while loading the same startup files a user
  * gets in Terminal/iTerm/Ubuntu Terminal. Arguments are positional, not a
@@ -564,12 +666,20 @@ export function buildEngineLaunchArgv(
 ): string[] {
   if (isTerminalEngine(engine)) return buildTerminalLaunchArgv(opts, shell)
   const command = buildEngineCommandArgv(engine, opts)
+  // Windows has no POSIX shell to run the launch script in: the engine is the pane's command, and what the script does
+  // around it is the daemon's and the pty host's (lib/windows/engineStart.ts). A native launch whose prepared
+  // executable or settings changed since they were confirmed waits in a held pane instead, as the guard below does.
+  if (process.platform === 'win32') {
+    return opts.native?.executable && !nativeLaunchConfirmed(opts.native)
+      ? windowsHeldPaneArgv(STARTING_AGAIN, opts.native.token)
+      : command
+  }
   // An engine whose declared startup runs in the script gets one even where the daemon has no login shell.
   const interactive = interactiveEngineShell(shell)
     ?? (opts.native || startupNeedsScript(launchContract(engine)) ? { path: posixRunner(), args: ['-c'], label: 'shell' } : null)
   // No shell to run a script in (no SHELL, and the account's own shell is not an absolute path): the screen's
-  // variables still reach the engine, through env.
-  if (!interactive) return [...screenEnvPrefix(launchContract(engine)), ...command]
+  // variables and the run's still reach the engine, through env.
+  if (!interactive) return [...screenEnvPrefix(launchContract(engine)), ...runEnvPrefix(launchContract(engine)), ...command]
   const enginePrelude = engineFallbackPrelude(engine, interactive.path, tmuxBinary)
   // The clear comes FIRST, before the install as well as before the engine. An installer is a child
   // of this shell and inherits what it inherits: `npm` is not going to spend someone's Anthropic key,
@@ -597,7 +707,7 @@ export function buildEngineLaunchArgv(
     : opts.installFirst
       ? installFirstScript(opts.installFirst)
       : 'harness_engine_bin=$1\n'
-  const heldCommand = `/bin/sh -c ${shellSingleQuote('trap \'\' INT QUIT TSTP; printf \'%s\\n\' \"$1\"; while :; do sleep 3600; done')} harness-held ${shellSingleQuote('Waiting for native launch preparation to be confirmed.')} ${shellSingleQuote(opts.native?.token ?? '')}`
+  const heldCommand = `/bin/sh -c ${shellSingleQuote('trap \'\' INT QUIT TSTP; printf \'%s\\n\' \"$1\"; while :; do sleep 3600; done')} harness-held ${shellSingleQuote(STARTING_AGAIN)} ${shellSingleQuote(opts.native?.token ?? '')}`
   // tmux retains pane_start_command across exec. Transition this pane to the
   // inert command so core can recognize its exact token after a crash, using the
   // same server-side predicate as every other held launch. No engine has run.
@@ -616,13 +726,49 @@ export function buildEngineLaunchArgv(
   return opts.native ? ['/usr/bin/env', `${NATIVE_LAUNCH_MARKER}=${opts.native.token}`, ...argv] : argv
 }
 
+/** The daemon's variables an engine starts with on every platform, so it reads the same state Harness does. */
+const LAUNCH_ENVIRONMENT: Readonly<Partial<Record<AgentEngine, readonly string[]>>> = { openclaw: OPENCLAW_LAUNCH.environment }
+
+/**
+ * The variables a launch sets around its engine. Everywhere: the daemon's non-empty values of those its engine names
+ * ([LAUNCH_ENVIRONMENT]); a pane's shell does not inherit the daemon's environment, so without them a TUI would open
+ * another state folder than the one Harness reads. On Windows also those it cannot put in front of the argv, having no
+ * `/usr/bin/env` (`buildEngineLaunchArgv` leaves it out there): the screen's (engines/kit/launchScreen.ts), the
+ * engine's every run's (facets/launch.ts `runEnvironment`) and a native launch's marker, which elsewhere are in the
+ * argv or its script. The caller sends them with the pane's env (the pty host's create and respawn env), which the
+ * engine inherits, after the launch's own so they win as the prefix did. A screen's cleared variables cannot ride an
+ * env; no engine declares any (facets/launch.ts `clearEnvironment`).
+ */
+export function engineLaunchEnv(
+  engine: AgentEngine,
+  native?: Pick<NativeLaunch, 'token' | 'openclawLocal'>,
+  platform: NodeJS.Platform = process.platform,
+  daemon: NodeJS.ProcessEnv = process.env,
+): Record<string, string> | undefined {
+  const variables: Record<string, string> = {}
+  for (const name of LAUNCH_ENVIRONMENT[engine] ?? []) {
+    const value = daemon[name]
+    if (value) variables[name] = value
+  }
+  // A local run's state is its own folder, over the daemon's; its OPENCLAW_HOME stays the daemon's.
+  if (engine === 'openclaw' && native?.openclawLocal) variables.OPENCLAW_STATE_DIR = native.openclawLocal
+  if (platform === 'win32') {
+    Object.assign(variables, screenVariables(launchContract(engine)), launchContract(engine)?.runEnvironment)
+    // As the prefix wrote it: `${token}`, which a native launch always has (nativeLaunch.ts).
+    if (native) variables[NATIVE_LAUNCH_MARKER] = `${native.token}`
+  }
+  return Object.keys(variables).length ? variables : undefined
+}
+
 /**
  * Job control, before the install and the engine: a pane's interactive shell has it already, the
- * hand-off's non-interactive one (`throughPosixShell`) gets it here (`STOP_PROOF_FUNCTIONS`), and
- * without a terminal (the specs) a shell goes on without it. zsh is asked by its own option: a
- * `set -m` that fails ends a zsh script, `|| :` or not.
+ * hand-off's non-interactive one (`throughPosixShell`) gets it here (`STOP_PROOF_FUNCTIONS`). Only
+ * with a terminal on stdin: without one job control does nothing for the script, yet bash takes
+ * `set -m` and puts every command in a group of its own through a parent/child setpgid pair, whose
+ * race printed `child setpgid (…): Operation not permitted` (#5113). zsh is asked by its own option:
+ * a `set -m` that fails ends a zsh script, `|| :` or not.
  */
-const JOB_CONTROL = 'if [ -n "${ZSH_VERSION:-}" ]; then setopt monitor 2>/dev/null || :; else set -m 2>/dev/null || :; fi\n'
+const JOB_CONTROL = 'if [ -t 0 ]; then if [ -n "${ZSH_VERSION:-}" ]; then setopt monitor 2>/dev/null || :; else set -m 2>/dev/null || :; fi; fi\n'
 
 /**
  * An engine that dies of SIGINT or SIGQUIT must not take the script with it. zsh, seeing its
@@ -676,7 +822,7 @@ export const ENGINE_INPUT_DRAIN_SH = '  if harness_tty=$(stty -g 2>/dev/null) &&
  * pane does not die with it: `harness_after` records the exit status on the pane (`ENGINE_EXIT_PANE_OPTION`,
  * which is how the daemon tells "the engine left" from "the install is still running") and `exec`s
  * the user's interactive shell in its place, exactly as a terminal opened with ⌘⇧T is. The daemon
- * then turns the row back into a terminal (`registry.releaseEngine`) rather than deleting it, and
+ * then turns the row back into a terminal (`registry.confirmEngineExit`) rather than deleting it, and
  * typing the engine's name into that shell adopts it again (`adoptEngine`). A 127 is the one exit
  * that still ends the pane: the command was not found at all, and "not installed" needs to stay
  * a failure the app can name rather than a prompt with an error above it.
@@ -877,6 +1023,9 @@ export function buildTerminalLaunchArgv(
   opts: Pick<LaunchCommandOptions, 'cwd' | 'terminalHint' | 'clearEnv'> = {},
   shell: string | undefined = undefined,
 ): string[] {
+  // Windows: the shell a pane gets by default, started in the workspace (lib/windows/engineStart.ts `windowsPaneLaunch`).
+  // The banner needs a script to print it, and is left out.
+  if (process.platform === 'win32') return defaultWindowsShell()
   const candidate = shell === undefined ? currentUserShell() : shell
   const path = candidate && isAbsolute(candidate) ? candidate : '/bin/sh'
   const loginArgs = basename(path).toLowerCase() === 'zsh' ? ['-l'] : []
@@ -906,8 +1055,8 @@ export function buildTerminalLaunchArgv(
  *
  * The hint names the fix for the platform this daemon generates the script on, which is the one
  * the pane runs on. `$PWD` is left to the shell so the message names the folder as entered. Short
- * lines, the action first: a dialog that relays the pane's last lines keeps about 180 characters
- * (agentCreateDiagnosis.ts), and the folder path alone can take half of that.
+ * lines, the action first: the person reads them in the pane, and the folder path alone can take
+ * half a line.
  */
 export function unreadableCwdGuard(platform: NodeJS.Platform = process.platform): string {
   const hints = platform === 'darwin'
@@ -983,6 +1132,25 @@ function installFirstScript(install: string): string {
 /** Harness's own Node folders. An npm engine run through them (`npm install -g` without a prefix) lands here. */
 export function npmRuntimeBins(runtimeNode: string = managedNodePath()): string[] {
   return [...new Set([dirname(runtimeNode), dirname(baseNode(process.execPath))])]
+}
+
+const NODE_FOLDER = /^node-v(\d+)\.(\d+)\.(\d+)-/
+
+/**
+ * Where an npm engine may sit: the current runtime's folders, then every other managed Node under the runtime directory,
+ * newest first. A Node upgrade lays down a new folder and leaves the old one, with the engines installed under it; those
+ * still run, so looking only beside the current Node called them missing and reinstalled them. Only for finding an
+ * executable: the pane's `node` stays the current runtime's ([npmRuntimeBins]).
+ */
+export function npmEngineBins(runtimeNode: string = managedNodePath()): string[] {
+  const current = npmRuntimeBins(runtimeNode)
+  let folders: string[] = []
+  try { folders = readdirSync(env.ADAPTER_RUNTIME_DIR) } catch { /* no runtime directory yet: only the current folders */ }
+  const version = (name: string) => NODE_FOLDER.exec(name)!.slice(1).map(Number)
+  const older = folders.filter((name) => NODE_FOLDER.test(name))
+    .sort((a, b) => { const [x, y] = [version(a), version(b)]; return (y[0] - x[0]) || (y[1] - x[1]) || (y[2] - x[2]) })
+    .map((name) => join(env.ADAPTER_RUNTIME_DIR, name, ...(process.platform === 'win32' ? [] : ['bin'])))
+  return [...new Set([...current, ...older])]
 }
 
 function npmRuntimePrelude(recipe: EngineInstallRecipe, runtimeNode: string): string {
@@ -1118,7 +1286,9 @@ const TYPICAL_INSTALL_SECONDS: Readonly<Record<string, number>> = { opencode: 10
 /** The progress shown while the installer's output streams into the log (argv: label, seconds, log, waiting). */
 const INSTALL_PROGRESS_JS = [
   'const fs=require("fs");const [label,sec,log,waiting]=process.argv.slice(1);const E=Number(sec)*1000;const t0=Date.now();',
+  // not a state file: the installer's log, appended as its output streams
   'const out=fs.openSync(log,"a");fs.writeSync(out,"\\n--- "+new Date().toISOString()+" installing "+label+"\\n");',
+  // not a state file: the same log
   'process.stdin.on("data",(d)=>fs.writeSync(out,d));',
   'const rows=waiting==="1"?3:2;let drawn=false;',
   'const draw=()=>{const t=Date.now()-t0;const f=Math.min(0.97,Math.max(0.04,1-1/(1+2.4*t/E)));const n=Math.round(f*24);',
@@ -1211,7 +1381,7 @@ function installIfMissingScript(recipe: EngineInstallRecipe, runtimeNode: string
     // minutes) while the download still runs ends the pane rather than starting a second install.
     ...(downloadEngine ? [
       'harness_wait_download() {',
-      '  harness_dl_pid=$(cat "$HOME/.harness/run/downloading-$1" 2>/dev/null) || return 0',
+      `  harness_dl_pid=$(cat "${harnessPathText('run')}/downloading-$1" 2>/dev/null) || return 0`,
       "  case \"$harness_dl_pid\" in ''|*[!0-9]*) return 0 ;; esac",
       '  kill -0 "$harness_dl_pid" 2>/dev/null || return 0',
       '  ps -p "$harness_dl_pid" -o command= 2>/dev/null | grep -q harness-download || return 0',
@@ -1228,10 +1398,10 @@ function installIfMissingScript(recipe: EngineInstallRecipe, runtimeNode: string
     ] : []),
     'harness_quiet=0',
     ...(friendly ? [
-      'harness_install_log="$HOME/.harness/logs/install-' + friendly.engine.replace(/[^a-z0-9-]/g, '') + '.log"',
+      'harness_install_log="' + harnessPathText('logs') + '/install-' + friendly.engine.replace(/[^a-z0-9-]/g, '') + '.log"',
       // Beside the log rather than in a temporary folder: nothing machine-specific in the script.
-      'harness_install_rc="$HOME/.harness/logs/install-' + friendly.engine.replace(/[^a-z0-9-]/g, '') + '-$$.rc"',
-      `[ -x ${shellSingleQuote(runtimeNode)} ] && mkdir -p "$HOME/.harness/logs" 2>/dev/null && harness_quiet=1`,
+      'harness_install_rc="' + harnessPathText('logs') + '/install-' + friendly.engine.replace(/[^a-z0-9-]/g, '') + '-$$.rc"',
+      `[ -x ${shellSingleQuote(runtimeNode)} ] && mkdir -p "${harnessPathText('logs')}" 2>/dev/null && harness_quiet=1`,
     ] : []),
     ...(downloadEngine ? [`harness_find_engine "$1" || harness_wait_download ${shellSingleQuote(downloadEngine.replace(/[^a-z0-9-]/g, ''))}`] : []),
     'if ! harness_find_engine "$1"; then',
@@ -1268,6 +1438,8 @@ function installIfMissingScript(recipe: EngineInstallRecipe, runtimeNode: string
  * no engine argv or first prompt is carried into the installer. */
 export function buildEngineInstallationArgv(engine: AgentEngine, recipe: EngineInstallRecipe,
   environment: Record<string, string>, runtimeNode: string = managedNodePath()): string[] {
+  // The installers are POSIX shell lines (`curl … | bash`, npm under a POSIX prelude): there is nothing to run them in.
+  if (process.platform === 'win32') throw new Error(`The POSIX installer of ${engine} does not run on Windows (engines/kit/windowsInstall.ts does).`)
   const shell = interactiveEngineShell(environment.SHELL) ?? { path: posixRunner(), args: ['-c'], label: 'shell' }
   if (Object.keys(environment).some(key => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key))) throw new Error('Invalid installation environment name')
   const locations = Object.entries(environment).map(([key, value]) => `export ${key}=${shellSingleQuote(value)}\n`).join('')
@@ -1297,34 +1469,86 @@ function availabilityScript(recipe: EngineInstallRecipe | undefined): string {
       `  for bin in ${names}; do [ -f "$npm_prefix/bin/$bin" ] && [ -x "$npm_prefix/bin/$bin" ] && exit 0; done`,
       'fi',
     ] : []),
-    'exit 1',
+    // An ordinary shell/profile failure may also exit 1. Only this value proves the probe ran to completion and found nothing.
+    'exit 42',
   ].join('\n')
 }
 
+/**
+ * The bound on every probe of an engine: a question to the interactive shell a launch uses, or, with no such shell, to
+ * the engine's own program. The shell is asked through lib/askShell.ts: an interactive bash ignores SIGTERM, and a 5 s
+ * SIGTERM to the shell alone left the probe, and the create or restart that waited on it, hanging with no bound (#5677).
+ * Its deadline is a plain timer, so a fake clock moves it (#4961).
+ */
+const ENGINE_PROBE_MS = 5_000
+/** execFile's own default, which the availability and flag probes had. */
+const SHELL_PROBE_MAX_BYTES = 1024 * 1024
+
+type CommandAvailability = { status: 'available' | 'missing' | 'unverified'; detail?: string }
 /**
  * Does the same interactive shell that launches a new agent resolve this CLI?
  *
  * The fallback is intentionally the daemon PATH: without a usable absolute
  * SHELL there is no safer context to consult and direct launch is used too.
  */
+export function commandAvailableInInteractiveShell(command: string, shell: string | undefined, recipe: EngineInstallRecipe | undefined, detailed: true): Promise<CommandAvailability>
+export function commandAvailableInInteractiveShell(command: string, shell?: string, recipe?: EngineInstallRecipe): Promise<boolean>
 export async function commandAvailableInInteractiveShell(
   command: string,
   shell: string | undefined = undefined,
   recipe: EngineInstallRecipe | undefined = undefined,
-): Promise<boolean> {
+  detailed = false,
+): Promise<boolean | CommandAvailability> {
   const interactive = interactiveEngineShell(shell)
   if (!interactive) {
-    return binaryOnPath(command)
-      || (recipe ? engineInstallPaths(recipe).some((candidate) => binaryOnPath(candidate)) : false)
+    // Windows: a Store app's alias passes accessSync but is no engine (lib/windows/storeAppAlias.ts), and a launch looks
+    // past it to install the engine. Counted here, New showed an older Claude desktop app's `claude.exe` as Claude Code
+    // installed, so the install it then got came without the dialog announcing it.
+    const found = binaryOnPath(command, process.env, notStoreAppAlias)
+      || (recipe ? engineInstallPaths(recipe).some((candidate) => binaryOnPath(candidate, process.env, notStoreAppAlias)) : false)
+    return detailed ? { status: found ? 'available' : 'missing' } : found
   }
   const [file, ...args] = engineShellArgv(interactive, [availabilityScript(recipe), 'harness-engine-probe', command])
+  const answer = await askShell(file, args, { deadlineMs: ENGINE_PROBE_MS, maxBytes: SHELL_PROBE_MAX_BYTES })
+  const result: CommandAvailability = answer.ended === 'exited' && answer.code === 0 ? { status: 'available' }
+    : answer.ended === 'exited' && answer.code === 42 ? { status: 'missing' }
+    : answer.ended === 'deadline' ? { status: 'unverified', detail: 'Interactive shell tool probe timed out after 5 seconds.' }
+    // In the words execFile's error gave: the exit code, the start's error or the signal, or the output limit's code.
+    : { status: 'unverified', detail: `Interactive shell tool probe failed (${answer.ended === 'exited' ? answer.code : answer.ended === 'failed' ? answer.why : 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'}).` }
+  return detailed ? result : result.status === 'available'
+}
+
+/**
+ * What `command args…` prints on both streams, and its exit status, run in the interactive shell a new agent launches
+ * through, so it finds the Node and PATH the engine will. Windows has no such shell: there it is run as a pane would run
+ * [engine] (an npm shim as node on its script, lib/windows/launch.ts), with its console hidden (docs/windows-rules.md).
+ * Null when it gave no answer within 5 seconds, or could not be started.
+ */
+export async function commandOutputInInteractiveShell(engine: AgentEngine, command: string, args: readonly string[], shell: string | undefined = undefined): Promise<{ code: number; output: string } | null> {
+  const interactive = interactiveEngineShell(shell)
+  if (interactive) {
+    // The command's stderr joins its stdout in the shell, so the shell's own (its rc files' chatter) is not read.
+    const [file, ...argv] = engineShellArgv(interactive, ['"$@" 2>&1', 'harness-engine-output', command, ...args])
+    const answer = await askShell(file, argv, { deadlineMs: ENGINE_PROBE_MS, maxBytes: 64 * 1024 })
+    return answer.ended === 'exited' ? { code: answer.code, output: answer.stdout } : null
+  }
+  let run: string[]
+  try {
+    run = windowsEngineArgv(engine, [command, ...args])
+  } catch (error) {
+    // A shim Windows will not run (lib/windows/launch.ts): the launch itself says why.
+    console.warn(`[engine] ${engine} ${args.join(' ')} not run · ${errorKind(error)}`)
+    return null
+  }
+  const [file, ...argv] = run
+  // No shell here (Windows, or a SHELL unset or not absolute), only the engine's own program, and execFile's timeout
+  // bounds it: on Windows its kill is TerminateProcess, which nothing ignores; elsewhere SIGTERM, which an engine's CLI
+  // ends on, as no interactive shell stands in between to ignore it.
   return await new Promise((resolve) => {
-    execFile(
-      file,
-      args,
-      { timeout: 5_000 },
-      (error) => resolve(!error),
-    )
+    execFile(file, argv, { timeout: ENGINE_PROBE_MS, maxBuffer: 64 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      const code = !error ? 0 : typeof error.code === 'number' ? error.code : null
+      resolve(code === null || error?.killed ? null : { code, output: `${stdout}\n${stderr}` })
+    })
   })
 }
 
@@ -1409,20 +1633,11 @@ export async function commandSupportsFlagInInteractiveShell(
     `case "$help" in *"$2"[!A-Za-z0-9-]*|*"$2") exit 0 ;; *) exit ${FLAG_UNSUPPORTED_EXIT} ;; esac`,
   ].join('\n')
   const [file, ...args] = engineShellArgv(interactive, [script, 'harness-engine-capability', command, flag])
-  return await new Promise((resolve) => {
-    execFile(
-      file,
-      args,
-      { timeout: 5_000 },
-      (error) => {
-        const answer: CommandFlagSupport = !error
-          ? 'supported'
-          : Number((error as { code?: number | string }).code) === FLAG_UNSUPPORTED_EXIT ? 'unsupported' : 'unknown'
-        if (answer === 'supported') flagSupportCache.set(key, stamp)
-        resolve(answer)
-      },
-    )
-  })
+  const ran = await askShell(file, args, { deadlineMs: ENGINE_PROBE_MS, maxBytes: SHELL_PROBE_MAX_BYTES })
+  const code = ran.ended === 'exited' ? ran.code : null
+  const answer: CommandFlagSupport = code === 0 ? 'supported' : code === FLAG_UNSUPPORTED_EXIT ? 'unsupported' : 'unknown'
+  if (answer === 'supported') flagSupportCache.set(key, stamp)
+  return answer
 }
 
 /** What a launch would add for its permission mode, and whether the engine on disk knows it. */
@@ -1484,6 +1699,13 @@ export async function unsupportedLaunchModelFlag(engine: AgentEngine, launchMode
   return null
 }
 
+/** The line that updates [engine]: its install line, which fetches the latest. Those are POSIX shell lines, so on
+ *  Windows only an npm one, which PowerShell runs as written, is named. */
+export function engineUpdateCommand(engine: AgentEngine, platform: NodeJS.Platform = process.platform): string | null {
+  const command = engineInstallRecipe(engine)?.command
+  return command && (platform !== 'win32' || command.startsWith('npm ')) ? command : null
+}
+
 /**
  * For a launch somebody is waiting on — create, fork. Refusing is kinder than opening a pane that
  * the engine will fill with its own help text and leave: the person is here, and Ask works today.
@@ -1507,10 +1729,13 @@ export async function refusePermissionFlagIfUnsupported(
   }
   const flag = native ? permissionFlagToVerify(engine, choice) : await unsupportedPermissionFlag(engine, choice, shell)
   if (!flag) return null
+  const update = engineUpdateCommand(engine)
   return {
     error: 'CODEX_CLI_TOO_OLD',
     detail: `The ${engine} CLI on this machine does not support ${flag}, which Harness uses for this permission mode. `
-      + `Update ${engine} and try again${choice.permissionMode === 'ask' ? '.' : ', or choose Ask permissions for this harness.'}`,
+      // How to update, not only that it is needed (codex_cli_too_old, 2–4 a day).
+      + `Update ${engine}${update ? ` by running ${update}, then try again` : ' and try again'}`
+      + `${choice.permissionMode === 'ask' ? '.' : ', or choose Ask permissions for this harness.'}`,
   }
 }
 

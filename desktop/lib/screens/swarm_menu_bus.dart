@@ -8,12 +8,12 @@ import '../core/test_run.dart';
 ///
 /// On macOS the state the title bar draws crosses to AppKit over the
 /// `harness/swarm_tabs` channel and the actions come back over it; the Swift
-/// side owns that half. Linux has no native menu bar to hand the payloads to,
-/// so this bus is ALSO where the Linux menu bar (`widgets/linux_menu_bar.dart`)
+/// side owns that half. Linux and Windows have no native menu bar to hand the payloads to,
+/// so this bus is ALSO where the Linux menu bar (`widgets/in_window_menu_bar.dart`)
 /// reads them from and the path its rows dispatch back through — one contract,
 /// two hosts, and Dart keeps a single switch (`_onNative`) for either side.
 class SwarmMenuBus {
-  /// The platform default: the channel on macOS, the state model on Linux.
+  /// The platform default: the channel on macOS, the state model on Linux and Windows.
   ///
   /// Never the channel under test, whatever the host: the Linux bar's tests
   /// run on macOS machines too, and there the channel has nobody on the other
@@ -27,7 +27,7 @@ class SwarmMenuBus {
   /// native-tabs path must keep talking to something a test can mock.
   SwarmMenuBus.forChannel() : _channelBacked = true;
 
-  /// macOS hands the payloads to AppKit; Linux keeps them here for the bar.
+  /// macOS hands the payloads to AppKit; Linux and Windows keep them here for the bar.
   final bool _channelBacked;
 
   final SwarmMenuState state = SwarmMenuState();
@@ -108,15 +108,15 @@ class SwarmMenuState extends ChangeNotifier {
   /// share, the viewer and the composer. validateMenuItem reads the same map.
   Map<String, bool> paneActions = const {};
 
-  /// `make` or `remove`: which of Make Leader and Remove Leader File's
-  /// `toggleLeader` row says; null when the focused pane has neither.
-  String? leaderAction;
-
   /// Each menu action's (and keymap command's) shortcut, as the Keyboard
   /// Shortcuts sheet writes it.
   /// macOS sets a row's key equivalent from the same binding
   /// (HarnessKeymap.applyMenuKeys), so a rebinding shows up in both.
   Map<String, String> hints = const {};
+
+  /// The only keys AppKit hands to Flutter, when the keymap names them
+  /// (`input`, before a workspace: Close Tab's); null is every binding's.
+  Set<String>? input;
 
   void apply(String method, Map<Object?, Object?> args) {
     switch (method) {
@@ -142,13 +142,12 @@ class SwarmMenuState extends ChangeNotifier {
             for (final MapEntry(:key, :value) in actions.entries)
               if (key is String && value is bool) key: value,
         };
-        leaderAction = switch (args['leaderAction']) {
-          'make' => 'make',
-          'remove' => 'remove',
-          _ => null,
-        };
       case 'keymapState':
         hints = _parseHints(args['contexts']);
+        input = switch (args['input']) {
+          final List keys => {...keys.whereType<String>()},
+          _ => null,
+        };
       default:
         return;
     }
@@ -171,7 +170,6 @@ class SwarmMenuState extends ChangeNotifier {
     history = const [];
     closedHistory = const [];
     paneActions = const {};
-    leaderAction = null;
     notifyListeners();
   }
 

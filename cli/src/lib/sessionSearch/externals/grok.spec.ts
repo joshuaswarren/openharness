@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { grokMovedAt, grokProvider, grokTurnOpen, readGrokSession } from './grok.js'
 import { externalEvidence } from '../evidence.js'
@@ -10,7 +10,14 @@ import { scanMemo } from './support.js'
 import type { ProcessView, RunningProcess, ScanContext } from './types.js'
 
 const dirs: string[] = []
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+beforeEach(() => {
+  // The engine lookup reads PATH: never the worker's, whose folders decide what engineBin.ts covers (#4983).
+  vi.stubEnv('PATH', '')
+})
+afterEach(() => {
+  vi.unstubAllEnvs()
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
 
 function home(): string {
   const dir = mkdtempSync(join(tmpdir(), 'grok-external-'))
@@ -362,6 +369,18 @@ describe('grokProvider.owners', () => {
     writeFileSync(join(root, 'active_sessions.json'), JSON.stringify([{ session_id: ID, pid: 50, cwd: '/work/app' }]))
     const claims = await grokProvider({ home: root }).owners!(view([{ pid: 50, ppid: 1, executable: '/Users/x/.grok/bin/agent', args: 'agent' }]))
     expect(claims.map((claim) => claim.pid)).toEqual([50])
+  })
+
+  // macOS `ps` cuts `comm` at 16 bytes and `args` is split at a space: under such a folder neither says `agent`.
+  it('knows a Grok that runs as `agent` under a folder with a space, by its whole path', async () => {
+    const root = home()
+    session(root, ID)
+    writeFileSync(join(root, 'active_sessions.json'), JSON.stringify([{ session_id: ID, pid: 51, cwd: '/work/app' }]))
+    const path = '/Users/someone/Library/Application Support/Grok/bin/agent'
+    const cut: RunningProcess = { pid: 51, ppid: 1, executable: path.slice(0, 16), args: path }
+    expect(await grokProvider({ home: root }).owners!(view([cut]))).toEqual([])
+    const claims = await grokProvider({ home: root }).owners!(view([{ ...cut, commandPath: path }]))
+    expect(claims.map((claim) => claim.pid)).toEqual([51])
   })
 
   it('never offers to stop a shared backend (the leader, a server, a relay, an editor\'s stdio agent) or a leader\'s client', async () => {

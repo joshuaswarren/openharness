@@ -10,6 +10,8 @@ import 'package:harness/bootstrap/environment_provisioner.dart';
 import 'package:harness/bootstrap/setup_progress.dart';
 import 'package:harness/core/config.dart';
 import 'package:harness/core/engine_availability.dart';
+import 'package:harness/core/harness_home.dart';
+import 'package:harness/core/home_dir.dart';
 import 'package:harness/core/models.dart';
 import 'package:harness/core/local_key_value_store.dart';
 import 'package:harness/state/app_state.dart';
@@ -18,6 +20,7 @@ import 'package:harness/state/pane_layout_store.dart';
 import 'package:harness/ws/ws_conn.dart';
 
 import 'support/guest_app.dart';
+import 'support/scratch_home_look.dart';
 
 /// An installer that exits when the test says so.
 class _MemoryStore implements LocalKeyValueStore {
@@ -234,21 +237,34 @@ void main() {
       ]);
     });
 
-    test('a download whose Node never arrives counts as started and failed', () async {
-      final told = <String>[];
-      final prefetch = AgentPrefetch(
-        start: (_, _) async => _Install()..finish(0),
-        skip: () => false,
-        installed: (_) => false,
-        managedNode: () => null,
-        nodePoll: const Duration(milliseconds: 1),
-        nodeWait: Duration.zero,
-      )..onDownload = (engine, {ok, took}) =>
-          told.add(ok == null ? '$engine started' : '$engine $ok');
-      prefetch.start();
-      await prefetch.everything;
-      expect(told, containsAll(['codex started', 'codex false', 'claude started', 'claude false']));
-    });
+    test(
+      'a download whose Node never arrives counts as started and failed',
+      () async {
+        final told = <String>[];
+        final prefetch =
+            AgentPrefetch(
+                start: (_, _) async => _Install()..finish(0),
+                skip: () => false,
+                installed: (_) => false,
+                managedNode: () => null,
+                nodePoll: const Duration(milliseconds: 1),
+                nodeWait: Duration.zero,
+              )
+              ..onDownload = (engine, {ok, took}) =>
+                  told.add(ok == null ? '$engine started' : '$engine $ok');
+        prefetch.start();
+        await prefetch.everything;
+        expect(
+          told,
+          containsAll([
+            'codex started',
+            'codex false',
+            'claude started',
+            'claude false',
+          ]),
+        );
+      },
+    );
 
     test(
       'waits for Harness\'s Node before npm, and gives up on it after a while',
@@ -547,6 +563,32 @@ void main() {
       );
     }
 
+    test(
+      'a download runs in the test home, never the real one (#5923)',
+      skip: Platform.isWindows
+          ? 'the downloads are POSIX shell recipes'
+          : false,
+      () async {
+        final dir = Directory.systemTemp.createTempSync('prefetch-home-');
+        addTearDown(() => dir.deleteSync(recursive: true));
+        // Stands in for the shell: it says which HOME it runs in and downloads nothing.
+        final shell = File('${dir.path}/shell')
+          ..writeAsStringSync(
+            '#!/bin/sh\nprintf %s "\$HOME" > \'${dir.path}/home\'\n',
+          );
+        await Process.run('chmod', ['755', shell.path]);
+        final prefetch = AgentPrefetch(
+          skip: () => false,
+          installed: (_) => false,
+          managedNode: () => null,
+          nodeWait: Duration.zero,
+          shell: shell.path,
+        )..start();
+        await prefetch.everything;
+        expect(File('${dir.path}/home').readAsStringSync(), homeDir());
+      },
+    );
+
     test('starts nothing on a computer that already has an agent', () {
       var started = false;
       final prefetch = AgentPrefetch(
@@ -605,10 +647,46 @@ void main() {
       void touch(String path) =>
           File('${home.path}/$path')..createSync(recursive: true);
 
+      /// A Linux computer that is this home alone: the rule's default XDG
+      /// folders are in it, on any host.
+      HomeLook linux() => scratchHomeLook(home.path);
+
       test('a bare home has none', () {
         expect(
           AgentPrefetch.alreadyHasAnAgent(home.path, prefixes: const []),
           isFalse,
+        );
+        expect(
+          AgentPrefetch.alreadyHasAnAgent(
+            home.path,
+            prefixes: const [],
+            look: linux(),
+          ),
+          isFalse,
+        );
+      });
+
+      test('on Linux, Harness\'s CLI in the XDG data folder counts', () {
+        touch('.local/share/harness/cli/cli.js');
+        expect(
+          AgentPrefetch.alreadyHasAnAgent(
+            home.path,
+            prefixes: const [],
+            look: linux(),
+          ),
+          isTrue,
+        );
+      });
+
+      test('on Linux, a home not moved yet counts by ~/.harness/cli', () {
+        touch('.harness/cli/cli.js');
+        expect(
+          AgentPrefetch.alreadyHasAnAgent(
+            home.path,
+            prefixes: const [],
+            look: linux(),
+          ),
+          isTrue,
         );
       });
       for (final path in [
@@ -885,5 +963,17 @@ void main() {
       await app.createAgent('m', engine: 'opencode', folder: '/work');
       expect(connection.creates.single['engine'], 'opencode');
     });
+  });
+  test('Windows downloads nothing beside setup: the recipes are POSIX shell scripts', () {
+    final prefetch = AgentPrefetch(
+      isWindows: true,
+      start: (executable, arguments) => fail('started $executable on Windows'),
+      installed: (_) => false,
+      managedNode: () => null,
+      curl: () => true,
+    );
+    prefetch.start();
+    expect(prefetch.started, isFalse);
+    expect(prefetch.everything, isNull);
   });
 }

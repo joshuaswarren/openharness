@@ -1,3 +1,4 @@
+import { removeRegistryAgent } from './testing/registryFixtures.js'
 import { USAGE_FALLBACKS } from './core/api.js'
 import * as gitPullRequest from './lib/gitPullRequest.js'
 import * as sessionGitPullRequest from './lib/sessionGitPullRequest.js'
@@ -10,10 +11,11 @@ import { BackendSocket } from './backendSocket.js'
 import { dispatchDown, gatewayOf, relaySocket, upstreamOf } from './testing/relaySocket.js'
 import { AGENT_OPENED_THROTTLE_MS } from './core/agents/update.js'
 import { deviceAgentListItem, deviceAgentRow } from './core/agents/list.js'
-import { wholeHistoryPage } from './core/transcripts/history.js'
+import { wholeHistoryPage } from './engines/others/transcripts.js'
 import { grokMessagesToEvents } from './engines/grok/normalizer.js'
-import { bindAgentList, bindAgentUpdate, bindCancelRequest, bindLaunchRequests, bindCloseRequests, bindMessageRequest, bindPurgeRequest, bindQuestionResponse, bindStopRequest, bindTerminalRequests } from './testing/socketCore.js'
-import { emptyPorts, MODELS_FALLBACKS, MODELS_OFF, MONITOR_FALLBACKS, type ModelsPort } from './core/api.js'
+import { bindAgentList, bindAgentUpdate, bindCancelRequest, bindLaunchRequests, bindCloseRequests, bindMessageRequest, bindPurgeRequest, bindQuestionResponse, bindStopRequest, bindTerminalRequests, prepared, preparingWorkspaces } from './testing/socketCore.js'
+import { emptyPorts, MODELS_FALLBACKS, MODELS_OFF, MONITOR_FALLBACKS, type ModelsPort, type UsageEvent } from './core/api.js'
+import { countUsage } from './gateway/usageEvents.js'
 import { createServiceHost, ServiceUnavailableError } from './core/serviceHost.js'
 import { MODELS_REQUESTS, startModels } from './services/models.js'
 import { SHELL_REQUESTS, startShell } from './services/shell.js'
@@ -23,11 +25,12 @@ import { PROJECTS_REQUESTS, startProjects } from './services/projects.js'
 import { createHarnessResourcesReader } from './lib/harnessResources.js'
 import { createHarnessStorageReader } from './lib/harnessTelemetry.js'
 import { fakeCore } from './testing/fakeCore.js'
-import { AuthSessionError, type AuthSessionManager } from './lib/authSession.js'
+import { AuthSessionError } from './lib/authSession.js'
+import type { AuthSessionManager } from './lib/authRefresh.js'
 import { WS_IDLE_DEADLINE_MS as IDLE_DEADLINE_MS } from './lib/wsLiveness.js'
 import { TerminalStreamManager } from './lib/terminalStreamManager.js'
 import type { TerminalBackendCoordinator } from './lib/terminalBackendCoordinator.js'
-import { decodeTerminalLocal, TerminalBinaryKind } from './lib/terminalBinary.js'
+import { decodeTerminalLocal, encodeTerminalLocal, TerminalBinaryKind } from './lib/terminalBinary.js'
 import { registry, type RegisteredSession } from './lib/registry.js'
 import { stoppedAgents } from './lib/stoppedAgents.js'
 import { AgentStopError } from './lib/stopAgentService.js'
@@ -46,8 +49,19 @@ import { LocalModels } from './lib/localModels.js'
 import { STRICT_DOWN_TYPES, encryptDownFrame, encryptDownFrameFor, encryptRpcResult } from './lib/e2ee/applicationFrames.js'
 import { CloseAgentService } from './lib/closeAgentService.js'
 import { env } from './config/env.js'
+import { REGISTRY_WRITE_DEADLINE_MS } from './lib/registryPersistence.js'
+
+// A registry write the disk stalls past its deadline fails by design (the product's 5 s bound); no case here means it
+// to. A loaded runner expired one (#5240): the deadline, and the clock a write checks it on, are held off the host's,
+// in the describes that write the registry; the others' fake timers refuse a spy on setTimeout.
+vi.mock('node:perf_hooks', async original => ({ ...await original<object>(), performance: { now: () => 0 } }))
+const deadline = await vi.hoisted(() => import('./testing/registryDeadline.js'))
+vi.mock('node:fs/promises', original => deadline.slowSyncFsPromises(original))
+const holdDeadline = () => { deadline.holdRegistryDeadline(REGISTRY_WRITE_DEADLINE_MS) }
 
 describe('safe session close RPC', () => {
+  beforeEach(holdDeadline)
+  afterEach(() => vi.restoreAllMocks())
   it('seals cleanup previews and passes the open-tab condition to Close', async () => {
     const socket = relaySocket('fixture'), frames: any[] = []
     socket.registerLocalClient('local:cleanup', { sendFrame: frame => { frames.push(frame); return true }, sendBinary: () => true })
@@ -81,17 +95,25 @@ describe('safe session close RPC', () => {
         sendBinary: () => true,
       })
     }
-    const row = registry.openPendingAgent({ engine: 'codex', runtimes: [{ backend: 'tmux', paneId: '%7302' }], cwd: '/tmp' })!
-    row.sessionId = sessionId
+    let row = (await registry.openPendingAgent({ engine: 'codex', runtimes: [{ backend: 'tmux', paneId: '%7302' }], cwd: '/tmp' }))!
+    if (sessionId) {
+      const sessions = join(env.CODEX_HOME, 'sessions')
+      mkdirSync(sessions, { recursive: true })
+      const transcriptPath = join(sessions, 'rollout-close-history.jsonl')
+      writeFileSync(transcriptPath, JSON.stringify({ type: 'session_meta', payload: { id: sessionId, cwd: '/tmp', source: 'cli' } }) + '\n')
+      const bound = await registry.register({ engine: 'codex', tmuxPane: '%7302', sessionId, transcriptPath })
+      expect(bound?.entry.agentId).toBe(row.agentId)
+      row = bound!.entry
+    }
     const checkpoint = vi.fn(async () => {})
     const stop = vi.fn(async (_agentId, options) => {
       await options.checkpoint(row, 'before')
       await options.beforeStop(row)
       expect(options.current()).toBe(true)
-      registry.removeAgent(row.agentId)
+      ;(await removeRegistryAgent(registry, row.agentId))
     })
     socket.closeAgentService = new CloseAgentService({
-      registry, activity: async () => activity, checkpoint, stop, changed: () => {},
+      registry, activity: async () => ({ activity, dialog: null }), checkpoint, stop, changed: () => {},
     })
     bindCloseRequests(socket)
     const terminals = new TerminalStreamManager({
@@ -132,7 +154,7 @@ describe('safe session close RPC', () => {
       expect(stop).toHaveBeenCalledOnce()
       expect(registry.byAgent(row.agentId)).toBeUndefined()
     } finally {
-      registry.removeAgent(row.agentId)
+      ;(await removeRegistryAgent(registry, row.agentId))
       await socket.stop()
     }
   })
@@ -183,8 +205,8 @@ describe('reviewed permanent deletion RPCs', () => {
     const { sealTerminalBinary } = await import('./lib/e2ee/terminalSeal.js')
     const raw = sealTerminalBinary(new Uint8Array(32).fill(7), 9, { kind: 1, streamId: '00112233-4455-6677-8899-aabbccddeeff', seq: 1, bytes: new TextEncoder().encode('ls\r'), compressed: false })!
     const gateway = gatewayOf(socket) as any
+    // Opened as it arrives, outside the connection's line: told at once.
     gateway.enqueueTerminalBinary('web:gone', raw)
-    await gateway.downChains.get('web:gone')
     expect(upstreamOf(socket).queue.map((item: { msg: unknown }) => item.msg)).toContainEqual({ t: 'up', targetConnId: 'web:gone', frame: { type: 'e2e_session_unknown', payload: { refused: { type: 'terminal_binary', kind: 1, n: 9 } } } })
   })
 
@@ -295,8 +317,9 @@ describe('agent_update opened: one "last used" for every app', () => {
   let frames: any[]
   let agentId = ''
 
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.restoreAllMocks()
+    holdDeadline()
     // Only the clock: the dispatch queue and vi.waitFor still run on real timers.
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(OPENED)
@@ -304,11 +327,11 @@ describe('agent_update opened: one "last used" for every app', () => {
     bindAgentUpdate(socket)
     frames = []
     socket.registerLocalClient('local:opened', { sendFrame: frame => { frames.push(frame); return true }, sendBinary: () => true })
-    agentId = registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%7301' }], cwd: '/tmp/opened' })!.agentId
+    agentId = (await registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%7301' }], cwd: '/tmp/opened' }))!.agentId
   })
 
   afterEach(async () => {
-    registry.removeAgent(agentId)
+    ;(await removeRegistryAgent(registry, agentId))
     vi.useRealTimers()
     vi.restoreAllMocks()
     await socket.stop()
@@ -342,6 +365,21 @@ describe('agent_update opened: one "last used" for every app', () => {
     expect(pushes()).toHaveLength(1)
     expect(pushes()[0].payload.agent).toEqual(reply.agent)
     expect(commander).not.toHaveBeenCalled()
+  })
+
+  it('answers and pushes the same service frame fields, including their null and omission defaults', async () => {
+    let part: Record<string, unknown> = { dsh: 'drawing', dshName: 'Drawing', viewerUrl: 'http://127.0.0.1:7000',
+      viewerName: 'Preview', verdict: null, browser: { state: 'ready' } }
+    socket.framePartsProvider = () => () => part
+    const shown = await update({ agentId, opened: true }, 'parts-on')
+    expect(shown.agent).toMatchObject(part)
+    expect(JSON.stringify(pushes()[0].payload.agent)).toBe(JSON.stringify(shown.agent))
+    part = {}
+    vi.setSystemTime(OPENED + AGENT_OPENED_THROTTLE_MS)
+    const hidden = await update({ agentId, opened: true }, 'parts-off')
+    expect(hidden.agent).toMatchObject({ dshName: null, viewerUrl: null, viewerName: null, verdict: null })
+    expect(hidden.agent).not.toHaveProperty('browser')
+    expect(JSON.stringify(pushes().at(-1).payload.agent)).toBe(JSON.stringify(hidden.agent))
   })
 
   it('answers a repeat inside the throttle with the current frame, and stamps and tells no one', async () => {
@@ -628,6 +666,14 @@ const wsMock = vi.hoisted(() => {
 })
 
 vi.mock('ws', () => ({ WebSocket: wsMock.MockWebSocket }))
+// A creation writes a durable receipt and flushes it to disk synchronously (lib/agentCreationReceipt.ts). On a busy
+// Linux runner a flush blocked for seconds and a creation case timed out at 5 s (#4363); macOS barely waits. This spec
+// checks what the socket says and counts, not durability (agentCreationReceipt.spec.ts does), so a flush returns at once.
+vi.mock('node:fs', async (real) => {
+  const fs = await real<typeof import('node:fs')>()
+  const fsyncSync = () => {}
+  return { ...fs, fsyncSync, default: { ...fs, fsyncSync } }
+})
 // Grid's set-up, which the models service asks for before a move onto a grid model: set up already here,
 // as on a machine that has used grid before. Never a real install or sign-in from a spec.
 vi.mock('./lib/gridAttach.js', async (real) => ({
@@ -670,7 +716,6 @@ function serveModels(socket: BackendSocket, over: Parameters<typeof fakeCore>[0]
     dataDir: process.env.ADAPTER_DATA_DIR,
     ...over,
     account: { privateGridName: async () => socket.gridName(), machineName: () => socket.machineName(), ...over.account },
-    clients: { gridModelsChanged: () => { void socket.pushGridModels() }, ...over.clients },
   })
   host.start('models', startModels, core, MODELS_FALLBACKS, MODELS_REQUESTS)
   socket.serviceRouter = (type, payload, asker, reply) => host.route(type, payload, asker, reply)
@@ -827,7 +872,8 @@ describe('BackendSocket outbound queue', () => {
     // … but once the handshake is abandoned, the ordinary backoff schedules a fresh attempt.
     ws1.handshakeTimeout()
     expect(socket.isConnected()).toBe(false)
-    await vi.advanceTimersByTimeAsync(1_000)
+    // The first redial lands at random between 1 and 2 s.
+    await vi.advanceTimersByTimeAsync(2_000)
     expect(wsMock.instances).toHaveLength(2)
     const ws2 = wsMock.instances[1]
     expect(ws2.options?.handshakeTimeout).toBe(15_000)
@@ -918,7 +964,10 @@ describe('BackendSocket outbound queue', () => {
       expect(statuses).toEqual([true, false])
       expect(calls).toEqual([{ force: true, failedToken: 'stale-token' }])
       expect(revoked).not.toHaveBeenCalled()
-      // And the refresh, not a backoff timer, opened the next socket — with the new token.
+      // The next socket waits out the backoff like any other drop (1–2 s for the first), then dials
+      // once, with the new token.
+      expect(wsMock.instances).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(2_000)
       expect(wsMock.instances).toHaveLength(2)
       expect(wsMock.instances[1].protocols).toEqual(['fresh-token'])
       await vi.advanceTimersByTimeAsync(60_000)
@@ -939,8 +988,8 @@ describe('BackendSocket outbound queue', () => {
       await vi.advanceTimersByTimeAsync(0)
       expect(revoked).not.toHaveBeenCalled()
       expect(wsMock.instances).toHaveLength(1)
-      await vi.advanceTimersByTimeAsync(1_000)
-      expect(wsMock.instances).toHaveLength(2) // the ordinary backoff, session intact
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(wsMock.instances).toHaveLength(2) // the ordinary backoff (1–2 s for the first), session intact
       await socket.stop()
     })
 
@@ -974,7 +1023,7 @@ describe('BackendSocket outbound queue', () => {
     ;(gatewayOf(socket) as any).sendTo('conn-1', { type: 'e2e_rekey', payload: { n: 1 } })
     expect(ws1.sent).toHaveLength(0)
 
-    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(2_000)
     const ws2 = wsMock.instances[1]
     ws2.open()
     const sent = parseSent(ws2)
@@ -1307,19 +1356,16 @@ describe('BackendSocket outbound queue', () => {
 
   it('answers usage_read with this machine\'s own readings, wrapped for the requester', async () => {
     // What goes back names what the person spends and on whose account, so it must leave encrypted.
-    // The usage service answers it (services/usage.ts), with a reader that never touches a real home,
-    // Keychain or network.
+    // The usage service answers it (services/usage.ts), with a Codex read that starts no codex.
     const socket = relaySocket('token')
+    const codex = { ok: true as const, at: 1, account: null, primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: null }, secondary: null }
     const readings = [
-      {
-        provider: 'claude' as const,
-        account: 'k1',
-        outcome: 'answered' as const,
-        httpStatus: 200,
-        body: { seven_day: { utilization: 42 } },
-      },
+      expect.objectContaining({ provider: 'claude', outcome: 'unreachable', source: 'cli' }),
+      { provider: 'codex', account: null, outcome: 'answered', httpStatus: 200, source: 'cli',
+        body: { rate_limit: { primary_window: { used_percent: 42, limit_window_seconds: 18_000, reset_at: null } } },
+        windows: [{ window: 'five_hour', usedPercent: 42, resetsAt: null, at: 1 }] },
     ]
-    serveOn(socket, (host) => host.start('usage', (core, ports) => { ports.usage = { read: async () => ({}), stop: () => {} }; return startUsage(core, { read: async () => readings }) }, fakeCore(), USAGE_FALLBACKS, USAGE_REQUESTS))
+    serveOn(socket, (host) => host.start('usage', (core, ports) => { ports.usage = { read: async () => ({}), stop: () => {} }; return startUsage(core, { codex: async () => codex, claude: async () => ({ ok: false, reason: 'unreadable' }), now: Date.now, env: async () => ({}), profiles: {} }) }, fakeCore(), USAGE_FALLBACKS, USAGE_REQUESTS))
     socket.connect()
     const ws = wsMock.instances[0]
     ws.open()
@@ -1842,6 +1888,8 @@ describe('BackendSocket outbound queue', () => {
     await socket.stop()
   })
 
+  // The probe is a service's (services/engineProbe.ts), and a request routed to a service is never waited on in line:
+  // kept awaited in the socket's own switch, it once made a Create click sit behind a sweep of login shells.
   it('does not let a slow engines_probe block agent_create on the same connection', async () => {
     const socket = relaySocket('token')
     bindLaunchRequests(socket)
@@ -1851,7 +1899,11 @@ describe('BackendSocket outbound queue', () => {
       sendBinary: () => true,
     })
     let finishProbe!: () => void
-    socket.engineProbeProvider = () => new Promise((resolve) => { finishProbe = () => resolve([]) })
+    socket.serviceRouter = (type, _payload, _asker, reply) => {
+      if (type !== 'engines_probe') return false
+      finishProbe = () => reply({ engines: [] })
+      return true
+    }
     const pending: RegisteredSession = {
       schemaVersion: 2, active: true, launch: { state: 'starting' },
       agentId: 'pending-1', sessionId: '', boundAt: null, engine: 'claude',
@@ -1874,7 +1926,7 @@ describe('BackendSocket outbound queue', () => {
     })))
     expect(frames.some((frame) => frame.type === 'engines_probe_result')).toBe(false)
     finishProbe()
-    await vi.waitFor(() => expect(frames.some((frame) => frame.type === 'engines_probe_result')).toBe(true))
+    await vi.waitFor(() => expect(frames).toContainEqual({ type: 'engines_probe_result', payload: { requestId: 'probe-1', engines: [] } }))
     await socket.unregisterLocalClient('local:create')
     await socket.stop()
   })
@@ -2058,6 +2110,31 @@ describe('BackendSocket outbound queue', () => {
     }
   })
 
+  it('tells the gateway a launch an agent started, apart from a person\'s', async () => {
+    const socket = relaySocket('token')
+    bindLaunchRequests(socket)
+    const signals: Array<Record<string, unknown>> = []
+    vi.spyOn(gatewayOf(socket), 'usageLaunch').mockImplementation((signal) => { signals.push(signal as never) })
+    socket.onCreateAgent = vi.fn(async () => ({ ok: false as const, error: 'SPAWN_FAILED' }))
+    socket.registerLocalClient('local:started-by', { sendFrame: () => true, sendBinary: () => true })
+    try {
+      const agentId = randomUUID(), personId = randomUUID(), olderId = randomUUID()
+      socket.handleLocalFrame('local:started-by', { type: 'agent_create', payload: { requestId: 'agent', creationId: agentId, engine: 'codex',
+        cwd: '/tmp/work', startedBy: 'agent', parentAgentId: 'parent-agent' } })
+      socket.handleLocalFrame('local:started-by', { type: 'agent_create', payload: { requestId: 'person', creationId: personId, engine: 'codex', cwd: '/tmp/work' } })
+      // An older client's create said Hachi asked for it (`startedByHachi`, #5466): an agent's launch as any other.
+      socket.handleLocalFrame('local:started-by', { type: 'agent_create', payload: { requestId: 'older', creationId: olderId, engine: 'claude',
+        cwd: '/tmp/work', startedBy: 'agent', startedByHachi: true } })
+      await vi.waitFor(() => expect(signals.filter(signal => signal.phase === 'start')).toHaveLength(3))
+      expect(signals).toContainEqual({ id: agentId, phase: 'start', engine: 'codex', agentStarted: true })
+      expect(signals).toContainEqual({ id: personId, phase: 'start', engine: 'codex' })
+      expect(signals).toContainEqual({ id: olderId, phase: 'start', engine: 'claude', agentStarted: true })
+    } finally {
+      await socket.unregisterLocalClient('local:started-by')
+      await socket.stop()
+    }
+  })
+
   it('tells the gateway a launch\'s engine and the agent it created, and then that agent\'s start failing', async () => {
     // A create whose engine then did not start was counted as a launch that worked: the reply had said created
     // (core/agents/newPane.ts; production counters, 2026-10-16). Only fixed names and the agent's id leave here.
@@ -2096,10 +2173,10 @@ describe('BackendSocket outbound queue', () => {
 
   it('explains invalid repository choices without echoing credentials or preparing a folder', async () => {
     const socket = relaySocket('token')
-    bindLaunchRequests(socket)
+    const prepare = vi.fn(async () => prepared('/never'))
+    bindLaunchRequests(socket, { workspaces: preparingWorkspaces(prepare) })
     const frames: Array<Record<string, unknown>> = []
     socket.registerLocalClient('local:invalid-project', { sendFrame: frame => { frames.push(frame); return true }, sendBinary: () => true })
-    const prepare = vi.spyOn(projectFolder, 'prepareProjectFolder')
     const create = vi.fn()
     socket.onCreateAgent = create
     try {
@@ -2126,11 +2203,11 @@ describe('BackendSocket outbound queue', () => {
     { projectSource: 'branch', gitSource: '/remote/repo', branchRef: 'refs/heads/feature' },
   ])('prepares $projectSource once under its creation receipt and retains its folder after a refused launch', async (project) => {
     const socket = relaySocket('token')
-    bindLaunchRequests(socket)
+    let finish!: (folder: string) => void
+    const prepare = vi.fn(() => new Promise<ReturnType<typeof prepared>>(resolve => { finish = folder => resolve(prepared(folder)) }))
+    bindLaunchRequests(socket, { workspaces: preparingWorkspaces(prepare) })
     const frames: Array<Record<string, unknown>> = []
     socket.registerLocalClient('local:project', { sendFrame: frame => { frames.push(frame); return true }, sendBinary: () => true })
-    let finish!: (folder: string) => void
-    const prepare = vi.spyOn(projectFolder, 'prepareProjectFolder').mockImplementation(() => new Promise(resolve => { finish = resolve }))
     const create = vi.fn(async () => ({ ok: false as const, error: 'TMUX_UNAVAILABLE' }))
     socket.onCreateAgent = create
     const creationId = randomUUID()
@@ -2170,17 +2247,19 @@ describe('BackendSocket outbound queue', () => {
   ])('records Claude trust for $name: $trusts', async ({ project, sourceTrusted, trusts }) => {
     // Only a folder the daemon made empty, or a worktree of a repo already trusted, is trusted for the person.
     const socket = relaySocket('token')
-    bindLaunchRequests(socket)
+    // A worktree is made where Harness makes them; the other folders' places do not matter to their trust.
+    const folder = project.projectSource === 'worktree' ? join(projectFolder.projectsRoot(), 'worktrees', 'repo', 'prepared') : '/work/prepared'
+    bindLaunchRequests(socket, { workspaces: preparingWorkspaces(async () => prepared(folder)) })
     const frames: Array<Record<string, unknown>> = []
     socket.registerLocalClient('local:trust', { sendFrame: frame => { frames.push(frame); return true }, sendBinary: () => true })
-    vi.spyOn(projectFolder, 'prepareProjectFolder').mockResolvedValue('/work/prepared')
+    vi.spyOn(projectFolder, 'prepareNewFolder').mockResolvedValue(folder)
     vi.mocked(claudeTrust.claudeTrusts).mockReturnValue(sourceTrusted)
     vi.mocked(claudeTrust.preTrustClaudeProject).mockClear()
     socket.onCreateAgent = vi.fn(async () => ({ ok: false as const, error: 'TMUX_UNAVAILABLE' }))
     try {
       socket.handleLocalFrame('local:trust', { type: 'agent_create', payload: { requestId: 'r', creationId: randomUUID(), engine: 'claude', ...project } })
       await vi.waitFor(() => expect(socket.onCreateAgent).toHaveBeenCalled())
-      if (trusts) expect(claudeTrust.preTrustClaudeProject).toHaveBeenCalledExactlyOnceWith('/work/prepared')
+      if (trusts) expect(claudeTrust.preTrustClaudeProject).toHaveBeenCalledExactlyOnceWith(folder)
       else expect(claudeTrust.preTrustClaudeProject).not.toHaveBeenCalled()
       if (project.projectSource === 'worktree') expect(claudeTrust.claudeTrusts).toHaveBeenCalledWith('/work/repo')
     } finally {
@@ -2251,13 +2330,11 @@ describe('BackendSocket outbound queue', () => {
 
   it('hands the launch the SCM record the prepared workspace reported, and none for a folder no SCM made', async () => {
     const socket = relaySocket('token')
-    bindLaunchRequests(socket)
+    const prepare = vi.fn(async () => prepared('/remote/harnesses/worktrees/repo/brave-otter', { scmLaunchRecord: { kind: 'git' } }))
+    bindLaunchRequests(socket, { workspaces: preparingWorkspaces(prepare) })
     const frames: Array<Record<string, unknown>> = []
     socket.registerLocalClient('local:scm', { sendFrame: frame => { frames.push(frame); return true }, sendBinary: () => true })
-    const prepare = vi.spyOn(projectFolder, 'prepareProjectFolder').mockImplementation(async (project, options) => {
-      if (project.source === 'worktree') options?.onPrepared?.({ cwd: '/remote/harnesses/worktrees/repo/brave-otter', scmLaunchRecord: { kind: 'git' } })
-      return project.source === 'worktree' ? '/remote/harnesses/worktrees/repo/brave-otter' : '/remote/harnesses/codex-2026-09-24-12-00'
-    })
+    const made = vi.spyOn(projectFolder, 'prepareNewFolder').mockResolvedValue('/remote/harnesses/codex-2026-09-24-12-00')
     const create = vi.fn(async (_input: Record<string, unknown>) => ({ ok: false as const, error: 'TMUX_UNAVAILABLE' }))
     socket.onCreateAgent = create
     const ask = (requestId: string, choices: Record<string, unknown>) =>
@@ -2274,7 +2351,8 @@ describe('BackendSocket outbound queue', () => {
       await vi.waitFor(() => expect(frames).toContainEqual(expect.objectContaining({ payload: expect.objectContaining({ requestId: 'cwd' }) })))
       expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: '/remote/own' }))
       expect(create.mock.lastCall?.[0]).not.toHaveProperty('scmLaunchRecord')
-      expect(prepare).toHaveBeenCalledTimes(2)
+      expect(prepare).toHaveBeenCalledTimes(1)
+      expect(made).toHaveBeenCalledTimes(1)
     } finally {
       await socket.unregisterLocalClient('local:scm')
       await socket.stop()
@@ -2437,6 +2515,10 @@ describe('BackendSocket outbound queue', () => {
     expect(handleBinary).toHaveBeenCalledWith('local:terminal', clear)
     expect(socket.sendTerminalBinaryTo('local:terminal', clear)).toBe(true)
     expect(decodeTerminalLocal(binary[0])).toEqual(clear)
+    // A frame its maker framed already (a browser stream's screen, core/browserStreams.ts) goes to a window as it is.
+    const framed = encodeTerminalLocal(clear)!
+    expect(socket.sendTerminalLocalFrameTo('local:terminal', framed)).toBe(true)
+    expect(binary[1]).toBe(framed)
 
     socket.connect()
     const ws = wsMock.instances[0]
@@ -2580,6 +2662,105 @@ describe('BackendSocket outbound queue', () => {
     await socket.stop()
   })
 
+  it('re-announces to an app that joins: once per web session, never for a device, and a failing replay costs only itself', async () => {
+    const socket = relaySocket('token')
+    const joined = vi.fn()
+    socket.fromGateway.client('r0', { role: 'web', label: null, identity: 'PUB', direct: false })
+    socket.onRemoteAppJoined = joined
+    socket.fromGateway.client('d1', { role: 'device', label: null, identity: 'DEV', direct: false })
+    expect(joined).not.toHaveBeenCalled()
+    socket.fromGateway.client('r1', { role: 'web', label: null, identity: 'PUB', direct: false })
+    // The same session said again (a label it was paired under, learned later) is not a second arrival.
+    socket.fromGateway.client('r1', { role: 'web', label: 'Phone', identity: 'PUB', direct: false })
+    expect(joined).toHaveBeenCalledExactlyOnceWith('r1')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    socket.onRemoteAppJoined = () => { throw new Error('replay broke') }
+    socket.fromGateway.client('r2', { role: 'web', label: null, identity: 'PUB2', direct: false })
+    socket.onRemoteAppJoined = () => { throw 'not an error' }
+    socket.fromGateway.client('r3', { role: 'web', label: null, identity: 'PUB3', direct: false })
+    expect(warn.mock.calls.map(([line]) => line)).toEqual([
+      '[backend] re-announcing to a remote app failed: Error',
+      '[backend] re-announcing to a remote app failed: string',
+    ])
+    expect(socket.remoteClient('r2')?.role).toBe('web')
+    expect(socket.remoteClient('r3')?.role).toBe('web')
+    warn.mockRestore()
+    await socket.stop()
+  })
+
+  it('sends a frame for the apps away from this desk to the relay alone: never a window here, nothing while serving this computer only', async () => {
+    const socket = relaySocket('token')
+    const broadcast = vi.spyOn(gatewayOf(socket), 'broadcast')
+    const frames: Record<string, unknown>[] = []
+    socket.registerLocalClient('local:window', { sendFrame: (frame) => { frames.push(frame); return true }, sendBinary: () => true })
+    const asked = { type: 'commander_question', agentId: 'a1', dbSessionId: 's1', payload: { requestId: 'q1', questions: [] } }
+    socket.sendRemote(asked)
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith(asked, undefined)
+    expect(frames.filter((frame) => frame.type === 'commander_question')).toEqual([])
+    // Said in the frame log like any frame for the web audience, when it is on.
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const wasOn = env.LOG_FRAMES
+    env.LOG_FRAMES = true
+    try { socket.sendRemote(asked) } finally { env.LOG_FRAMES = wasOn }
+    expect(log.mock.calls.map(([line]) => line)).toContain('[frame] → web commander_question · requestId=q1')
+    log.mockRestore()
+    broadcast.mockClear()
+    socket.serveThisComputerOnly()
+    socket.sendRemote(asked)
+    expect(broadcast).not.toHaveBeenCalled()
+    await socket.unregisterLocalClient('local:window')
+    await socket.stop()
+  })
+
+  // A question re-announced to an app that joins goes to it alone (#5300), and only if it may read it: the owner's
+  // apps read every harness's, a guest only its own harnesses' (gateway.ts `broadcast`, as for the whole relay).
+  it('sends a frame for one app away from this desk to that app alone, and to a guest only of its own harnesses', async () => {
+    const socket = relaySocket('token')
+    const broadcast = vi.spyOn(gatewayOf(socket), 'broadcast')
+    socket.agentGuest = (agentId) => (agentId === 'kims' ? 'kim@acme.io' : null)
+    socket.fromGateway.client('owner', { role: 'web', label: null, identity: 'PUB', direct: false, accountOwner: true })
+    socket.fromGateway.client('kim', { role: 'web', label: null, identity: 'KIM', direct: false, guest: 'kim@acme.io' })
+    const open = { type: 'commander_questions_open', payload: { requestIds: ['q1'] } }
+    const owners = { type: 'commander_question', agentId: 'mine', dbSessionId: 's1', payload: { requestId: 'q1' } }
+    const kims = { type: 'commander_question', agentId: 'kims', dbSessionId: 's2', payload: { requestId: 'q2' } }
+    for (const frame of [open, owners, kims]) {
+      socket.sendRemote(frame, 'owner')
+      socket.sendRemote(frame, 'kim')
+      socket.sendRemote(frame, 'gone')
+    }
+    expect(broadcast.mock.calls).toEqual([
+      [open, undefined, 'owner'], [owners, undefined, 'owner'], [kims, 'kim@acme.io', 'owner'], [kims, 'kim@acme.io', 'kim'],
+    ])
+    await socket.stop()
+  })
+
+  it('sends apps away from this desk a slim transcript event, and the windows here the whole one', async () => {
+    const socket = relaySocket('token')
+    const broadcast = vi.spyOn(gatewayOf(socket), 'broadcast')
+    const frames: Record<string, unknown>[] = []
+    socket.registerLocalClient('local:window', { sendFrame: (frame) => { frames.push(frame); return true }, sendBinary: () => true })
+    const ended = { type: 'tool_end', agentId: 'a1', dbSessionId: 's1', payload: { id: 'u1', tool: 'Bash', output: 'the whole output',
+      isError: false, summary: 'ok', agentId: 'a1', sessionId: 's1' } }
+    const whole = structuredClone(ended)
+    socket.send(ended)
+    expect(frames.filter((frame) => frame.type === 'tool_end')).toEqual([whole])
+    expect(broadcast).toHaveBeenCalledExactlyOnceWith({ ...ended, payload: { id: 'u1', tool: 'Bash', isError: false, agentId: 'a1', sessionId: 's1' } }, undefined)
+    await socket.unregisterLocalClient('local:window')
+    await socket.stop()
+  })
+
+  it('says whether an app away from this desk holds a session: a web one, never a device', async () => {
+    const socket = relaySocket('token')
+    expect(socket.hasRemoteApp()).toBe(false)
+    socket.fromGateway.client('d1', { role: 'device', label: null, identity: 'DEV', direct: false })
+    expect(socket.hasRemoteApp()).toBe(false)
+    socket.fromGateway.client('r1', { role: 'web', label: null, identity: 'PUB', direct: false })
+    expect(socket.hasRemoteApp()).toBe(true)
+    socket.fromGateway.client('r1', null)
+    expect(socket.hasRemoteApp()).toBe(false)
+    await socket.stop()
+  })
+
   it('drops the device E2EE session when OUR backend link dies, not just when the backend says so', async () => {
     vi.useFakeTimers()
     const socket = relaySocket('token')
@@ -2675,6 +2856,27 @@ describe('desk_changed relay', () => {
     await socket.stop()
   })
 
+  // The Swarm was deleted on 2026-11-14. A backend from before still pushes what its Swarms changed and what waits for
+  // their hosts: none of it is anyone's here, neither the windows' nor a service's.
+  it('passes an older backend\'s Swarm pushes to nobody', async () => {
+    const socket = relaySocket('token')
+    const heard: unknown[] = []
+    const frames: Array<Record<string, unknown>> = []
+    socket.onAccountNotice = (notice) => { heard.push(notice) }
+    socket.registerLocalClient('local:window', { sendFrame: (frame) => { frames.push(frame); return true }, sendBinary: () => true })
+    socket.connect()
+    const ws = wsMock.instances[0]
+    ws.open()
+    const pushes = ['swarm_changed', 'swarm_host_changed', 'super_tab_deliveries', '__deliveries_lease', '__terminal_waiting']
+    for (const type of pushes) ws.message({ t: 'down', connId: '', frame: { type, payload: { tabId: 'tab-1', agentId: 'agent-1', lastChangedAt: 5, parts: ['main'] } } })
+    ws.message({ t: 'down', connId: '', frame: { type: 'desk_changed', payload: { revision: 3 } } })
+    await vi.waitFor(() => expect(frames).toContainEqual({ type: 'desk_changed', payload: { revision: 3 } }))
+    expect(frames.filter((f) => pushes.includes(f.type as string))).toEqual([])
+    expect(heard.filter((notice) => pushes.includes((notice as { type: string }).type))).toEqual([])
+    await socket.unregisterLocalClient('local:window')
+    await socket.stop()
+  })
+
   it('hands the backend\'s zoo_changed to the window as its own frame, and only the backend\'s', async () => {
     const socket = relaySocket('token')
     const frames: Array<Record<string, unknown>> = []
@@ -2743,7 +2945,7 @@ describe('agent_fork RPC', () => {
           type: 'agent_fork_result', payload: expect.objectContaining({ requestId, creationId, state: 'created', level: 'handoff', agent: expect.objectContaining({ id: FORK.agentId }) }),
         })))
       }
-      expect(fork).toHaveBeenCalledWith({ agentId: 'agent-1', name: 'Separate idea', prompt: '  preserve\n  indentation  ' })
+      expect(fork).toHaveBeenCalledWith({ agentId: 'agent-1', name: 'Separate idea', prompt: '  preserve\n  indentation  ', creationId })
       ask('agent_create_status', 'recovered')
       await vi.waitFor(() => expect(frames).toContainEqual(expect.objectContaining({
         type: 'agent_create_status_result', payload: expect.objectContaining({ requestId: 'recovered', state: 'created', level: 'handoff' }),
@@ -2917,6 +3119,19 @@ describe('agent_restart RPC', () => {
       requestId: 'stale-stop', error: 'SESSION_CHANGED', detail: 'This conversation changed. Refresh and review it before stopping.',
     } }))
     expect(stop).not.toHaveBeenCalled()
+    await socket.unregisterLocalClient('local:restart'); await socket.stop()
+  })
+
+  it.each([false, true])('counts which check refused a resume\'s preparation (receipt: %s)', async withReceipt => {
+    const { socket } = localSocket()
+    const counted: string[] = []
+    vi.spyOn(gatewayOf(socket), 'usageCounter').mockImplementation(metric => { counted.push(metric) })
+    bindLaunchRequests(socket, { resume: vi.fn(async () => ({ ok: false as const, error: 'RESUME_PREPARATION_FAILED', reason: 'changed_during', detail: 'PRIVATE' })) })
+    socket.handleLocalFrame('local:restart', { type: 'agent_resume', payload: { requestId: 'prepare', agentId: 'agent-1',
+      ...(withReceipt ? { creationId: `resume-${randomUUID()}` } : {}) } })
+    await vi.waitFor(() => expect(counted).toContain('request_app_resume_preparation_changed_during'))
+    expect(counted).toContain('request_app_resume_reason_preparation_failed')
+    expect(JSON.stringify(counted)).not.toContain('PRIVATE')
     await socket.unregisterLocalClient('local:restart'); await socket.stop()
   })
 
@@ -3198,6 +3413,17 @@ describe('agent_retarget clearGrid', () => {
     expect(reply?.payload?.error).toBe('INVALID_GRID')
     expect(seen).toHaveLength(0)
   })
+
+  // A fresh move served only a retired model switch (#3901): an older caller's `fresh` is taken and goes nowhere.
+  it('moves a request that still says fresh home as any other', async () => {
+    const { seen } = await retarget({ requestId: 'r', agentId: 'a1', clearGrid: true, fresh: true })
+    expect(seen).toEqual([{ agentId: 'a1', grid: null }])
+  })
+
+  it('moves a request that still says fresh onto a grid as any other', async () => {
+    const { seen } = await retarget({ requestId: 'r', agentId: 'a1', grid: WIRE_GRID, fresh: true })
+    expect(seen).toEqual([{ agentId: 'a1', grid: expect.objectContaining({ networkId: 'grid-abc' }) }])
+  })
 })
 
 /**
@@ -3329,7 +3555,7 @@ describe('agent_create with a prompt, a name and a named agent', () => {
 
   it('refuses a prompt for an engine with no documented mechanism, naming the engine', async () => {
     const { seen, reply } = await create({ engine: 'cursor', prompt: 'Start a local model on this machine' })
-    expect(reply).toMatchObject({ error: 'PROMPT_UNSUPPORTED', detail: expect.stringContaining('cursor') })
+    expect(reply).toMatchObject({ error: 'PROMPT_UNSUPPORTED', detail: expect.stringContaining('Cursor cannot start with a first message') })
     expect(seen).toHaveLength(0)
   })
 
@@ -3420,7 +3646,7 @@ describe('a move onto a grid model asks models where it goes', () => {
   function daemon(moveTarget: ModelsPort['moveTarget'] | null, apiTarget: ModelsPort['apiTarget'] = () => Promise.reject(new Error('no APIs'))) {
     const socket = relaySocket('token')
     const moved = vi.fn()
-    if (moveTarget) socket.models = () => ({ annotation: () => null, lists: () => Promise.reject(new Error('no lists')), moveTarget, moved, apiTarget })
+    if (moveTarget) socket.models = () => ({ annotation: () => null, moveTarget, moved, apiTarget })
     const retargeted = vi.fn(async (_request: { agentId: string; grid: unknown }) => ({ ok: true as const }))
     socket.onRetargetAgent = retargeted
     const frames: Array<Record<string, unknown>> = []
@@ -3449,6 +3675,15 @@ describe('a move onto a grid model asks models where it goes', () => {
     // The account's own grid when the picker names none.
     await d.ask('agent_retarget', { agentId: 'a1', gridModel: 'Own-Model' })
     expect(moveTarget).toHaveBeenLastCalledWith({ gridName: null, model: 'Own-Model' })
+    await d.done()
+  })
+
+  it('moves onto a grid model or an API model with no fresh conversation, whatever the request says', async () => {
+    const d = daemon(vi.fn(async () => ({ target: TARGET })), vi.fn(async () => ({ target: API, apiBase: API.baseUrl })))
+    expect(await d.ask('agent_retarget', { agentId: 'a1', gridModel: 'Shared-Model', gridName: 'team-grid-0000aaaa', fresh: true })).toMatchObject({ retargeted: true })
+    expect(d.retargeted).toHaveBeenLastCalledWith({ agentId: 'a1', grid: TARGET })
+    expect(await d.ask('agent_retarget', { agentId: 'a1', apiConnection: 'router', apiModel: 'vendor/model-a', fresh: true })).toMatchObject({ retargeted: true })
+    expect(d.retargeted).toHaveBeenLastCalledWith({ agentId: 'a1', grid: API })
     await d.done()
   })
 
@@ -3508,32 +3743,7 @@ describe('a move onto a grid model asks models where it goes', () => {
   })
 })
 
-describe('the models lists pushed to the windows', () => {
-  it('pushes each window the list in the form it asked for, as models built it; nothing while models is off or failing', async () => {
-    const socket = relaySocket('token')
-    const rows: Array<Record<string, unknown>> = []
-    const plain: Array<Record<string, unknown>> = []
-    socket.registerLocalClient('local:rows', { sendFrame: (frame) => { rows.push(frame); return true }, sendBinary: () => true })
-    socket.registerLocalClient('local:plain', { sendFrame: (frame) => { plain.push(frame); return true }, sendBinary: () => true })
-    // A window that draws row state says so when it asks for the list.
-    socket.handleLocalFrame('local:rows', { type: 'grid_models_list', payload: { requestId: 'r1', rowState: true } })
-    await vi.waitFor(() => expect(rows.some((frame) => frame.type === 'grid_models_list_result')).toBe(true))
-    rows.length = 0
-    plain.length = 0
-
-    await socket.pushGridModels()
-    socket.models = () => ({ ...MODELS_OFF, lists: async () => ({ plain: { form: 'plain' }, rowState: { form: 'rows' } }) })
-    await socket.pushGridModels()
-    expect(rows).toEqual([{ type: 'grid_models_changed', payload: { form: 'rows' } }])
-    expect(plain).toEqual([{ type: 'grid_models_changed', payload: { form: 'plain' } }])
-    socket.models = () => MODELS_OFF
-    await socket.pushGridModels()
-    expect(rows).toHaveLength(1)
-    await socket.unregisterLocalClient('local:rows')
-    await socket.unregisterLocalClient('local:plain')
-    await socket.stop()
-  })
-
+describe('the agents\' frames and the grid commands\' handshake', () => {
   it('carries models\' note on the grid an agent is on in every frame it builds, and none while models is off', async () => {
     const socket = relaySocket('token')
     const grid = { baseUrl: 'https://fixture.invalid/g/n1/relay/v1', model: 'm' }
@@ -3542,6 +3752,40 @@ describe('the models lists pushed to the windows', () => {
     socket.models = () => ({ ...MODELS_OFF, annotation: () => ({ state: 'asleep' as const }) })
     expect((await socket.toProject(agent)).grid).toEqual({ ...grid, state: 'asleep' })
     expect((await socket.toStoppedProject(agent)).grid).toEqual({ ...grid, state: 'asleep' })
+    await socket.stop()
+  })
+
+  // `agents_list`, the launch replies and the updates build frames here; only pushed frames carried it (E2E 2026-11-10).
+  it('carries the engine\'s own workspace in every frame it builds', async () => {
+    const socket = relaySocket('token')
+    const agent = { agentId: 'a-ws', sessionId: 'agent:main:plain', engine: 'openclaw', cwd: '/tmp', runtimes: [], registeredAt: 1, active: true } as unknown as RegisteredSession
+    expect((await socket.toProject(agent)).workspace).toBeUndefined()
+    socket.workspaceProvider = (s) => (s.sessionId === 'agent:main:plain' ? '/root/.openclaw/workspace' : null)
+    expect((await socket.toProject(agent)).workspace).toBe('/root/.openclaw/workspace')
+    await socket.stop()
+  })
+
+  it('publishStoppedAgent names the shell on the devices\' agent_deleted only when given one (#5545)', async () => {
+    const socket = relaySocket('token')
+    const commander = vi.spyOn(socket, 'sendCommander')
+    const agent = { agentId: 'a-stop', sessionId: 's-stop', engine: 'claude', cwd: '/tmp', runtimes: [], registeredAt: 1, active: true } as unknown as RegisteredSession
+    await socket.publishStoppedAgent(agent, 'shell-1')
+    await socket.publishStoppedAgent(agent)
+    // Strict: a key present with no value is not "no field".
+    expect(commander.mock.calls.map(([frame]) => frame)).toStrictEqual([
+      { type: 'agent_deleted', payload: { agentId: 'a-stop', stoppedIn: 'shell-1' } },
+      { type: 'agent_deleted', payload: { agentId: 'a-stop' } },
+    ])
+    await socket.stop()
+  })
+
+  // `harness show/ps/wait/watch` read agents_list, whose frames are built here: they say starting as pushed ones do.
+  it('says an agent is starting in every frame it builds, from the core', async () => {
+    const socket = relaySocket('token')
+    const agent = { agentId: 'a-start', sessionId: 's-start', engine: 'claude', cwd: '/tmp', runtimes: [], registeredAt: 1, active: true } as unknown as RegisteredSession
+    expect((await socket.toProject(agent)).starting).toBe(false)
+    socket.startingProvider = (s) => s.agentId === 'a-start'
+    expect((await socket.toProject(agent)).starting).toBe(true)
     await socket.stop()
   })
 
@@ -3571,9 +3815,9 @@ describe('the connect burst with no network', () => {
     // "offline" the whole time.
     const socket = relaySocket('token')
     bindAgentList(socket)
-    // A grid name that never comes, as a grid read that never lands; and a vendor that never answers, asked
+    // A grid name that never comes, as a grid read that never lands; and a Codex that never answers, asked
     // of the usage service beside models.
-    serveModels(socket, { account: { privateGridName: () => new Promise<null>(() => {}) } }).start('usage', (core, ports) => { ports.usage = { read: async () => ({}), stop: () => {} }; return startUsage(core, { read: () => new Promise(() => {}) }) }, fakeCore(), USAGE_FALLBACKS, USAGE_REQUESTS)
+    serveModels(socket, { account: { privateGridName: () => new Promise<null>(() => {}) } }).start('usage', (core, ports) => { ports.usage = { read: async () => ({}), stop: () => {} }; return startUsage(core, { codex: () => new Promise(() => {}), claude: async () => ({ ok: false, reason: 'unreadable' }), now: Date.now, env: async () => ({}), profiles: {} }) }, fakeCore(), USAGE_FALLBACKS, USAGE_REQUESTS)
     const frames: Array<Record<string, unknown>> = []
     socket.registerLocalClient('local:burst', { sendFrame: (frame) => { frames.push(frame); return true }, sendBinary: () => true })
 
@@ -3818,6 +4062,42 @@ describe('agent_recent replies', () => {
 })
 
 describe('request sources', () => {
+  it.each(['phone', 'Desktop'] as const)('%s: names a project preparation refusal for a Claude or Codex creation', async surface => {
+    const socket = relaySocket('token')
+    // The real creation handler translates workspaces' refusal into a durable receipt.
+    bindLaunchRequests(socket, { workspaces: preparingWorkspaces(async () => ({ ok: false, error: 'WORKTREE_FAILED', detail: 'PRIVATE_CANARY' })) })
+    socket.connect()
+    const ws = wsMock.instances.at(-1)!
+    ws.open()
+    const counters: string[] = [], signals: unknown[] = []
+    vi.spyOn(gatewayOf(socket), 'usageCounter').mockImplementation(metric => { counters.push(metric) })
+    vi.spyOn(gatewayOf(socket), 'usageLaunch').mockImplementation(signal => { signals.push(signal) })
+    socket.onCreateAgent = vi.fn()
+    socket.registerLocalClient('local:creation-report', { sendFrame: () => true, sendBinary: () => true })
+    vi.spyOn(gatewayOf(socket).e2ee, 'hasSession').mockReturnValue(true)
+    vi.spyOn(gatewayOf(socket).e2ee, 'sessionRole').mockReturnValue('web')
+    try {
+      for (const engine of ['claude', 'codex']) {
+        const creationId = randomUUID()
+        const frame = { type: 'agent_create', payload: { creationId, requestId: creationId, engine,
+          projectSource: 'worktree', gitSource: '/PRIVATE_FOLDER', ...(surface === 'phone' ? { usageSurface: 'phone' } : {}) } }
+        if (surface === 'phone') {
+          vi.spyOn(gatewayOf(socket).e2ee, 'unwrapDown').mockReturnValue(frame)
+          ws.message({ t: 'down', connId: 'phone-creation-report', frame: { type: 'agent_create', payload: { __e2e: { v: 1, k: 's', n: 1, ct: 'ciphertext' } } } })
+        } else socket.handleLocalFrame('local:creation-report', frame)
+        await vi.waitFor(() => expect(signals).toContainEqual({ id: creationId, phase: 'failed', failure: 'other', code: 'worktree_failed' }))
+      }
+      expect(counters.filter(name => name === 'create_error_code_worktree_failed')).toHaveLength(2)
+      expect(counters.filter(name => name === `request_${surface === 'phone' ? 'phone' : 'app'}_create_failed`)).toHaveLength(2)
+      expect(socket.onCreateAgent).not.toHaveBeenCalled()
+      expect(JSON.stringify([counters, signals])).not.toContain('PRIVATE')
+    } finally {
+      await socket.unregisterLocalClient('local:creation-report')
+      await socket.stop()
+      vi.restoreAllMocks()
+    }
+  })
+
   // The counter a request starts with, for a remote `web` client: the phone only by its own word.
   async function startedFor(payload: Record<string, unknown>) {
     const socket = relaySocket('token')
@@ -3895,6 +4175,36 @@ describe('machines_changed relay', () => {
     expect(frames.filter((f) => f.type === 'machines_changed')).toHaveLength(1)
     await socket.unregisterLocalClient('local:machines')
     await socket.stop()
+  })
+
+  it('hands a shares notice on at a random moment within 10 s, and a burst of them once', async () => {
+    // Prod 2026-10-28: one invitation told every computer of its recipient at once, and each window read the shares list
+    // in the same second; across many agents those reads came in waves that held the backend at its pod limit.
+    vi.useFakeTimers()
+    vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    const socket = relaySocket('token')
+    const frames: Array<Record<string, unknown>> = []
+    socket.registerLocalClient('local:machines', { sendFrame: (frame) => { frames.push(frame); return true }, sendBinary: () => true })
+    socket.connect()
+    const ws = wsMock.instances[0]
+    ws.open()
+    const shares = () => frames.filter((f) => f.type === 'machines_changed')
+    for (let i = 0; i < 3; i++) ws.message({ t: 'down', connId: '', frame: { type: 'machines_changed', payload: { reason: 'harness_shares' } } })
+    await vi.advanceTimersByTimeAsync(4_900)
+    expect(shares()).toEqual([])
+    await vi.advanceTimersByTimeAsync(200)
+    expect(shares()).toEqual([{ type: 'machines_changed', payload: { reason: 'harness_shares' } }])
+    // A notice after that one was handed on is handed on again: its read must come after the change it tells.
+    ws.message({ t: 'down', connId: '', frame: { type: 'machines_changed', payload: { reason: 'harness_shares' } } })
+    await vi.advanceTimersByTimeAsync(5_100)
+    expect(shares()).toHaveLength(2)
+    // Another reason is not held back.
+    ws.message({ t: 'down', connId: '', frame: { type: 'machines_changed', payload: { reason: 'renamed' } } })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(shares()).toHaveLength(3)
+    await socket.unregisterLocalClient('local:machines')
+    await socket.stop()
+    vi.useRealTimers()
   })
 
   it('relays a reason it can show and nothing else from the payload', async () => {
@@ -4119,6 +4429,54 @@ describe('relay down-frames are default-deny: sealed, or the backend\'s own', ()
     expect(core.terminals.open).not.toHaveBeenCalled()
   })
 
+  // Launch flags run as the owner: only the owner's own app may send them (core/agents/launches.ts decides from this).
+  it.each(['agent_restart', 'agent_resume'])('tells the launch provider whether a %s came from the owner\'s own app, never a device or an agent\'s own CLI', async type => {
+    const { socket, dispatch } = harness()
+    const provider = vi.fn(async (_type: string, _payload: Record<string, unknown>, reply: (result: Record<string, unknown>) => void, _asker: { ownerApp: boolean }) => reply({}))
+    socket.restartProvider = provider
+    const role = vi.spyOn(gatewayOf(socket).e2ee, 'sessionRole')
+    role.mockReturnValue('web')
+    await dispatch(sealedDown(socket, 'web-1', type, { requestId: 'r', agentId: 'a1', launchArgs: '--chrome' }).frame, 'web-1')
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(1))
+    expect(provider.mock.calls[0]![3]).toEqual({ ownerApp: true })
+    role.mockReturnValue('device')
+    await dispatch(sealedDown(socket, 'device-1', type, { requestId: 'r', agentId: 'a1', launchArgs: '--chrome' }).frame, 'device-1')
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(2))
+    const sink = { sendFrame: () => true, sendBinary: () => true }
+    expect(socket.registerLocalClient('local:app', sink)).toBe(true)
+    expect(socket.registerLocalClient('local:tool', sink, { tool: true })).toBe(true)
+    socket.handleLocalFrame('local:app', { type, payload: { requestId: 'r', agentId: 'a1' } })
+    socket.handleLocalFrame('local:tool', { type, payload: { requestId: 'r', agentId: 'a1' } })
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(4))
+    expect(provider.mock.calls.slice(1).map(call => call[3])).toEqual([{ ownerApp: false }, { ownerApp: true }, { ownerApp: false }])
+    await socket.unregisterLocalClient('local:app')
+    await socket.unregisterLocalClient('local:tool')
+  })
+
+  // A Codex home's settings run commands as the owner: only the owner's own app may name one this machine does not list.
+  it('tells the create provider whether an agent_create came from the owner\'s own app, never a device or an agent\'s own CLI', async () => {
+    const { socket, dispatch } = harness()
+    const provider = vi.fn(async (_payload: Record<string, unknown>, _asker: { ownerApp: boolean }, reply: (result: Record<string, unknown>) => void) => reply({}))
+    socket.createProvider = provider
+    const role = vi.spyOn(gatewayOf(socket).e2ee, 'sessionRole')
+    const create = { requestId: 'r', engine: 'codex', codexHome: '/homes/other', ownerApp: true }
+    role.mockReturnValue('web')
+    await dispatch(sealedDown(socket, 'web-1', 'agent_create', create).frame, 'web-1')
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(1))
+    role.mockReturnValue('device')
+    await dispatch(sealedDown(socket, 'device-1', 'agent_create', create).frame, 'device-1')
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(2))
+    const sink = { sendFrame: () => true, sendBinary: () => true }
+    expect(socket.registerLocalClient('local:app', sink)).toBe(true)
+    expect(socket.registerLocalClient('local:tool', sink, { tool: true })).toBe(true)
+    socket.handleLocalFrame('local:app', { type: 'agent_create', payload: create })
+    socket.handleLocalFrame('local:tool', { type: 'agent_create', payload: create })
+    await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(4))
+    expect(provider.mock.calls.map(([, asker]) => asker.ownerApp)).toEqual([true, false, true, false])
+    await socket.unregisterLocalClient('local:app')
+    await socket.unregisterLocalClient('local:tool')
+  })
+
   it('hands a sealed dsh_install from a paired client to the service that answers it', async () => {
     const { socket, dispatch } = harness()
     const serviceRouter = vi.fn(() => true)
@@ -4200,9 +4558,9 @@ describe('relay down-frames are default-deny: sealed, or the backend\'s own', ()
     socket.registerLocalClient('local:app', { sendFrame: () => true, sendBinary: () => true })
     await dispatch({ type: 'message', payload: { content: 'hi', agentId: 'a1' } }, 'local:app', 'local')
     // With what became of it, for its measurement.
-    expect(onMessage).toHaveBeenCalledWith('a1', 'hi', undefined, expect.any(Function))
+    expect(onMessage).toHaveBeenCalledWith('a1', 'hi', expect.any(Function), undefined)
     await dispatch({ type: 'message', payload: { content: 'task in A', agentId: 'a1', tabId: 'swarm-a' } }, 'local:app', 'local')
-    expect(onMessage).toHaveBeenLastCalledWith('a1', 'task in A', undefined, expect.any(Function))
+    expect(onMessage).toHaveBeenLastCalledWith('a1', 'task in A', expect.any(Function), undefined)
   })
 })
 
@@ -4234,7 +4592,7 @@ describe('opening the app', () => {
     const socket = new BackendSocket('fixture')
     const counted: string[] = []
     socket.useGateway({ holdRequests: () => {}, serveThisComputerOnly: () => {}, localClients: () => {}, windowOpened: () => {},
-      usageCounter: (metric: string) => { counted.push(metric) } } as never)
+      usage: (event: UsageEvent) => countUsage(event, (metric) => { counted.push(metric) }, () => {}) } as never)
     const sink = { sendFrame: () => true, sendBinary: () => true }
     socket.registerLocalClient('local:tui', sink, { surface: 'tui' })
     socket.registerLocalClient('local:app', sink)
@@ -4252,5 +4610,23 @@ describe('opening the app', () => {
     await socket.unregisterLocalClient('local:tui')
     socket.observeProduct('local:tui', flow)
     expect(counted).toHaveLength(4)
+  })
+})
+
+// The question watcher reads again for each window that attaches (core/main.ts): once a connection, never for a tool.
+describe('a window on this computer attaching', () => {
+  it('is told the core once per connection, as a window and not a tool, and its going once', async () => {
+    const socket = relaySocket('fixture')
+    const told = vi.fn()
+    socket.onLocalClient = told
+    const sink = { sendFrame: () => true, sendBinary: () => true }
+    socket.registerLocalClient('local:window', sink)
+    socket.registerLocalClient('local:window', sink)
+    socket.registerLocalClient('local:tool', sink, { tool: true })
+    socket.registerLocalClient('local:tui', sink, { surface: 'tui' })
+    expect(told.mock.calls).toEqual([['local:window', true], ['local:tui', true]])
+    for (const connId of ['local:window', 'local:tool', 'local:tui']) await socket.unregisterLocalClient(connId)
+    expect(told.mock.calls.slice(2)).toEqual([['local:window', false], ['local:tui', false]])
+    await socket.stop()
   })
 })

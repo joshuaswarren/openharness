@@ -18,6 +18,8 @@ import { WebSocket } from 'ws'
 import type { GatewayEvents, TabRelay } from '../core/api.js'
 import { SHARED_TAB_FRAME_MAX } from '../lib/e2ee/tabSession.js'
 import { BACKEND_IDLE_DEADLINE_MS, watchSocketLiveness, type LivenessWatch } from '../lib/wsLiveness.js'
+import { declaredClientQuery } from '../lib/declaredClient.js'
+import { errorKind } from '../lib/log.js'
 
 /** The relay closes a socket that sends a frame bigger than this (agentMessagesWs.ts `MAX_FRAME`): refused here first. */
 export const TAB_RELAY_MAX_FRAME = SHARED_TAB_FRAME_MAX
@@ -78,7 +80,6 @@ interface TabSocket {
 
 type Payload = Record<string, unknown>
 const isRecord = (value: unknown): value is Payload => !!value && typeof value === 'object' && !Array.isArray(value)
-const why = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 export class TabRelaySockets implements TabRelay {
   private readonly sockets = new Map<string, TabSocket>()
@@ -135,18 +136,18 @@ export class TabRelaySockets implements TabRelay {
     try {
       token = await this.deps.accessToken()
     } catch (error) {
-      this.retry(sharedTabId, entry, `no token (${why(error)})`)
+      this.retry(sharedTabId, entry, `no token (${errorKind(error)})`)
       return
     }
     if (entry.closed) return
     const { base, environment } = this.deps
     const url = `${base.replace(/\/$/, '')}/api/agent-messages-ws?share=${encodeURIComponent(sharedTabId)}`
-      + `&machine=${encodeURIComponent(this.deps.machineId())}&autonomousEnv=${encodeURIComponent(environment)}`
+      + `&machine=${encodeURIComponent(this.deps.machineId())}&autonomousEnv=${encodeURIComponent(environment)}&${declaredClientQuery('relay')}`
     let ws: WebSocket
     try {
       ws = new WebSocket(url, [token], { handshakeTimeout: HANDSHAKE_TIMEOUT_MS, maxPayload: MAX_PAYLOAD })
     } catch (error) {
-      this.retry(sharedTabId, entry, `could not dial (${why(error)})`)
+      this.retry(sharedTabId, entry, `could not dial (${errorKind(error)})`)
       return
     }
     entry.ws = ws
@@ -164,7 +165,7 @@ export class TabRelaySockets implements TabRelay {
     // Every error ends in a close, which is where it is handled.
     ws.on('error', () => {})
     // One socket a tab at a time: the next is dialled only after this one's close.
-    ws.on('close', (code, reason) => {
+    ws.on('close', (code) => {
       entry.ws = null
       entry.ready = false
       entry.heartbeat?.stop()
@@ -175,7 +176,8 @@ export class TabRelaySockets implements TabRelay {
         entry.closed = true
         this.settle(entry, false)
         console.log(`[shared-tabs] ${short} closed ${code} — not dialling again`)
-        this.deps.emit({ sharedTabId, closed: { code, reason: reason.toString() } })
+        // The code alone: the relay's words are not handed on, and sharedTabs.ts reads only the code (#5366).
+        this.deps.emit({ sharedTabId, closed: { code, reason: '' } })
         return
       }
       if (refused === 401) {

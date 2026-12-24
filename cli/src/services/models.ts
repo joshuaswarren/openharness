@@ -13,13 +13,15 @@ import { modelsAssignments } from './modelsAssignments.js'
  */
 import { join } from 'node:path'
 import { baseNode } from '../harnessd/baseNode.js'
-import type { CoreApi, CorePorts, ModelsPort, ServiceRequest, ServiceRequests } from '../core/api.js'
+import type { AgentView, CoreApi, CorePorts, ModelsPort, ServiceRequest, ServiceRequests } from '../core/api.js'
 import { MODEL_MANAGER_ID } from '../dsh/builtinIds.js'
 import { installedDsh } from '../dsh/installed.js'
 import { ApiConnections, apiConnectionsRequest } from '../lib/apiConnections.js'
 import { apiModelsRequest, apiTargetAnswer, refreshApiFor, rememberSavedApis } from '../lib/apiModels.js'
 import { appEngineOps, scanAppModels } from '../lib/appModels.js'
-import { linkCodexProfile, listCodexProfiles } from '../lib/codexProfiles.js'
+import { listClaudeCommands } from '../engines/claude/lists.js'
+import { CODEX_COMMANDS } from '../engines/codex/commandList.js'
+import { listOpencodeCommands } from '../engines/opencode/commandList.js'
 import { createGridAccess, gridNamesLocal, reconcileGridAttach } from '../lib/gridAttach.js'
 import { deriveHarnessGridName, resetGridDeriveMemo, signedInGridEmail } from '../lib/gridDerive.js'
 import { ensureHarnessGrid } from '../lib/gridEnsure.js'
@@ -36,6 +38,7 @@ import {
 import { gridModelsPayload } from '../lib/gridModelsPayload.js'
 import { resolveGridTarget } from '../lib/gridTarget.js'
 import { LocalModels } from '../lib/localModels.js'
+import { errorKind } from '../lib/log.js'
 import { nvidiaComputeApps } from '../lib/gpuProcesses.js'
 import type { NewAgentModel } from '../lib/newAgentModel.js'
 import type { RuntimeModelOption } from '../lib/runtimeProfile.js'
@@ -61,8 +64,9 @@ export function startModels(core: CoreApi, ports: CorePorts): ServiceRequests {
   // installed the first time a grid feature is used (`ensure`, below). Not awaited, and asynchronous
   // throughout (`runtimeInstall.ts`): every grid call resolves the binary afresh (`gridBinaryPath`), so
   // whatever lands is picked up as it lands. It keeps following it while this runs: a pin moved after
-  // the start reaches it within ten minutes rather than at the next restart (`startGridPinRecheck`).
-  const followGridPin = (): Promise<unknown> => managedGridPath()
+  // the start reaches it within ten minutes rather than at the next restart (`startGridPinRecheck`). Windows has no
+  // managed grid: there the grid installed already follows the pin (`lib/gridWindowsPin.ts`).
+  const followGridPin = (): Promise<unknown> => managedGridPath() || (process.platform === 'win32' && gridAvailable())
     ? ensureManagedGrid((m) => console.log(`[grid-runtime] ${m}`))
     : Promise.resolve(null)
   void followGridPin()
@@ -83,7 +87,7 @@ export function startModels(core: CoreApi, ports: CorePorts): ServiceRequests {
         await ensureManagedGrid((m) => console.log(`[grid-runtime] ${m}`))
         if (gridAvailable()) return
         const installed = await ensureGridInstalled()
-        if (installed.status !== 'present') gridLog(installed.message)
+        if (installed.status !== 'present') gridLog(`grid install: ${installed.status} · its message ${Buffer.byteLength(installed.message)} B`)
       },
       gridAvailable: () => gridAvailable(),
       // The backend mints and remembers the name, through the core, which holds the sign-in.
@@ -119,12 +123,12 @@ export function startModels(core: CoreApi, ports: CorePorts): ServiceRequests {
 
   // An agent's frame says what its grid's picture says (`grid.state`, and a `grid.note` when its model
   // will not answer). The picture changes on reads nobody waited for, so the frames of the agents whose
-  // annotation moved are pushed again — only those, and only when it moved — and the windows are pushed
-  // the list. In a process of its own the core reads the notes from what it is told
-  // (services/modelsProcess.ts) and the core API there has no agents to push: the core does that itself.
+  // annotation moved are pushed again — only those, and only when it moved. The windows are told nothing:
+  // a window learns of a change on its next ask. In a process of its own the core reads the notes from
+  // what it is told (services/modelsProcess.ts) and the core API there has no agents to push: the core
+  // does that itself.
   const announcedGrid = new Map<string, string>()
   onGridModelsChanged(() => {
-    core.clients.gridModelsChanged()
     const onGrid = core.agents.advertised().filter((s) => s.grid)
     const present = new Set(onGrid.map((s) => s.agentId))
     for (const agentId of [...announcedGrid.keys()]) if (!present.has(agentId)) announcedGrid.delete(agentId)
@@ -161,14 +165,6 @@ export function startModels(core: CoreApi, ports: CorePorts): ServiceRequests {
     gridLaunch: async (request) => answerGridLaunch(request, refreshApiFor(savedApis)),
     apiTarget: (request) => apiTargetAnswer(savedApis, request.connectionId, request.model),
     privateGridName,
-    // `grid_models_changed` to the windows: the same payload `grid_models_list` answers, built from the
-    // pictures as they stand — no read is started to build it, so a push never causes one. Each window
-    // gets it in the form it asked for (`gridModelsPayload`).
-    lists: async () => {
-      const gridName = await privateGridName()
-      const grids = await listAllGridModels(gridName, { refresh: false })
-      return { plain: gridModelsPayload(gridName, grids, false), rowState: gridModelsPayload(gridName, grids, true) }
-    },
     // Which of the owner's other computers have been reading offline — a label on the models only they
     // serve on a sleeping grid, never a removal (grid-reads-without-waking issue 03).
     machines: (body, computerId) => observeMachineList(body, computerId),
@@ -238,13 +234,13 @@ type LocalModelRequest = 'grid_fleet_models_list' | 'grid_fleet_model_download' 
 function modelsRequests(core: CoreApi, grid: GridSetUp, privateGridName: () => Promise<string | null>): ServiceRequests {
   // The Model Manager reads the grid it runs on through the same credential-less reader as every picker
   // (never `grid engines`, which carries the grid credential and so wakes a sleeping grid on every tick),
-  // and a start or stop it finishes makes every list read again — pushed to the window when it changes.
+  // and a start or stop it finishes makes every list read again on its next ask.
   const localModels = new LocalModels({
     stateDir: join(core.dataDir, 'local-models'),
     machineName: () => core.account.machineName(),
     inventory: gridInventory,
     servingNodes: gridServingNodes,
-    onChanged: () => { forgetGridModels(); core.clients.gridModelsChanged() },
+    onChanged: () => forgetGridModels(),
     // Models Ollama, LM Studio and llama.cpp downloaded here, found by the Model Manager's own scan (the
     // bundled harness), so the picker and that harness agree on what is here and what starts it.
     appModels: () => scanAppModels({ node: baseNode(process.execPath), packageDir: installedDsh(MODEL_MANAGER_ID)?.realDir ?? null, env: process.env }),
@@ -271,7 +267,6 @@ function modelsRequests(core: CoreApi, grid: GridSetUp, privateGridName: () => P
       if (list) {
         const snapshot = await localModels.list(gridName, payload.refresh === true || setup)
         const needed = !grid.setUp()
-        if (setup && !unready) core.clients.gridModelsChanged()
         return { ...snapshot, ...(needed ? { gridSetupNeeded: true } : {}), ...(unready ? { gridSetupError: unready } : {}) }
       }
       if (unready) return { error: unready }
@@ -303,11 +298,11 @@ function modelsRequests(core: CoreApi, grid: GridSetUp, privateGridName: () => P
       // on every connect) would spawn another `grid ls` for the same answer. Later askers share the one
       // in flight; each grid's reads are single-flight in `gridModels.ts`.
       //
-      // `rowState: true` — a window that draws row state gets offline labels as `unavailable` (and the
-      // socket pushes it the list's changes in that form); `wake: [name]` — a person pressed "Show
-      // models" / "Wake now", and the answer (with those sections "waking") comes back at once while the
-      // wake runs behind it (grid-reads-without-waking issue 03). A wake never joins a listing already
-      // out: that one was built before the wake began, and would not say "waking".
+      // `rowState: true` — a window that draws row state gets offline labels as `unavailable`;
+      // `wake: [name]` — a person pressed "Show models" / "Wake now", and the answer (with those sections
+      // "waking") comes back at once while the wake runs behind it (grid-reads-without-waking issue 03).
+      // A wake never joins a listing already out: that one was built before the wake began, and would not
+      // say "waking".
       const rowState = payload.rowState === true
       const wake = Array.isArray(payload.wake)
         ? payload.wake.filter((name): name is string => typeof name === 'string' && !!name.trim()).map((name) => name.trim()).slice(0, MAX_WAKES_PER_ASK)
@@ -335,7 +330,12 @@ function modelsRequests(core: CoreApi, grid: GridSetUp, privateGridName: () => P
     models_list: async (payload) => {
       const sessionId = typeof payload.agentId === 'string' && payload.agentId ? payload.agentId : undefined
       try {
+        // The phone's `/` list: the commands the agent's engine itself offers, asked of the engine here, in this process.
+        if (payload.commands === true) return { commands: await agentCommands(core, sessionId) }
         const models = await core.agents.runtimeModels(sessionId)
+        // The phone's model sheet: one row per model with its name, the engine's line under it and its efforts,
+        // instead of every model-and-effort pair — the same 16 KiB cap, and the rows a person reads.
+        if (payload.catalog === true) return { catalog: runtimeModelCatalog(models, sessionId) }
         return {
           // The device derives labels from the opaque runtime-v1 id. Omitting the duplicate
           // displayName keeps the encrypted picker response below its 16 KiB decrypt cap.
@@ -345,7 +345,7 @@ function modelsRequests(core: CoreApi, grid: GridSetUp, privateGridName: () => P
         }
       } catch (error) {
         // Logged and answered as the socket did while this was a case of its own.
-        console.error('[backend] dispatch models_list failed:', error)
+        console.error('[backend] dispatch models_list failed:', errorKind(error))
         return { error: 'INTERNAL' }
       }
     },
@@ -389,9 +389,9 @@ function gridCommands(): ServiceRequests {
 }
 
 /**
- * What an agent can be launched on besides a model: the saved APIs and the Codex profiles, moved out of the
- * socket's switch (docs/design/2026-10-06-core-boundary-next.md, step 4). Its own function so the socket's
- * specs can serve it alone behind the gates.
+ * What an agent can be launched on besides a model: the saved APIs, moved out of the socket's switch
+ * (docs/design/2026-10-06-core-boundary-next.md, step 4). The folders linked by hand are the accounts service's
+ * (accounts/profileLists.ts, #5896). Its own function so the socket's specs can serve it alone behind the gates.
  */
 export function launchTargetRequests(core: CoreApi): ServiceRequests {
   // The saved APIs, a file in the data folder (lib/apiConnections.ts): read afresh on every request.
@@ -399,33 +399,12 @@ export function launchTargetRequests(core: CoreApi): ServiceRequests {
   return {
     // The APIs saved on this machine (lib/apiConnections.ts): list, save and remove one, and one API's
     // models. Their keys stay here, so only the owner manages them: this machine's app, or its paired one.
-    api_connections: internalOnThrow('api_connections', (payload, asker) => {
+    api_connections: internalOnThrow('api_connections', async (payload, asker) => {
       if (!asker.owner) return { error: 'OWNER_REQUIRED' }
       if (payload.action === 'models') return apiModelsRequest(apiConnections, payload)
       const reply = apiConnectionsRequest(apiConnections, payload)
       if (payload.action === 'save') rememberSavedApis(apiConnections)
       return reply
-    }),
-
-    // Which CODEX_HOME folders THIS machine can offer — answered here, on the machine in question, for
-    // the same reason `engines_probe` is: a Codex profile is a folder on disk, and a folder on a Mac means
-    // nothing on the Docker rig it was asked about instead.
-    codex_profiles_list: internalOnThrow('codex_profiles_list', (payload) => {
-      const observed = Array.isArray(payload.observedPaths)
-        ? payload.observedPaths.filter((p): p is string => typeof p === 'string')
-        : []
-      try {
-        return { profiles: listCodexProfiles(observed) }
-      } catch {
-        return { error: 'CODEX_PROFILES_FAILED' }
-      }
-    }),
-
-    codex_profile_link: internalOnThrow('codex_profile_link', (payload) => {
-      const path = typeof payload.path === 'string' ? payload.path : ''
-      const result = linkCodexProfile(path)
-      if ('error' in result) return { error: result.error }
-      return { profile: result }
     }),
   }
 }
@@ -436,6 +415,76 @@ export function launchTargetRequests(core: CoreApi): ServiceRequests {
  * unbounded and still gets everything.
  */
 const DEVICE_PICKER_MAX_MODELS = 24
+
+/** One model an agent's engine offers, for a sheet that lists models and sets effort apart. */
+export interface RuntimeCatalogRow {
+  /** What the runtime-v1 id carries: an alias (`opus`) or a model id (`claude-fable-5-1`). */
+  model: string
+  name: string
+  description?: string
+  /** The efforts it takes, `auto` first when it has one; empty for a model that takes none. */
+  efforts: string[]
+}
+
+/** One `/` command an agent's engine offers: what follows the `/`, its line, and the argument it takes. */
+export interface AgentCommandRow { name: string; description: string; argumentHint: string }
+
+/** The most bytes the commands take in one answer, kept under the 16 KiB a sealed answer may carry. */
+const COMMANDS_MAX_BYTES = 12_000
+
+/** Each engine that lists its own `/` commands, and how. */
+const COMMAND_LISTS: Record<string, (agent: AgentView) => Promise<AgentCommandRow[] | null>> = {
+  claude: listClaudeCommands,
+  codex: async () => [...CODEX_COMMANDS],
+  opencode: listOpencodeCommands,
+}
+
+/**
+ * [agentId]'s `/` commands, in the engine's own order: Claude Code's (engines/claude/lists.ts) and OpenCode's
+ * (engines/opencode/commandList.ts). Any other engine, an agent that is gone or an engine that could not be asked has
+ * none, and the phone shows no list. Rows past [COMMANDS_MAX_BYTES] are left out: a skill-heavy setup lists more than a
+ * phone reads anyway.
+ */
+export async function agentCommands(core: CoreApi, agentId: string | undefined): Promise<AgentCommandRow[]> {
+  const agent = agentId ? core.agents.resolve(agentId) : undefined
+  const list = agent && Object.hasOwn(COMMAND_LISTS, agent.engine) ? COMMAND_LISTS[agent.engine] : undefined
+  if (!agent || !list) return []
+  const rows: AgentCommandRow[] = []
+  let bytes = 0
+  for (const command of await list(agent) ?? []) {
+    bytes += Buffer.byteLength(JSON.stringify(command))
+    if (bytes > COMMANDS_MAX_BYTES) break
+    rows.push(command)
+  }
+  return rows
+}
+
+/** The most models one answer carries: a picker is read by a person, and the answer is sealed under a 16 KiB cap. */
+const CATALOG_MAX_MODELS = 40
+
+/**
+ * [agentId]'s choices folded by model, in the engine's own order. Its name is the option's label before ` / `, the
+ * effort after it being the option's own; a model listed only with `auto` takes no effort the person can set.
+ */
+export function runtimeModelCatalog(models: RuntimeModelOption[], agentId: string | undefined): RuntimeCatalogRow[] {
+  const rows = new Map<string, RuntimeCatalogRow>()
+  for (const option of models) {
+    const profile = parseRuntimeProfile(option.id)
+    if (!profile || (agentId && profile.sessionId !== agentId)) continue
+    let row = rows.get(profile.model)
+    if (!row) {
+      if (rows.size >= CATALOG_MAX_MODELS) continue
+      const name = option.displayName.split(' / ', 1)[0]!.trim() || profile.model
+      row = { model: profile.model, name, ...(option.description ? { description: option.description } : {}), efforts: [] }
+      rows.set(profile.model, row)
+    }
+    if (!row.efforts.includes(profile.effort)) row.efforts.push(profile.effort)
+  }
+  for (const row of rows.values()) {
+    if (row.efforts.length === 1 && row.efforts[0] === 'auto') row.efforts = []
+  }
+  return [...rows.values()]
+}
 
 export function compactRuntimePickerModels(
   models: RuntimeModelOption[],

@@ -16,11 +16,11 @@ it.runIf(Boolean(process.env.OPENCODE_COST_ROOT))('samples the same cold daemon 
     return { cpuMs: cpu.split(':').reverse().reduce((sum, value, i) => sum + Number(value) * 60 ** i, 0) * 1000, rssMiB: Number(rss) / 1024 }
   }
   for (const which of ['baseline', 'candidate', 'candidate', 'baseline']) {
-    const d = await IsolatedDaemon.create({ scriptPath: join(root, which, 'cli.js'), env: { HARNESS_CONNECTIONS_PORT: '0' } })
+    const d = await IsolatedDaemon.create({ scriptPath: join(root, which, 'cli.js') })
     let client: LocalClient | undefined
     try {
       if (process.env.OPENCODE_COST_NATIVE_HOOKS === '1') {
-        const home = join(d.root, 'native')
+        const home = join(d.env.HOME!, 'native')
         Object.assign(d.env, {
           HOOK_INSTALL_ENGINES: 'claude,codex,cursor,opencode,kilo,pi,amp,hermes,devin,commandcode,grok,agy,copilot',
           CURSOR_CONFIG_DIR: join(home, 'cursor'), CURSOR_DATA_DIR: join(home, 'cursor-data'),
@@ -33,7 +33,7 @@ it.runIf(Boolean(process.env.OPENCODE_COST_ROOT))('samples the same cold daemon 
         mkdirSync(d.env.HERMES_HOME!, { recursive: true }); writeFileSync(join(d.env.HERMES_HOME!, 'config.yaml'), 'model: fixture\n')
       }
       const bin = join(d.root, 'bin', 'opencode'); d.env.OPENCODE_PATH = bin
-      d.env.OPENCODE_PLUGIN_DIR = join(d.root, 'opencode', 'plugin')
+      d.env.OPENCODE_PLUGIN_DIR = join(d.env.HOME!, 'opencode', 'plugin')
       writeFileSync(bin, `#!${process.execPath}
 if (process.argv.includes('--version')) { console.log('opencode v2.0.18'); process.exit(0) }
 if (process.argv.includes('--help')) { console.log('--auto'); process.exit(0) }
@@ -48,7 +48,7 @@ console.log('┃'); setInterval(() => {}, 1000);
         const cwd = join(d.projectsDir, String(i)); mkdirSync(cwd)
         const before = sample(d.corePid()!), start = performance.now()
         const result = await client.request('agent_create', { engine: 'opencode', cwd }, 30000)
-        expect(result.error, `${which}: ${JSON.stringify(result)}\n${d.output}`).toBeUndefined()
+        expect(result.error, `${which}: ${JSON.stringify(result)}\n${d.log()}`).toBeUndefined()
         const after = sample(d.corePid()!)
         launches.push({ phase: i ? 'warm' : 'cold', requestMs: performance.now() - start, coreCpuMs: after.cpuMs - before.cpuMs, rssMiB: after.rssMiB })
       }

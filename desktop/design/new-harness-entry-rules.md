@@ -14,14 +14,14 @@ Agent, Computer, and Repo selectors sit above the message. The local computer is
 **This Mac** on macOS and **This Computer** on Linux; remote computers retain their
 names. Model, Approvals, applicable Account, Worktree, and Branch remain visible
 below the message. Worktree and Branch stay on one line, without explanatory text
-underneath. **From main** identifies the base of a new worktree branch; a tooltip
+underneath. **From \<branch\>**, usually **From main**, identifies the base of a new worktree branch; a tooltip
 explains the operation. Existing branches and worktrees retain their branch name.
 
 The model control retains the provider/subscription picker and shared models.
 Per-agent model selection stays in the agent's own UI. Model, Approvals, Account,
 Worktree, and Branch remain on one row; narrow windows scroll horizontally
-instead of wrapping settings onto another line. Named accounts are currently
-Codex-only; an unnamed account reads **Default account**. Fresh forms and recovered
+instead of wrapping settings onto another line. Account is Codex-only and lists
+**System default** first, then each added account by its name. Fresh forms and recovered
 launches focus the prompt. Terminal, which takes no task, focuses New Harness. In the message,
 Enter submits and Shift-Enter inserts a newline, respecting composition and the
 active keymap. Tab/Shift-Tab traverse the visible controls. Arrow keys navigate
@@ -46,6 +46,10 @@ their prompts. Escape retraces child steps. The computer remains visible in its 
 path available in the Repo tooltip.
 
 Opening, searching, and cancelling never send input to an existing harness.
+
+A task with files waits until the harness can take input. After a Codex startup
+update, the launcher gets two minutes to reopen the prompt. If Codex still
+cannot take input, the desktop asks the person to restart Codex and try again.
 
 | Entry | Initial values | Destination after a successful start |
 | --- | --- | --- |
@@ -102,8 +106,8 @@ confirmation dialog is shown. Failed saves do not start a replacement; uncertain
 creation replies retain one receipt for retry.
 
 Explicit entry choices and pending receipts win over remembered defaults. A
-remembered agent, package, project, or profile that is unavailable requires an
-explicit replacement. A package requested explicitly keeps its identity. Packages
+remembered agent, package, or project, or a recovered launch's account, that is
+unavailable requires an explicit replacement. A package requested explicitly keeps its identity. Packages
 offered by the machine can install when started; the dialog narrates installation and
 failure details. Another agent or project machine clears that narration.
 Machine changes re-evaluate compatibility and never silently substitute at
@@ -111,8 +115,8 @@ launch. The installed package's compatibility takes precedence over a newer
 catalog listing.
 
 The existing local state store remembers one global **last successful launch**:
-agent and specialized harness, model route, approvals, and account/profile.
-A profile path is only reusable on its original machine. Worktree is a global
+agent and specialized harness, model route, and approvals. The account is never
+remembered: each form starts on the one new agents use. Worktree is a global
 choice from the last successful Git launch; plain folders leave that choice alone.
 Choosing options, cancelling, or a failed start never changes these defaults.
 A confirmed start saves them even when creation has already replaced the form.
@@ -142,7 +146,7 @@ Machine identifies where the agent, project and tools run. The model can be
 served from a different machine. Changing Machine or Agent preserves an explicit
 model, refreshes availability, and blocks Start with an explanation if the new
 combination is unavailable. It never substitutes a subscription. Refresh models
-updates the choices; Manage Models opens the existing Models panel for lifecycle
+updates the choices; Your models opens the existing Models panel for lifecycle
 management and preserves the launch draft. Choosing Terminal clears model routing;
 its Model row is omitted.
 
@@ -159,8 +163,12 @@ Git projects enable Branch and Worktree. Worktree defaults to **Yes** until a
 successful Git launch remembers another global choice.
 The checkbox supports pointer and keyboard activation through the form's active
 keymap. Its label and branch icon remain together as the form narrows.
-An empty repository explains that a commit is required for a worktree and asks
-for a choice. Folders without Git keep both rows disabled. Discovery runs on the selected machine
+A repository with no commit yet — or a folder inside one, as `git init` in the
+home folder makes `~/Downloads` — starts in the folder itself, as Claude Code's
+app does: Branch and Worktree are hidden (the row form says "No commits yet"),
+nothing blocks Start, and the remembered Worktree choice is left for the next
+repository (`hasNoCommits`).
+Folders without Git keep both rows disabled. Discovery runs on the selected machine
 without fetching, switching branches, or creating a worktree. A failed
 discovery offers Retry and blocks starting until the result is known.
 
@@ -182,10 +190,11 @@ person browses or types stays itself: the harness works in it on its current
 branch, and Worktree is off and unavailable ("Already a worktree"). Worktrees
 Start made are never offered as recent projects.
 
-**Branch** starts on `main` for a fresh desktop form. With Worktree on, local
-`main` or `origin/main` can supply the base. With Worktree off, it must be a local
-branch; a remote-only `main` requires an explicit local branch choice. Missing `main` requires
-an explicit branch choice; a failed worktree creation never silently turns
+**Branch** starts on the project's default branch (`origin/HEAD`) for a fresh desktop
+form; then `main`, for a project that names none; then the branch it is on. With
+Worktree on, a local or remote default can supply the base. With Worktree off, it must
+be a local branch; a remote-only default requires an explicit local branch choice. None
+of these requires an explicit branch choice; a failed worktree creation never silently turns
 Worktree off. Branch does not follow the pane New Harness was opened from:
 New Harness is new work, and another agent's branch is one pick away. The start
 action reads **New Harness**, whatever the rows say.
@@ -282,6 +291,45 @@ name or machine, offers nothing. A clone whose destination is already a
 checkout of the same repository (its `origin`, however git spells it) starts in
 that checkout instead of cloning; anything else there is still refused.
 
+## Pasting a path or a GitHub link
+
+The project search reads what was typed
+(docs/plans/2026-10-30-new-harness-paste-path-or-repository.md). A path, or a
+GitHub link (`github.com/…` or `git@<host>:…`), gets one action row above the
+doors, highlighted, so Enter does it. Anything else, a bare `owner/repo`
+included, filters the recent projects as before.
+
+- A path naming a folder: **Open \<path\>**. Otherwise **Browse \<folder\>/**,
+  which moves to the Open Folder prompt with the typed text. A half-typed path
+  that a recent project matches shows no Browse row: the project keeps the
+  highlight.
+- A repository link: **Clone owner/repo**, the same row the GitHub prompt shows.
+  Its detail names the SSH alias it goes through, and, on another computer,
+  that it uses that computer's GitHub access. A GitHub link that is no
+  repository is a disabled **Not a repository link**. On this computer, an
+  alias whose `ssh -G` host is not github.com is a disabled **\<alias\> isn't a
+  GitHub host**. Another computer's daemon checks its own aliases at launch.
+- A terminal takes no project, so it clones nothing: a link shows a disabled **A terminal
+  can't clone**, and changing to Terminal with a clone chosen asks for a folder or an agent.
+- Start closes New Harness at once, and the clone pane shows the clone
+  (desktop-design-system.md, Clone pane). Every machine clones its own, this
+  computer included. A checkout of that repository already in the projects
+  folder (`~/harnesses`, or `~/projects` on Harness OS, under any spelling of its
+  name) is used, not cloned. Before it clones, the machine probes each way in
+  (`git ls-remote`, 15 s each): the other transport after a refusal, then up to
+  three `~/.ssh/config` aliases leading to github.com. It moves on after a
+  refusal or a host key ssh will not trust, never after a network failure or a
+  timeout, and clones once, by the first way that answers. Through an alias, the
+  workspace says **Cloned via \<alias\>** once. Refused everywhere: **No access to
+  owner/repo on \<computer\>** in the pane, with Retry and Choose folder. When an
+  untrusted host key was among the failures, the line names the key and
+  `ssh -T git@github.com` instead: GitHub was not asked, and that key may have
+  changed.
+- A remote path ending in a hidden folder is asked about by its own path, because
+  its parent's listing leaves it out; there it shows **Open**.
+- An alias `ssh -G` cannot read stays offered, and its launch says so; only an
+  answered host other than github.com is refused in the row.
+
 ## Regression coverage
 
 `tool/check_new_harness_coverage.mjs` requires 100% executable-line coverage of
@@ -293,7 +341,7 @@ coverage gate; branch coverage and the native fixtures provide additional eviden
 not a guarantee about every possible external machine or agent failure.
 
 - `test/new_harness_controller_edges_test.dart`: late discovery, unavailable
-  main, conflicting worktrees, profile validation/link errors, stale choices,
+  main, conflicting worktrees, account validation/link errors, stale choices,
   generated-name collisions, bounded folder caches, and lost creation receipts.
 - `test/new_harness_scenarios_test.dart`: keyboard and pointer parity, Unicode
   editing and composition, unavailable replacements, long errors, small windows,
@@ -326,10 +374,10 @@ not a guarantee about every possible external machine or agent failure.
 - `test/generated_project_launch_test.dart` and
   `test/new_harness_project_context_test.dart`: generated versus edited names,
   collisions, delayed replies, and machine-specific project choices.
-- `test/project_exists_test.dart` and `test/repository_clone_test.dart`: an
-  explicit name's existing folder offered and used only when chosen, on this
-  computer and another machine, and a clone reusing a checkout of the same
-  repository. `cli/src/lib/projectFolder.spec.ts` covers the daemon's side.
+- `test/project_exists_test.dart`: an explicit name's existing folder offered
+  and used only when chosen, on this computer and another machine.
+  `cli/src/lib/projectFolder.spec.ts` covers the daemon's side, a clone reusing
+  a checkout of the same repository included.
 - `integration_test/native_workspace_e2e_test.dart`: native onboarding,
   Cmd-T/Cmd-Shift-P creation, edited defaults, Store product switching for Open/Try,
   the Models menu, and terminal input immediately after starting without a

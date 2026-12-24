@@ -8,13 +8,15 @@ import 'agent_notice.dart';
 
 /// One notice about one agent, as the OS draws it: the agent's name, the
 /// machine it runs on, and the news — what the turn said, or what it is asking
-/// — the three lines of the dial's drawer row.
+/// — the three lines of the dial's drawer row. [quiet] posts it with no sound,
+/// no vibration and no banner ([AgentNotice.quiet]).
 typedef AgentNoticeMessage = ({
   AgentRef agent,
   NoticeKind kind,
   String title,
   String machine,
   String body,
+  bool quiet,
 });
 
 /// The OS notification centre, as far as the phone uses it.
@@ -43,7 +45,11 @@ abstract interface class SystemNotices {
 
   /// News about the ACCOUNT rather than an agent: a device joined it. [key] names the notice, so the
   /// same news posted twice replaces itself. Tapping it opens that device's page ([key] is its key).
-  Future<void> showAccountNotice({required String key, required String title, required String body});
+  Future<void> showAccountNotice({
+    required String key,
+    required String title,
+    required String body,
+  });
 }
 
 /// Nothing leaves the process. What a test notifier is given.
@@ -64,7 +70,11 @@ class SilentSystemNotices implements SystemNotices {
   Future<void> cancel(AgentRef agent) async {}
 
   @override
-  Future<void> showAccountNotice({required String key, required String title, required String body}) async {}
+  Future<void> showAccountNotice({
+    required String key,
+    required String title,
+    required String body,
+  }) async {}
 }
 
 /// Whether the OS lets this app post notices right now — Settings ▸ Notifications reads it. Null
@@ -80,12 +90,11 @@ Future<bool?> noticesEnabled(SystemNotices notices) =>
 /// What the phone's notices are about, in the words Settings ▸ Notifications and Focus's tips use —
 /// one source, so the two never promise different things.
 ///
-/// ⚠️ **Not "when a harness needs you"** (2026-10-14). That notice ([NoticeKind.question]) is fed
-/// by `commander_question`, which the daemon sends only to the dial and to its own computer
-/// (`cli/src/core/questions.ts`: `sendCommander`, `sendLocal`) — never to a phone over the relay.
-/// What does reach one is a turn's end and a device joining the account. Say questions again here
-/// once that frame is carried to phones.
-const noticesWhen = 'a harness finishes, or a new device joins your account';
+/// "Needs you" since 2026-10-21: `commander_question` ([NoticeKind.question]) reaches a phone over the
+/// relay (`cli/src/core/questions.ts` `sendRemote`). From 2026-10-14 until then the daemon sent it only
+/// to the dial and its own computer, and this did not promise it.
+const noticesWhen =
+    'a harness finishes or needs you, or a new device joins your account';
 
 /// What a device notice's payload starts with; the device's key follows. An agent notice's payload
 /// is `machine\nagent`, so the two never read as each other.
@@ -115,7 +124,7 @@ class LocalSystemNotices implements SystemNotices {
     NoticeKind.done: (
       id: 'agent-done',
       name: 'Agent finished',
-      description: 'An agent finished its turn while Harness was away.',
+      description: 'An agent finished its turn while Tim was away.',
     ),
     NoticeKind.question: (
       id: 'agent-question',
@@ -136,7 +145,7 @@ class LocalSystemNotices implements SystemNotices {
   Future<void> _start() async {
     await _plugin.initialize(
       settings: const InitializationSettings(
-        android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+        android: AndroidInitializationSettings('@drawable/ic_stat_tim'),
         // Asked for explicitly in [requestPermission], never as a side effect
         // of the first notice.
         iOS: DarwinInitializationSettings(
@@ -173,7 +182,7 @@ class LocalSystemNotices implements SystemNotices {
           .resolvePlatformSpecificImplementation<
             IOSFlutterLocalNotificationsPlugin
           >()
-          ?.requestPermissions(alert: true, sound: true);
+          ?.requestPermissions(alert: true, sound: true, badge: true);
       final android = await _plugin
           .resolvePlatformSpecificImplementation<
             AndroidFlutterLocalNotificationsPlugin
@@ -228,10 +237,19 @@ class LocalSystemNotices implements SystemNotices {
             importance: Importance.high,
             priority: Priority.high,
             subText: message.machine,
+            // A quiet notice replaces or joins the list without a sound, a
+            // vibration or a heads-up, whatever its channel says.
+            silent: message.quiet,
           ),
           iOS: DarwinNotificationDetails(
             subtitle: message.machine,
             threadIdentifier: channel.id,
+            // Unset is the plugin's default, sound and banner. Without a sound
+            // here iOS plays none in the background either; passive neither
+            // lights the screen nor shows a banner, only the list.
+            presentSound: message.quiet ? false : null,
+            presentBanner: message.quiet ? false : null,
+            interruptionLevel: message.quiet ? InterruptionLevel.passive : null,
           ),
         ),
       );
@@ -241,7 +259,11 @@ class LocalSystemNotices implements SystemNotices {
   }
 
   @override
-  Future<void> showAccountNotice({required String key, required String title, required String body}) async {
+  Future<void> showAccountNotice({
+    required String key,
+    required String title,
+    required String body,
+  }) async {
     try {
       await _init();
       await _plugin.show(

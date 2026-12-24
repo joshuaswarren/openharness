@@ -41,7 +41,7 @@ class KeyboardLesson {
     'swarm.new' => '[work]  [new tab]\nFind a harness, or create one',
     'agent.open' => '# Projects\nChoose a project to see its harnesses.',
     'agent.add' => '[harness 1] │ [harness 2]\nBoth harnesses share this tab.',
-    'agent.new' => 'Codex · This Mac · payments\nHarness anything (optional)\nNew harness is selected. Return starts with these settings; Tab reaches each control. Model, approvals, and Codex profile are below the message.',
+    'agent.new' => 'Codex · This Mac · payments\nHarness anything (optional)\nNew harness is selected. Return starts with these settings; Tab reaches each control. Model, approvals, and account are below the message.',
     'pane.zoom' => '[harness 2 — full workspace]\nPress the same key to restore the other panes.',
     'pane.close' => '[harness 1]\nClosing the last view saves idle work to disk. Working sessions ask when to stop.',
     'swarm.close' => '[previous tab]\nIdle sessions are saved and closed. Working sessions ask when to stop.',
@@ -513,9 +513,9 @@ class _KeyboardPracticeState extends State<KeyboardPractice> {
   InputDecoration _fieldDecoration(String hint, {bool search = false}) =>
       InputDecoration(
         hintText: hint,
-        hintStyle: DesktopChrome.control(color: DesktopChrome.muted),
+        hintStyle: DesktopChrome.control(color: DesktopChrome.hint),
         prefixIcon: search
-            ? Icon(AppIcons.search, size: 18, color: DesktopChrome.muted)
+            ? Icon(AppIcons.search, size: 18, color: DesktopChrome.hint)
             : null,
         filled: true,
         fillColor: DesktopChrome.field,
@@ -535,7 +535,7 @@ class _KeyboardPracticeState extends State<KeyboardPractice> {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(DesktopChrome.controlRadius),
-          borderSide: BorderSide(color: DesktopChrome.accent, width: 1.5),
+          borderSide: BorderSide(color: DesktopChrome.rim),
         ),
       );
 

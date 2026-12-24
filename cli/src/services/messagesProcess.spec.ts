@@ -9,6 +9,8 @@ import { TabSessions } from '../gateway/tabKey.js'
 import { b64e, newIdentity } from '../lib/e2ee/core.js'
 import type { RegisteredSession } from '../lib/registry.js'
 import { parseRoster, type SignedRoster } from '../messages/roster.js'
+import { lineOf } from '../lib/knownLine.js'
+import { MESSAGE_LINES } from '../messages/messageLines.js'
 import type { AgentMessages, MessagesOptions } from '../messages/service.js'
 import { setAgentSettingsForTest, signedOutForTest, TEST_ACCOUNT } from '../testing/agentSettings.js'
 import { fakeCore } from '../testing/fakeCore.js'
@@ -187,7 +189,7 @@ describe('Agent Messages in its own process', () => {
       const theCore = fakeCore({
         dataDir: root,
         daemon: { command: 'harness', port: 1, machineId: () => TEST_ACCOUNT.machineId, autonomousEnv: 'prod' },
-        agents: { live: () => [{ ...agent('lead'), tmuxPane: '%1', active: true }], displayName: () => 'lead', terminalAvailable: () => true, dsh: () => null },
+        agents: { live: () => [{ ...agent('lead'), tmuxPane: '%1', runtimes: [{ backend: 'tmux' as const, paneId: '%1' }], active: true }], displayName: () => 'lead', terminalAvailable: () => true, dsh: () => null },
         account: { backend, identity: async () => ({ accountId: 'u-alice', email: 'alice@x.io' }), signedIn: () => true,
           tabKey: new TabSessions(() => identity, () => TEST_ACCOUNT.machineId), tabRelay: relay },
       })
@@ -215,6 +217,44 @@ describe('Agent Messages in its own process', () => {
     }
   })
 
+  it('reads the account\'s tabs again when the core hears the machine list changed, through the real link', async () => {
+    // Its timer reads only every 5 minutes (messages/directory.ts): a machine added, renamed or deleted reaches the edge host
+    // as the core's notice, which the link forwards, as it forwards the desk's.
+    const root = mkdtempSync(join(tmpdir(), 'messages-process-machines-'))
+    try {
+      setAgentSettingsForTest(root, { agentMessages: true })
+      const backend = vi.fn(async (method: string, path: string) => (method === 'GET' && path === '/api/agent-messages'
+        ? { status: 200, body: { success: true, data: { revision: 1, machines: [{ machineId: TEST_ACCOUNT.machineId, name: 'studio' }],
+          tabs: [{ id: 'app', name: 'app', panes: [{ machineId: TEST_ACCOUNT.machineId, agentId: 'lead' }] }] } } as Record<string, unknown> }
+        : { status: 404, body: {} as Record<string, unknown> }))
+      const theCore = fakeCore({
+        dataDir: root,
+        daemon: { command: 'harness', port: 1, machineId: () => TEST_ACCOUNT.machineId, autonomousEnv: 'prod' },
+        agents: { live: () => [{ ...agent('lead'), tmuxPane: '%1', runtimes: [{ backend: 'tmux' as const, paneId: '%1' }], active: true }], displayName: () => 'lead', terminalAvailable: () => true, dsh: () => null },
+        account: { backend, signedIn: () => true },
+      })
+      const { runServiceProcess } = await import('./process.js')
+      const process = runMessagesService({ dataDir: root, socketPath: '/s', machineId: 'm', token: 't' })
+      const options = vi.mocked(runServiceProcess).mock.calls.at(-1)![0]
+      const link = createMessagesLink({ core: theCore, notify: (frame) => { options.onEvent!(frame.payload); return true } })
+      options.onConnected!({ query: async (query, payload) => link.answer(query, payload ?? {}) })
+      await flush()
+      const reads = () => backend.mock.calls.filter(([method, path]) => method === 'GET' && path === '/api/agent-messages').length
+      const first = reads()
+      expect(first).toBeGreaterThan(0)
+      link.notice({ type: 'machines_changed', reason: 'renamed' })
+      await flush()
+      expect(reads()).toBe(first + 1)
+      link.notice({ type: 'connectors_changed', revision: 1 })
+      await flush()
+      expect(reads()).toBe(first + 1)
+      process.stop()
+    } finally {
+      signedOutForTest()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it('under a core from before shared tabs, every share action says to restart on the new version, and send in its own tab still works', async () => {
     // Version skew (plan Task D3, case 1): the edge host is this build's, the core is not, which a master that cannot
     // re-execute leaves running (e2e/messagesSkew.e2e.ts). That core answers as core/messagesLink.ts did before shared
@@ -227,7 +267,7 @@ describe('Agent Messages in its own process', () => {
         ? ok({ revision: 1, machines: [{ machineId: TEST_ACCOUNT.machineId, name: 'studio' }],
           tabs: [{ id: 'app', name: 'app', panes: ['lead', 'api'].map((agentId) => ({ machineId: TEST_ACCOUNT.machineId, agentId })) }] })
         : { status: 404, body: {} as Record<string, unknown> }))
-      const live = [{ ...agent('lead'), tmuxPane: '%1', active: true }, { ...agent('api'), tmuxPane: '%2', active: true }]
+      const live = [{ ...agent('lead'), tmuxPane: '%1', runtimes: [{ backend: 'tmux' as const, paneId: '%1' }], active: true }, { ...agent('api'), tmuxPane: '%2', runtimes: [{ backend: 'tmux' as const, paneId: '%2' }], active: true }]
       const theCore = fakeCore({
         dataDir: root,
         daemon: { command: 'harness', port: 1, machineId: () => TEST_ACCOUNT.machineId, autonomousEnv: 'prod' },
@@ -249,11 +289,11 @@ describe('Agent Messages in its own process', () => {
       const options = vi.mocked(runServiceProcess).mock.calls.at(-1)![0]
       options.onConnected!({ query: async (query, payload) => old(query, payload ?? {}) })
       await flush()
-      const ACTIONS = ['shares', 'share_tab', 'share_invite', 'share_revoke', 'share_accept', 'share_add', 'share_remove', 'share_leader',
+      const ACTIONS = ['shares', 'share_tab', 'share_invite', 'share_revoke', 'share_accept', 'share_add', 'share_remove',
         'share_remove_member', 'share_leave', 'share_stop', 'share_retrust_check', 'share_retrust', 'share_move', 'share_tasks']
       for (const action of ACTIONS) {
         expect(await options.requests.agent_messages!({ action, tabId: 'app', sharedTabId: 'a1b2c3d4e5f6a1b2c3d4e5f6' }, OWNER), action)
-          .toEqual({ error: 'DAEMON_TOO_OLD', detail: CORE_TOO_OLD_TEXT })
+          .toEqual({ error: 'DAEMON_TOO_OLD', detail: CORE_TOO_OLD_TEXT, kind: 'DAEMON_TOO_OLD', fill: {} })
       }
       expect(CORE_TOO_OLD_TEXT).toContain('restart')
       expect(CORE_TOO_OLD_TEXT).not.toMatch(/`/)
@@ -263,7 +303,8 @@ describe('Agent Messages in its own process', () => {
       expect(backend.mock.calls.map(([, path]) => path)).not.toContain('/api/agent-messages/shares')
       // Agent Messages within the account's own tab work as they did.
       const sent = await options.requests.agent_messages!({ action: 'send', pane: '%1', to: ['api'], text: 'Which port?' }, OWNER)
-      expect(sent).toMatchObject({ tab: 'app', recipients: [{ name: 'api' }] })
+      // A harness's name is `<name>-<id4>`: this one's name and id are both `api`.
+      expect(sent).toMatchObject({ tab: 'app', recipients: [{ name: 'api-api' }] })
       expect(sent).not.toHaveProperty('error')
       expect(asked).toContain('deliver')
       process.stop()
@@ -277,7 +318,9 @@ describe('Agent Messages in its own process', () => {
     const { options, api } = setup()
     options.onConnected!(core({ account: { error: 'UNKNOWN_QUERY' }, tab_key: { error: 'UNKNOWN_QUERY' } }).connection)
     await flush()
-    await expect(api().account.identity()).rejects.toMatchObject({ code: 'DAEMON_TOO_OLD', message: CORE_TOO_OLD_TEXT })
+    // Its line is the messages table's, by its kind (#5378).
+    await expect(api().account.identity()).rejects.toMatchObject({ code: 'DAEMON_TOO_OLD', kind: 'DAEMON_TOO_OLD', message: CORE_TOO_OLD_TEXT })
+    expect(CORE_TOO_OLD_TEXT).toBe(lineOf(MESSAGE_LINES, 'DAEMON_TOO_OLD'))
     // The key's refusal names the core, as a key's own refusal names why: a signature, a hello, this machine's key.
     await expect(api().account.tabKey.publicKey()).rejects.toThrow(CORE_TOO_OLD_TEXT)
     const link = { sharedTabId: 'a1b2c3d4e5f6a1b2c3d4e5f6', machineId: 'bob-mini', peerPub: 'UEVFUg==' }
@@ -351,6 +394,17 @@ describe('Agent Messages in its own process', () => {
     options.onDisconnected?.()
     given().observers!()
     await flush()
+  })
+
+  it('hands a key command\'s count to the core, and loses it quietly when not connected', async () => {
+    const { options, api } = setup()
+    expect(() => api().count?.('agent_keys_sent')).not.toThrow()
+    const link = core({ count: new Error('the core is busy') })
+    options.onConnected!(link.connection)
+    await flush()
+    api().count?.('agent_keys_sent')
+    await flush()
+    expect(link.asked).toContainEqual(['count', { metric: 'agent_keys_sent' }])
   })
 
   it('tells the core a delivery may be written before handing it over, and keeps telling while any may', async () => {

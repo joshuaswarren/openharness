@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { RegisteredSession } from '../lib/registry.js'
+import { LOADED_HANDOFF_LIMITS, LOADED_HANDOFF_MS, LOADED_HANDOFF_TEST_MS } from '../testing/handoffLimits.js'
 
 const fixtureGit = vi.hoisted(() => ({ enabled: false }))
 vi.mock('node:child_process', () => {
@@ -18,8 +19,18 @@ vi.mock('node:child_process', () => {
   return { execFile, execFileSync: forbidden, exec: forbidden, execSync: forbidden,
     spawn: forbidden, spawnSync: forbidden, fork: forbidden }
 })
+// The fixture git above answers by name: the host's absolute git, or a login-shell search for it, never reaches it.
+vi.mock('../lib/gitOnPath.js', async original => ({ ...await original<object>(), gitPath: async () => 'git' }))
+const summaryFault = vi.hoisted(() => ({ fail: false }))
+vi.mock('../lib/compactSummary.js', async original => {
+  const actual = await original<typeof import('../lib/compactSummary.js')>()
+  return { ...actual, readCompactSummary: (...args: Parameters<typeof actual.readCompactSummary>) =>
+    summaryFault.fail ? Promise.reject(new Error('fixture summary fault')) : actual.readCompactSummary(...args) }
+})
 vi.mock('node:fs/promises', async original => ({ ...await original<object>() }))
 vi.mock('node:fs', async original => ({ ...await original<object>() }))
+// Every case runs real file reads, fsyncs and the publication's checks: limits long enough for a loaded machine.
+vi.setConfig({ testTimeout: LOADED_HANDOFF_TEST_MS })
 const ID = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa', OTHER = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb'
 const CHANGE = '1'.repeat(32), AT = Date.parse('2026-10-10T08:00:00Z')
 let root: string, cwd: string, path: string, catalog: string, row: RegisteredSession
@@ -33,11 +44,13 @@ const transcript = (id = ID, text = 'Keep the reviewed conversation', source: un
 
 beforeEach(() => {
   fixtureGit.enabled = false
+  summaryFault.fail = false
   root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'native-handoff-authority-'))); cwd = join(root, 'project')
   for (const name of ['HOME', 'ADAPTER_DATA_DIR', 'ADAPTER_RUNTIME_DIR', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR',
     'PI_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) {
     vi.stubEnv(name, join(root, name)); fs.mkdirSync(join(root, name), { recursive: true, mode: 0o700 })
   }
+  vi.stubEnv('USERPROFILE', join(root, 'HOME'))
   vi.stubEnv('TZ', 'UTC'); fs.mkdirSync(cwd)
   catalog = join(root, 'ADAPTER_DATA_DIR', 'engine-homes.json'); write(catalog, '{}')
   path = join(root, 'CODEX_HOME', 'sessions', `${ID}.jsonl`); write(path, transcript())
@@ -71,11 +84,96 @@ async function setup(rows = [row], found = true) {
     mirror: { recentAsks: () => ['A mirror must not bypass unknown native identity'], lastFullText: () => undefined, recent: () => [] },
     databaseHistory: () => undefined, findLiveSession: async () => found ? ({ sessionId: ID, transcriptPath: path }) : null,
     processSession: async () => null, isRecentlyDeleted: () => false, findResumedTranscript: async () => path, validTranscriptPath,
-  }, join(root, 'ADAPTER_DATA_DIR'))
+  }, join(root, 'ADAPTER_DATA_DIR'), LOADED_HANDOFF_MS)
+  Object.assign(deps, LOADED_HANDOFF_LIMITS)
   return { current, saved, deps, prepare: () => prepareAgentHandoff(deps, { agentId: row.agentId, targetEngine: 'claude', changeId: CHANGE }) }
 }
 
 const noPublication = () => expect(fs.existsSync(join(cwd, '.harness', 'handoff'))).toBe(false)
+
+it.each(['claude', 'codex'] as const)('hands off recent context from a 2 GiB %s transcript within a bounded read', async engine => {
+  if (engine === 'claude') {
+    path = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'fixture', `${ID}.jsonl`)
+    vi.stubEnv('CLAUDE_PROJECTS_DIR', dirname(dirname(path)))
+    row = { ...row, engine, transcriptPath: path }
+  }
+  const records = engine === 'codex' ? transcript() : [
+    { type: 'user', sessionId: ID, cwd, isCompactSummary: true, message: { role: 'user', content: 'Earlier design decisions survive compaction.' } },
+    { type: 'user', sessionId: ID, cwd, timestamp: '2026-10-10T07:00:00Z', message: { role: 'user', content: 'Keep the reviewed conversation' } },
+    { type: 'assistant', sessionId: ID, cwd, timestamp: '2026-10-10T07:00:01Z', message: {
+      role: 'assistant', content: [{ type: 'text', text: 'Reviewed answer' }], stop_reason: 'end_turn' } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n'
+  write(path, records)
+  // A sparse output record models the reported 2 GB Claude log without allocating its contents.
+  const fd = fs.openSync(path, 'r+')
+  try {
+    fs.ftruncateSync(fd, 2 * 1024 ** 3)
+    fs.writeSync(fd, '\n' + records, 2 * 1024 ** 3)
+  } finally { fs.closeSync(fd) }
+  const open = promises.open
+  let bytesRead = 0
+  vi.spyOn(promises, 'open').mockImplementation(async (...args) => {
+    const handle = await open(...args)
+    if (String(args[0]) === path) {
+      const read = handle.read.bind(handle)
+      handle.read = (async (...args: Parameters<typeof read>) => {
+        const result = await read(...args)
+        bytesRead += result.bytesRead
+        return result
+      }) as typeof handle.read
+    }
+    return handle
+  })
+  const ctx = await setup(), started = performance.now()
+  const result = await ctx.prepare()
+  console.log(`[handoff-budget] ${engine}: ${Math.round(performance.now() - started)} ms, ${bytesRead} body bytes`)
+  // Turns use at most 16 MiB; Claude's separate, bounded compaction-summary lookup uses at most 8 MiB.
+  expect(bytesRead).toBeLessThanOrEqual((engine === 'claude' ? 24 : 16) * 1024 * 1024)
+  expect(result.degraded).toContain('transcript')
+  const markdown = fs.readFileSync(join(cwd, result.file!), 'utf8')
+  const history = fs.readFileSync(join(cwd, result.file!.replace(/\.md$/, '.transcript.md')), 'utf8')
+  for (const document of [markdown, history]) {
+    expect(document).toContain('Keep the reviewed conversation')
+    expect(document).toContain('Reviewed answer')
+    expect(document).toContain('Older history was omitted')
+  }
+  expect(markdown).not.toContain('The whole conversation')
+  if (engine === 'claude') expect(markdown).toContain('Earlier design decisions survive compaction.')
+})
+
+it.each(['own', 'fork'])('does not mistake an omitted %s conversation for empty history', async mode => {
+  const fd = fs.openSync(path, 'r+')
+  try {
+    fs.ftruncateSync(fd, 32 * 1024 * 1024)
+    fs.writeSync(fd, '\n', 32 * 1024 * 1024)
+    if (mode === 'fork') fs.writeSync(fd, transcript().replaceAll('07:00:', '09:00:'), 32 * 1024 * 1024 + 1)
+  } finally { fs.closeSync(fd) }
+  const parent = { ...row }
+  if (mode === 'fork') row = { ...row, agentId: 'fork', sessionId: '', transcriptPath: null,
+    forkedFrom: { agentId: parent.agentId, name: 'Parent', sessionId: ID, transcriptPath: path } }
+  const ctx = await setup(mode === 'fork' ? [row, parent] : [row])
+  await expect(ctx.prepare()).rejects.toMatchObject({ code: 'HANDOFF_UNAVAILABLE' })
+  noPublication()
+})
+
+// The parent began another conversation and then moved: the one the fork took stayed in the home the parent had, which
+// the fork's row still names. Its link's path is there, or, with no path, what a lookup by its id finds.
+it.each([['the fork\'s', 'left', true], ['the fork\'s', 'left', false], ['the parent\'s', 'right', true], ['neither', 'elsewhere', true]] as const)(
+  'a Codex fork inherits from %s home (%s), by its link\'s path: %s', async (whose, held, linked) => {
+    path = join(root, held, 'sessions', `${ID}.jsonl`); write(path, transcript())
+    const parent = { ...row, sessionId: OTHER, codexHome: join(root, 'right'), transcriptPath: join(root, 'right', 'sessions', `${OTHER}.jsonl`) }
+    write(parent.transcriptPath, transcript(OTHER, 'Another conversation'))
+    row = { ...row, agentId: 'fork', sessionId: '', transcriptPath: null, codexHome: join(root, 'left'),
+      forkedFrom: { agentId: parent.agentId, name: 'Parent', sessionId: ID, ...(linked ? { transcriptPath: path } : {}) } }
+    const ctx = await setup([row, parent])
+    if (whose === 'neither') {
+      await expect(ctx.prepare()).rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
+      return noPublication()
+    }
+    const markdown = fs.readFileSync(join(cwd, (await ctx.prepare()).file!), 'utf8')
+    expect(markdown).toContain('Keep the reviewed conversation')
+    expect(markdown).not.toContain('Another conversation')
+  })
 
 it.each(['wrong header', 'incomplete header', 'delegated header', 'unavailable catalog'])('holds an own handoff with %s, without a mirror fallback', async fault => {
   const ctx = await setup()
@@ -313,6 +411,12 @@ it('uses a bound fork own history without consulting an absent parent', async ()
   expect((await ctx.prepare()).file).toBeTypeOf('string')
 })
 
+it('inherits the recorded conversation of a source that is a fork itself and has lost it since', async () => {
+  const source = { ...row, agentId: 'source', sessionId: '', transcriptPath: null, forkedFrom: { agentId: 'absent', name: 'First' } }
+  row = { ...row, sessionId: '', transcriptPath: null, forkedFrom: { agentId: source.agentId, name: 'Source', sessionId: ID, transcriptPath: path } }
+  expect((await processPrepare(await setup([row, source]))).file).toBeTypeOf('string')
+})
+
 it('walks a complete intermediate fork chain with no bound session', async () => {
   const parent = { ...row, agentId: 'parent' }, middle = { ...row, agentId: 'middle', sessionId: '', transcriptPath: null,
     forkedFrom: { agentId: parent.agentId, name: 'Parent', sessionId: ID, transcriptPath: path } }
@@ -347,11 +451,12 @@ async function processPrepare(ctx: Awaited<ReturnType<typeof setup>>,
   let clock = 0, next = 0
   const owner = { local: true, owner: true, connection: 'private-fixture-owner' }
   const links = createServiceLinks({ token: 'fixture-token', owned: { handoff: ['agent_handoff_prepare'] }, log: () => {}, now: () => clock,
+    waits: { handoff: { agent_handoff_prepare: LOADED_HANDOFF_MS } },
     answer: async (_service, query, payload, authority) => {
       const wire = clone(payload)
       if (query === 'publish') await beforePublish?.(wire.prepared as never, why => {
         if (why === 'closed') links.closeConnection(owner.connection)
-        if (why === 'expired') clock = 6_000
+        if (why === 'expired') clock = LOADED_HANDOFF_MS + 1
         if (why === 'replaced') links.accept('handoff', 'fixture-token', { sendFrame: () => true }, () => {})
       })
       return answerConversationQuery(core, query, wire, authority)
@@ -360,7 +465,7 @@ async function processPrepare(ctx: Awaited<ReturnType<typeof setup>>,
     const requestId = `query-${++next}`; replies.set(requestId, resolve)
     link.receive(clone({ type: 'service_query', payload: { ...payload, query, requestId } }))
   }))
-  const service = startHandoff(processCore)
+  const service = startHandoff(processCore, undefined, undefined, LOADED_HANDOFF_LIMITS)
   const link = links.accept('handoff', 'fixture-token', { sendFrame: frame => {
     const wire = clone(frame)
     if (wire.type === 'service_query_result') replies.get(String(wire.payload!.requestId))!(wire.payload!)
@@ -441,4 +546,39 @@ it('keeps the complete intermediate fork chain authoritative after the history r
   const ctx = await setup([row, intermediate, parent])
   const result = await processPrepare(ctx, () => { ctx.current.get(intermediate.agentId)!.forkedFrom = { agentId: 'other-parent', name: 'Other' } })
   expect(result).toMatchObject({ error: 'IDENTITY_UNAVAILABLE', held: true }); noPublication()
+})
+
+// Claude Code writes what it remembered of a compacted conversation as a flagged record; the handoff reads the
+// latest one from the descriptor it verified (lib/compactSummary.ts). Codex's compaction is encrypted: none.
+it('reads the latest compaction summary from a verified Claude transcript, and none from Codex', async () => {
+  vi.stubEnv('CLAUDE_PROJECTS_DIR', join(root, 'CLAUDE_CONFIG_DIR', 'projects'))
+  const claude = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'project', `${ID}.jsonl`)
+  write(claude, [
+    { type: 'user', sessionId: ID, cwd, isSidechain: false, timestamp: '2026-10-10T07:00:00Z', message: { role: 'user', content: 'start' } },
+    { type: 'user', sessionId: ID, cwd, isCompactSummary: true, timestamp: '2026-10-10T07:10:00Z', message: { role: 'user', content: 'old summary' } },
+    { type: 'user', sessionId: ID, cwd, isCompactSummary: true, timestamp: '2026-10-10T07:20:00Z', message: { role: 'user', content: [{ type: 'text', text: 'We chose Postgres.' }] } },
+    { type: 'user', sessionId: ID, cwd, timestamp: '2026-10-10T07:21:00Z', message: { role: 'user', content: 'next?' } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n')
+  const { readNativeHandoff } = await import('../lib/nativeHandoffRead.js')
+  const read = await readNativeHandoff({ engine: 'claude', sessionId: ID, transcriptPath: claude }, 'selected', undefined, cwd, {})
+  expect(read.summary).toEqual({ text: 'We chose Postgres.', failed: false })
+  expect((await readNativeHandoff({ engine: 'codex', sessionId: ID, transcriptPath: path }, 'selected', undefined, cwd, {})).summary)
+    .toEqual({ text: null, failed: false })
+})
+
+// Core validates what it publishes. A summary that could not be read is optional context left out of the record:
+// it must be published as degraded, never refused (a refusal held the switch the summary was only meant to help).
+it('publishes through core with a summary that could not be read', async () => {
+  vi.stubEnv('CLAUDE_PROJECTS_DIR', join(root, 'CLAUDE_CONFIG_DIR', 'projects'))
+  const claude = join(root, 'CLAUDE_CONFIG_DIR', 'projects', 'project', `${ID}.jsonl`)
+  write(claude, [
+    { type: 'user', sessionId: ID, cwd, isSidechain: false, timestamp: '2026-10-10T07:00:00Z', message: { role: 'user', content: 'pick a database' } },
+    { type: 'assistant', sessionId: ID, cwd, timestamp: '2026-10-10T07:00:05Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Postgres' }] } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n')
+  row = { ...row, engine: 'claude', transcriptPath: claude } as RegisteredSession
+  summaryFault.fail = true
+  const { prepare } = await setup([row])
+  const result = await prepare()
+  expect(result.degraded).toContain('summary')
+  expect(result.file).toMatch(/^\.harness\/handoff\/selected-/)
 })

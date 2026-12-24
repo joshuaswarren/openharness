@@ -14,7 +14,6 @@
  * e2e/update.e2e.ts, so nothing here reaches beyond the machine.
  */
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
@@ -22,10 +21,9 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { LocalClient, type Frame } from './harness/client.js'
 import { CLI_ROOT, IsolatedDaemon, until } from './harness/daemon.js'
-import { atVersion, withFault } from './harness/release.js'
+import { atVersion, sha, withFault } from './harness/release.js'
 
 const FIRST = '44.0.1'
-const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))
 type Row = Record<string, any>
 
@@ -42,7 +40,7 @@ describe('a core with no master', () => {
   const installed = () => readFileSync(join(cliDir(), 'cli.js'))
   const rejected = () => JSON.parse(readFileSync(join(cliDir(), 'update-rejected.json'), 'utf8')) as string[]
   const status = async (): Promise<Row | null> =>
-    fetch(`http://127.0.0.1:${daemon!.port}/api/status`).then((response) => response.json() as Promise<Row>).catch(() => null)
+    fetch(`http://127.0.0.1:${daemon!.port}/api/status`, { headers: daemon!.localHeaders() }).then((response) => response.json() as Promise<Row>).catch(() => null)
   /** The pids answering on the daemon's port: whatever runs it now. */
   const listeners = (): number[] => {
     try {
@@ -51,10 +49,10 @@ describe('a core with no master', () => {
   }
   /** What the daemon has said: what this test's process printed, and the log file the master the core
    *  started writes to (core/main.ts `startMasterHere`). */
-  const logs = (): string => {
+  const logs = (source = daemon!): string => {
     let file = ''
-    try { file = readFileSync(join(daemon!.dataDir, 'harness.log'), 'utf8') } catch { /* none yet */ }
-    return `${daemon!.log()}\n${file}`
+    try { file = readFileSync(join(source.dataDir, 'harness.log'), 'utf8') } catch { /* none yet */ }
+    return `${source.log()}\n${file}`
   }
   const parentOf = (pid: number): number => Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim())
   const rows = async (client: LocalClient): Promise<Row[]> =>
@@ -164,7 +162,7 @@ describe('a core with no master', () => {
     const d = await IsolatedDaemon.create({ scriptPath: join(cliDir(), 'cli.js'), noMaster: true, env: environment() })
     daemon = d
     ;(d.options as { launch?: string[] }).launch = [join(CLI_ROOT, 'e2e/harness/olderReleaseHandoff.mjs'), join(cliDir(), 'cli.js'), join(d.dataDir, 'adapter.pid'), mayLeave]
-    onTestFailed(() => { console.log(`---- daemon log\n${logs().split('\n').slice(-150).join('\n')}`) })
+    onTestFailed(() => { console.log(`---- daemon log\n${logs(d).split('\n').slice(-150).join('\n')}`) })
     await d.start()
     expect((await status())?.harnessd).toBeFalsy()
     const client = await LocalClient.connect(d)
@@ -198,12 +196,12 @@ describe('a core with no master', () => {
     await until('the master to roll 44.0.2 back', () => logs().includes('the updated core failed (code 3) — rolled back') || null, 120_000, 250)
     await underMaster(FIRST)
     expect(rejected()).toEqual(['44.0.2'])
-    expect(installed()).toEqual(releases.get(FIRST))
+    expect(sha(installed())).toBe(sha(releases.get(FIRST)!))
     offered = '44.0.3'
     await underMaster('44.0.3')
     await until('the master to keep it', () => logs().includes('the update stayed up — keeping it') || null, 60_000, 250)
     expect((await status())?.harnessd.masterPid).toBe(master)
-    expect(installed()).toEqual(releases.get('44.0.3'))
+    expect(sha(installed())).toBe(sha(releases.get('44.0.3')!))
     await goesOn(agent, 'on 44.0.3, kept')
   }, 600_000)
 
@@ -218,7 +216,7 @@ describe('a core with no master', () => {
     const pid = (await status())?.pid
     await sleep(5_000)
     expect(await status()).toMatchObject({ version: FIRST, pid })
-    expect(installed()).toEqual(releases.get(FIRST))
+    expect(sha(installed())).toBe(sha(releases.get(FIRST)!))
     expect(d.log()).not.toMatch(/\[update\] (newer build available|staged)/)
   }, 300_000)
 })

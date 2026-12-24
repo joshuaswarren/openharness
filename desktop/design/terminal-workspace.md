@@ -24,24 +24,6 @@ the session, using the existing confirmation when it is working. A tab close
 applies this rule separately to each session. Recheck remaining views after
 any wait for inspection or confirmation, before requesting a stop.
 
-Super Tab terminals are views of shared work. Their close control says **Hide
-terminal**; it dismisses the local view without inspecting, prompting to stop,
-or stopping the agent. The close shortcut and closing the Super Tab follow the
-same rule. The agent remains in its conversation and its terminal can be reopened.
-The coordinating agent is labeled **Lead** throughout the Super Tab, including
-its terminal header; its first message is not its name.
-Super Tab membership protects an agent from automatic idle and parent cleanup,
-including while the host is offline and while the Super Tab is paused. Membership
-only in archived conversations does not, and protection lapses after a week without a
-confirmed roster (for example after sign-out). If the agent is already stopped,
-only **Open terminal** (in Participants or on a message) resumes its saved conversation; a restored
-or revisited terminal selection closes instead, so an explicit stop stays stopped.
-
-A Lead routes each delegation with `harness super-tab route`. The decision appears in the
-conversation as one row (who, how — Jev's confidence or the policy order — and why); owners and
-collaborators can **Change** it with a reason, which tells the Lead to hand the task over.
-Settings ▸ Routing holds the account's policy; a Super Tab's **Routing** overrides single fields.
-
 ## Keep the workspace structure
 
 Tabs remain compact and content-sized, adding one at a time until the row fills.
@@ -52,6 +34,12 @@ Leave an 8-point control gap before Store. On macOS, notifications live in the
 system menu bar; the window keeps Search and Store. Linux and browser bars
 retain their notification bell. Show a count badge only when something is unread.
 Tooltips explain icon actions and resolve shortcuts from the live keymap.
+
+A tab in List draws one terminal: the selected row's. The others stay mounted with
+their sessions attached and keep receiving output, scrollback included. Each is
+laid out at the size it gets when its row is selected, so a switch never resizes
+its pty or reflows its program. The daemon is told only the shown pane is on
+screen.
 
 The footer shows a global harness count, local host CPU/RAM/GPU and subscription
 allowance used on the left, all in neutral ink with whole percentages. Its

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { heldPaneArgv } from '../core/agents/heldLaunches.js'
 import { isolatedTmux, type IsolatedTmux } from '../testing/isolatedTmux.js'
 import { resolveBinaryOnPath } from './binaryOnPath.js'
@@ -10,6 +10,7 @@ import { shellSingleQuote } from './shellQuote.js'
 import { TmuxBackend } from './tmuxBackend.js'
 import { resetTmuxVersionCache } from './tmuxVersion.js'
 import { paneOwnerFormat, paneOwnerOf } from './harnessSessionLabel.js'
+import { writeExecutable } from '../testing/executableFixture.js'
 
 const binary = resolveBinaryOnPath('tmux')
 const owner = 'd00df00dd00df00d'
@@ -71,23 +72,33 @@ describe.skipIf(!binary)('native guard publication on private tmux servers', () 
 
   it('bounds a stalled transition and kills its client before falling back inert', async () => {
     const token = randomUUID(), pidFile = join(tmux.root, 'client-pid'), binary = join(tmux.root, 'stalled-tmux')
-    writeFileSync(binary, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);\n`, { mode: 0o700 })
+    // The pid is written aside and renamed in whole: the case reads the file once it exists, and a client off the CPU
+    // between creating it and writing it, as on a loaded Mac, left it empty, read as pid 0, the test's own process
+    // group, alive (#4961). The client is held off the CPU 200 ms there, so a write in place fails here too: four of
+    // the wait's 50 ms looks, and little of the 2 s its transition gives it, after its own Node start, before the kill.
+    writeExecutable(binary, `#!${process.execPath}\nconst fs = require('node:fs'); const part = ${JSON.stringify(`${pidFile}.part`)}; const fd = fs.openSync(part, 'w');
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); fs.writeSync(fd, String(process.pid)); fs.closeSync(fd);
+fs.renameSync(part, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);\n`)
     const pane = await start(token, hold(token, binary, held(token)))
-    onTestFailed(async () => console.log(await tmux.run('capture-pane', '-p', '-t', pane.paneId)))
     await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true), { timeout: 3_000 })
     const pid = Number(readFileSync(pidFile, 'utf8'))
+    // The screen, if the hold never shows, is in this wait's own failure: an onTestFailed ran after afterEach had closed
+    // the server, and reported only its missing socket.
     await vi.waitFor(async () => expect(await tmux.run('capture-pane', '-p', '-t', pane.paneId)).toContain('Private native hold.'), { timeout: 5_000 })
     expect(() => process.kill(pid, 0)).toThrow()
     expect(await backend.isHeld(pane, token)).toBe(false)
   }, 10_000)
 
   it('rejects a delayed server command after a replacement, even if it carries the original nonce', async () => {
-    const token = randomUUID(), replacement = randomUUID(), invocation = join(tmux.root, 'invocation.json')
+    const token = randomUUID(), replacement = randomUUID(), invocation = join(tmux.root, 'invocation')
     const recorder = join(tmux.root, 'record-tmux')
-    writeFileSync(recorder, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(invocation)}, JSON.stringify(process.argv.slice(2)));\n`, { mode: 0o700 })
+    // A shell, as fast to start as tmux itself: a Node stand-in took 0.4 s to start at load 30, inside the 2 s the
+    // transition gives its tmux client after its own Node start, and was killed before it recorded anything.
+    writeExecutable(recorder, `#!/bin/sh\nprintf '%s\\0' "$@" > ${shellSingleQuote(invocation + '.part')} && mv ${shellSingleQuote(invocation + '.part')} ${shellSingleQuote(invocation)}\n`)
     const pane = await start(token, hold(token, recorder, held(token)))
-    await vi.waitFor(() => expect(existsSync(invocation)).toBe(true))
-    const args = JSON.parse(readFileSync(invocation, 'utf8')) as string[]
+    // The transition is a Node start, then its client, bounded at 2 s: vi.waitFor's 1 s default was shorter than that.
+    await vi.waitFor(() => expect(existsSync(invocation)).toBe(true), { timeout: 5_000 })
+    const args = readFileSync(invocation, 'utf8').split('\0').slice(0, -1)
     // Preserve the old nonce in the new start command too: PID must independently fence it.
     const replacementCommand = heldPaneArgv(`Replacement ${NATIVE_LAUNCH_MARKER}=${token}`, replacement)
     expect(await backend.respawn(pane, { command: replacementCommand })).toMatchObject({ state: 'succeeded' })
@@ -95,5 +106,5 @@ describe.skipIf(!binary)('native guard publication on private tmux servers', () 
     await tmux.run(...args)
     expect(await tmux.run('display-message', '-p', '-t', pane.paneId, '#{pane_pid}')).toBe(before)
     expect(await tmux.run('display-message', '-p', '-t', pane.paneId, '#{pane_start_command}')).toContain(replacement)
-  })
+  }, 10_000)
 })

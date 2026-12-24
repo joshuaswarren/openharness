@@ -9,16 +9,24 @@
  * window's focus, so what it answers is as fresh as when it ran in the core. What the core reads in line
  * of it (which devices said hello, which transcripts and streams it follows, the focus revision) it is
  * told before anything that depends on it leaves here (core/wifi.ts).
+ *
+ * What a person asks of it on this computer (`harness device receipt`, `harness autonomous-device addon`) comes as its
+ * routes of the door, handed on by the core as they came (core/serviceRoutes.ts) and checked here
+ * (lib/autonomous-device/localHttp.ts).
  */
 import { join } from 'node:path'
-import type { CoreApi, CorePorts, RemoteClient, WifiPort, WifiView } from '../core/api.js'
+import type { CoreApi, CorePorts, RemoteClient, ServiceRequests, WifiPort, WifiView } from '../core/api.js'
 import { startDevicePart } from '../lib/autonomous-device/parts.js'
+import { errorKind } from '../lib/log.js'
+import { maskStoredTurn } from '../lib/recapMask.js'
+import { maskSecrets } from '../lib/secretMask.js'
 import { deviceRelayOverGateway } from '../lib/autonomous-device/overGateway.js'
 import { DeviceResultJournal } from '../lib/autonomous-device/resultJournal.js'
 import { AutonomousDeviceService, type AutonomousDeviceFrame } from '../lib/autonomous-device/service.js'
+import { deviceRefusal, deviceRoutes } from '../lib/autonomous-device/localHttp.js'
 import { createDeviceStore } from '../lib/autonomous-device/storeRuntime.js'
 
-export { WIFI_FALLBACKS } from '../core/api.js'
+export { WIFI_FALLBACKS, WIFI_REQUESTS } from '../core/api.js'
 
 export interface WifiDeps {
   /** Swapped in tests, to reach what the service and the Store are given. */
@@ -28,14 +36,15 @@ export interface WifiDeps {
 
 const same = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((item, i) => item === b[i])
 
-export function startWifi(core: CoreApi, ports: CorePorts, deps: WifiDeps = {}): void {
+export function startWifi(core: CoreApi, ports: CorePorts, deps: WifiDeps = {}): ServiceRequests {
   const machineId = core.machine.id()
   let view: WifiView = { agents: [], store: [], hasWindow: false }
   /** One ask of the core at a time: requests arriving together share it, and are answered in order. */
   let viewing: Promise<void> | null = null
   const refresh = (): Promise<void> => {
+    // Names are masked where the view lands, so the agent list and each focus move read them masked.
     viewing ??= core.wifi.view()
-      .then((next) => { view = next })
+      .then((next) => { view = { ...next, agents: next.agents.map((a) => ({ ...a, name: maskSecrets(a.name).text })) } })
       .catch(() => { /* the core went away: the next ask is answered by its next connection */ })
       .finally(() => { viewing = null })
     return viewing
@@ -73,7 +82,8 @@ export function startWifi(core: CoreApi, ports: CorePorts, deps: WifiDeps = {}):
     cancelDelivery: (deliveryId) => { core.wifi.cancel(deliveryId); return true },
     stop: (agentId) => core.wifi.stop(agentId),
     answer: (agentId, requestId, answers) => core.wifi.answer(agentId, requestId, answers),
-    recent: (agentId, n) => core.turns.recent(agentId, n),
+    // The one read behind the list's headline and the `recap` request: each stored turn is masked here, once.
+    recent: (agentId, n) => core.turns.recent(agentId, n).then((turns) => turns.map(maskStoredTurn)),
     fullText: () => fullText,
     emit: (frame, deviceId) => emit(frame, deviceId),
   }))
@@ -126,7 +136,7 @@ export function startWifi(core: CoreApi, ports: CorePorts, deps: WifiDeps = {}):
       await refresh()
       // Answered on its own time; one that fails is that request's, said, and the next is answered.
       relay.handle(connId, frame, opened).catch((error: unknown) => {
-        console.warn(`[wifi] a device's request failed · ${error instanceof Error ? error.message : String(error)}`)
+        console.warn(`[wifi] a device's request failed · ${errorKind(error)}`)
       })
     },
     dropped: (connId) => relay.drop(connId),
@@ -178,9 +188,23 @@ export function startWifi(core: CoreApi, ports: CorePorts, deps: WifiDeps = {}):
       return moved
     },
     revealed: (operationId, agentId) => store.acknowledgeReveal(operationId, agentId),
-    receipt: async (deviceId, idempotencyKey) => ({ receipt: service.receipt(deviceId, idempotencyKey) }),
     stop: async () => store.stopUiDelivery(),
   }
   store.startUiDelivery()
   ports.wifi = port
+  // A refusal of the add-on layer is said under its own code (`DeviceAddonError`); any other failure fails the
+  // request, which its route answers as for a service that is down, since what failed may have been done.
+  return {
+    wifi_http: deviceRoutes({
+      receipt: ({ deviceId, idempotencyKey }) => ({ receipt: service.receipt(deviceId, idempotencyKey) }),
+      addonState: ({ deviceId }) => ({ devices: service.addons.state(deviceId) }),
+      addonPropose: (proposal) => ({ proposal: service.addons.propose(proposal) }),
+      addonProposal: ({ proposalId }) => {
+        const proposal = service.addons.proposal(proposalId)
+        // Never sent, or aged out: said as such, so a script can tell it from a proposal.
+        if (!proposal) throw deviceRefusal('PROPOSAL_UNKNOWN', 'No such proposal: never sent, or aged out after ten minutes')
+        return { proposal }
+      },
+    }),
+  }
 }

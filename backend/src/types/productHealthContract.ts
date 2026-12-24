@@ -32,6 +32,10 @@ export const HEALTH_MEASURES = [
   // 50 ms or more by its longest phase, and one per collector day whose sampled frames included one over 250 ms.
   // The Desktop counts them only once its CLI's report proxy has said it knows them.
   'frame_slow_wait', 'frame_slow_build', 'frame_slow_raster', 'frame_long_collector',
+  // Vocabulary 5: first-arrival app episodes, scoped to the harness opened by onboarding.
+  'first_run_started', 'first_run_ready', 'first_run_work', 'first_run_response',
+  'first_run_response_under_1m', 'first_run_response_1m_to_5m', 'first_run_response_over_5m',
+  'shared_invites_sent', 'shared_invites_refused',
 ] as const
 // Delivery attempts, including retries; separate from the cross-surface app measures.
 export const CLI_REPORT_FAILURES = ['invalid', 'too_large', 'auth', 'rate_limited', 'timeout', 'unreachable',
@@ -41,14 +45,28 @@ export type CliReportFailure = typeof CLI_REPORT_FAILURES[number]
 export const RESUME_REASONS = ['runtime_unavailable', 'saved_state_missing', 'project_missing', 'harness_missing',
   'credentials_missing', 'busy', 'changed', 'unconfirmed', 'preparation_failed', 'launch_failed', 'invalid', 'other'] as const
 export type ResumeReason = typeof RESUME_REASONS[number]
+/** Which check refused a resume's history preparation (cli/src/engines/kit/resumeRepair.ts): on 2026-10-26, 10 of
+ *  17 failed resumes were `preparation_failed` and nothing said why. Counted beside `resume_reason_preparation_failed`. */
+export const RESUME_PREPARATION_KINDS = ['invalid_json', 'foreign_session', 'not_owned_file', 'changed_during', 'other'] as const
+export type ResumePreparationKind = typeof RESUME_PREPARATION_KINDS[number]
+/** The daemon's Node, counted once a collector day (cli/src/gateway/productUsage.ts): its major, whether it is on the
+ *  pin the updater last saw or behind it, and while it is below that pin or 24, why it stays there
+ *  (cli/src/lib/nodeMigration.ts). How far a move to a new Node has gone, and what holds it up. */
+export const NODE_MAJORS = ['22', '24', 'other'] as const
+export const NODE_PIN_STANDINGS = ['on', 'behind'] as const
+export const NODE_HELD_REASONS = ['no_manifest_entry', 'manifest_unreachable', 'download_failed', 'does_not_run', 'unmanaged', 'rolled_back', 'cannot_switch'] as const
 export const PRODUCT_HEALTH_METRICS = [
   ...CLI_REPORT_FAILURES.map(reason => `health_cli_report_failure_${reason}` as const),
   ...CLI_REPORT_FAILURES.map(reason => `health_desktop_report_failure_${reason}` as const),
   ...HEALTH_SOURCES.flatMap(source => RESUME_REASONS.map(reason => `request_${source}_resume_reason_${reason}` as const)),
+  ...HEALTH_SOURCES.flatMap(source => RESUME_PREPARATION_KINDS.map(kind => `request_${source}_resume_preparation_${kind}` as const)),
   // hn's (`tui`) come through its daemon's queue, under that daemon's context, never one of their own.
   ...(['cli', 'desktop', 'tui'] as const).flatMap(surface => HEALTH_MEASURES.map(m => `health_${surface}_${m}` as const)),
   // The phone reports only its coverage (the threshold its breakdowns need) and late deliveries.
   'health_phone_collector_days', 'health_phone_report_late',
+  ...NODE_MAJORS.map(major => `health_cli_node_${major}` as const),
+  ...NODE_PIN_STANDINGS.map(standing => `health_cli_node_${standing}_pin` as const),
+  ...NODE_HELD_REASONS.map(reason => `health_cli_node_held_${reason}` as const),
   ...HEALTH_SOURCES.flatMap(source => HEALTH_ACTIONS.flatMap(action => [
     ...HEALTH_RESULTS.map(result => `request_${source}_${action}_${result}` as const),
     ...HEALTH_FAILURES.map(failure => `request_${source}_${action}_error_${failure}` as const),

@@ -8,7 +8,7 @@
  *   - `up`   { t:'up', frame }            → normalized claude events + `<x>_result` RPC replies
  *   - `down` { t:'down', connId, frame }  → web chat/control + data-plane RPC requests
  *
- * Mirrors the hosted runtime’s managerSocket: idempotent connect, exponential backoff (1s→30s),
+ * Mirrors the hosted runtime’s managerSocket: idempotent connect, jittered exponential backoff (1s→30s),
  * WS liveness (`lib/wsLiveness.ts`: ping every 20s, 60s deadline on silence) + a 15s app-level
  * `{t:'ping'}` that refreshes the backend presence key, and a bounded FIFO queue for client-facing
  * outbound frames.
@@ -17,11 +17,14 @@
  */
 import { WebSocket } from 'ws'
 import { hostname } from 'os'
-import { env } from '../config/env.js'
+import { backendName, env } from '../config/env.js'
 import { tuiPresence, WINDOW_SURFACES, type LocalWindows, type WindowSurface } from '../lib/windowSurfaces.js'
-import { AuthSessionError, AuthSessionManager } from '../lib/authSession.js'
+import { AuthSessionError } from '../lib/authSession.js'
+import { AuthSessionManager } from '../lib/authRefresh.js'
+import { backendHttpBase } from '../lib/backendHttpBase.js'
 import { BACKEND_IDLE_DEADLINE_MS, watchSocketLiveness, type LivenessWatch } from '../lib/wsLiveness.js'
 import { decodeTerminalHop, TerminalHopDirection } from '../lib/terminalBinary.js'
+import { errorKind } from '../lib/log.js'
 import { VERSION } from '../version.js'
 
 const APP_PING_MS = 15_000
@@ -38,9 +41,27 @@ const APP_PRESENCE_UP_MS = 60_000
 const HANDSHAKE_TIMEOUT_MS = 15_000
 const BASE_DELAY_MS = 1_000
 const MAX_DELAY_MS = 30_000
+// How long a link must stay up before its backoff starts over. Resetting on 'open' alone let a pod that
+// answers the upgrade and then drains cut every machine back to a 1 s redial, again and again; production
+// showed 76% of relay sockets living under a second (#1795). A link that outlived the longest wait was
+// a real connection.
+const STABLE_MS = MAX_DELAY_MS
 const QUEUE_MAX = 2_000
+/** How long a stop waits for what is queued to go out. Local writes take far less; a socket that takes nothing must not
+ *  hold the process's own stop, which has a moment for everything. */
+export const DRAIN_WITHIN_MS = 250
 
 export type OutboundEnvelope = Record<string, unknown>
+
+/**
+ * The wait before redial `attempt` (0 for the first): at random between the 1 s floor and that attempt's
+ * step (2, 4, 8, 16, then 30 s). Without the spread, every machine a draining pod dropped redialed at the
+ * same moment and the next pod took them all at once. The floor keeps a redial no sooner than before.
+ */
+function reconnectDelay(attempt: number): number {
+  const step = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(attempt + 1, 5))
+  return Math.round(BASE_DELAY_MS + Math.random() * (step - BASE_DELAY_MS))
+}
 
 interface QueueItem {
   id: number
@@ -96,7 +117,15 @@ export class UpstreamLink {
   private readonly testToken?: string
   private readonly url: string
   private attempts = 0
+  /** When the current socket opened (0 while none is open): how the backoff knows the link was stable. */
+  private openedAt = 0
+  /** The pending redial, kept so a stop cancels it rather than leaving the process waiting up to 30 s. */
+  private redialTimer: NodeJS.Timeout | null = null
   private closed = false
+  /** The stop under way or done: a second one waits for the same end. */
+  private stopping: Promise<void> | null = null
+  /** Set while a stop waits for the queue: told once nothing more will go out. */
+  private drained: (() => void) | null = null
   private queue: QueueItem[] = []
   private draining = false
   private nextQueueId = 1
@@ -114,7 +143,7 @@ export class UpstreamLink {
   private readonly events: UpstreamEvents
 
   constructor({ machineId, auth, computerId = '', autonomousEnv = 'prod', events }: UpstreamOptions) {
-    this.auth = auth ?? new AuthSessionManager(env.BACKEND_WS_URL.replace(/\/$/, '').replace(/^wss:/, 'https:').replace(/^ws:/, 'http:'))
+    this.auth = auth ?? new AuthSessionManager(backendHttpBase())
     this.testToken = auth ? undefined : machineId
     this.events = events
     // `?label=<hostname>` lets the backend record which machine connected (shown on the machine card);
@@ -154,8 +183,12 @@ export class UpstreamLink {
     } catch (err) {
       this.connecting = false
       this.events.status(false)
-      const delay = err instanceof AuthSessionError && err.code === 'INVALID_REFRESH' ? MAX_DELAY_MS : BASE_DELAY_MS
-      if (!this.closed) setTimeout(() => this.connect(), delay)
+      // Anything but a rejected refresh token (the backend down, another process refreshing) re-enters
+      // the backoff: a flat second had every signed-in machine asking /api/auth/refresh once a second
+      // for as long as the backend was away.
+      // Nor does one SSO has stopped confirming ("sign in again"): it waits the longest, until the person signs in.
+      const delay = err instanceof AuthSessionError && (err.code === 'INVALID_REFRESH' || err.code === 'SIGN_IN_AGAIN') ? MAX_DELAY_MS : reconnectDelay(this.attempts++)
+      if (!this.closed) this.redialIn(delay)
       return
     }
     if (this.closed) { this.connecting = false; return }
@@ -166,8 +199,9 @@ export class UpstreamLink {
     this.connecting = false
 
     ws.on('open', () => {
-      this.attempts = 0
-      console.log(`[backend] connected → ${this.url}`)
+      this.openedAt = Date.now()
+      // `harness start` waits for the marker (lib/daemonLaunch.ts); the URL names this computer's hostname.
+      console.log(`[backend] connected · ${backendName(this.url)}`)
       this.events.status(true)
       this.drainQueue()
       this.events.up()
@@ -214,24 +248,32 @@ export class UpstreamLink {
     const onGone = (why: string): void => {
       if (this.ws !== ws) return
       this.ws = null
+      if (this.openedAt && Date.now() - this.openedAt >= STABLE_MS) this.attempts = 0
+      this.openedAt = 0
       if (this.heartbeat) { this.heartbeat.stop(); this.heartbeat = null }
       if (this.appPing) { clearInterval(this.appPing); this.appPing = null }
       this.draining = false
+      // A stopped link says nothing more: the backend closes it when this machine's next link connects, and its
+      // "disconnected" would come after that one's "connected".
+      if (this.stopping) { this.drained?.(); return }
       this.events.gone()
       this.events.status(false)
       if (this.closed) return
       // A 401 refresh owns the next connect (see the error handler below): no competing backoff timer,
       // or two sockets would race for the one machine claim.
       if (this.retryingAuth) { console.log(`[backend] disconnected (${why}) — refreshing the token before reconnecting`); return }
-      const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(this.attempts++, 5))
+      const delay = reconnectDelay(this.attempts++)
       console.log(`[backend] disconnected (${why}) — retrying in ${Math.round(delay / 1000)}s (attempt ${this.attempts})`)
-      setTimeout(() => this.connect(), delay)
+      this.redialIn(delay)
     }
     ws.on('close', (code) => onGone(`close ${code}`))
     ws.on('error', (err) => {
-      const e = err as Error & { code?: string }
-      const msg = e.message || e.code || String(err)
-      console.error('[backend] socket error:', msg)
+      const msg = err.message
+      // A refused upgrade's HTTP status is a number in fixed words, and `harness start` tells a revoked sign-in, a busy
+      // machine and a wrong backend apart by it (lib/daemonLaunch.ts connectFailure). Any other message can name the
+      // backend's host, so the line carries the kind and that number alone.
+      const status = Number(/^Unexpected server response: (\d{3})$/.exec(msg)?.[1])
+      console.error(`[backend] socket error: ${errorKind(err)}${status ? ` · Unexpected server response: ${status}` : ''}`)
       // 401 on the upgrade = the access token was refused. Refresh it and come back; the socket is
       // torn down the ordinary way below (`ws.close()` → onGone: timers, status, streams), which is
       // what the previous shape skipped — it nulled `this.ws` first, so onGone returned at its first
@@ -243,10 +285,16 @@ export class UpstreamLink {
         void this.auth.accessToken({ force: true, failedToken: token })
           .then(() => {
             this.retryingAuth = false
+            if (this.closed) return
             // onGone has normally run by now (the close lands long before a network round trip
             // returns); if this socket is somehow still ours, let go of it before dialing again.
             if (this.ws === ws) { this.ws = null; try { ws.terminate() } catch { /* ignore */ } }
-            this.connect()
+            // The fresh token goes through the backoff like any other drop: a backend that refuses every
+            // token while the refresh keeps succeeding (an auth outage) was redialed as fast as the
+            // round trips allowed.
+            const delay = reconnectDelay(this.attempts++)
+            console.log(`[backend] token refreshed — retrying in ${Math.round(delay / 1000)}s (attempt ${this.attempts})`)
+            this.redialIn(delay)
           })
           .catch((error: unknown) => {
             this.retryingAuth = false
@@ -258,9 +306,9 @@ export class UpstreamLink {
             }
             if (this.closed) return
             if (this.ws === ws) { this.ws = null; try { ws.terminate() } catch { /* ignore */ } }
-            const delay = Math.min(MAX_DELAY_MS, BASE_DELAY_MS * 2 ** Math.min(this.attempts++, 5))
-            console.log(`[backend] token refresh failed (${error instanceof Error ? error.message : String(error)}) — retrying in ${Math.round(delay / 1000)}s (attempt ${this.attempts})`)
-            setTimeout(() => this.connect(), delay)
+            const delay = reconnectDelay(this.attempts++)
+            console.log(`[backend] token refresh failed (${errorKind(error)}) — retrying in ${Math.round(delay / 1000)}s (attempt ${this.attempts})`)
+            this.redialIn(delay)
           })
       } else if (/Unexpected server response: 40[13]\b/.test(msg)) {
         this.closed = true
@@ -276,13 +324,35 @@ export class UpstreamLink {
     })
   }
 
-  /** Stop for good: no reconnect, whatever the socket does next (a `machine_revoked`). */
-  close(): void { this.closed = true }
+  private redialIn(delay: number): void {
+    this.cancelRedial()
+    this.redialTimer = setTimeout(() => { this.redialTimer = null; this.connect() }, delay)
+  }
 
-  stop(): void {
-    this.closed = true
+  /** Stop for good: no reconnect, whatever the socket does next (a `machine_revoked`). */
+  close(): void { this.closed = true; this.cancelRedial() }
+
+  private cancelRedial(): void {
+    if (this.redialTimer) { clearTimeout(this.redialTimer); this.redialTimer = null }
+  }
+
+  /** Stop, once what is queued has gone out: the last answers before an update are behind other frames. With nothing
+   *  queued, or no open socket to send it on, the link closes before this returns. */
+  stop(): Promise<void> {
+    return this.stopping ??= this.drainAndClose()
+  }
+
+  private async drainAndClose(): Promise<void> {
+    this.close()
     if (this.heartbeat) this.heartbeat.stop()
     if (this.appPing) clearInterval(this.appPing)
+    if (this.isConnected() && this.queue.length) {
+      await new Promise<void>((resolve) => {
+        const giveUp = setTimeout(resolve, DRAIN_WITHIN_MS)
+        this.drained = () => { clearTimeout(giveUp); resolve() }
+      })
+    }
+    if (this.queue.length) console.warn(`[backend] link stopped; dropped ${this.queue.length} queued frame(s)`)
     try { this.ws?.close() } catch { /* ignore */ }
     this.ws = null
   }
@@ -356,18 +426,21 @@ export class UpstreamLink {
         if (err) {
           item.attempts++
           this.draining = false
-          console.error(`[backend] queued send failed (id=${item.id}, attempts=${item.attempts}):`, err.message)
+          console.error(`[backend] queued send failed (id=${item.id}, attempts=${item.attempts}):`, errorKind(err))
           try { ws.close() } catch { /* ignore */ }
+          this.drained?.()
           return
         }
         if (this.queue[0] === item) this.queue.shift()
         this.draining = false
         this.drainQueue()
+        // Nothing went out after it: the queue is empty, or the socket takes no more.
+        if (!this.draining) this.drained?.()
       })
     } catch (err) {
       item.attempts++
       this.draining = false
-      console.error(`[backend] queued send threw (id=${item.id}, attempts=${item.attempts}):`, err instanceof Error ? err.message : err)
+      console.error(`[backend] queued send threw (id=${item.id}, attempts=${item.attempts}):`, errorKind(err))
       try { ws.close() } catch { /* ignore */ }
     }
   }

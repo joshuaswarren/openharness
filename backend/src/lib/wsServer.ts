@@ -10,25 +10,46 @@
  * Every server is registered so shutdown can drain them (`drainAllSockets`) — `noServer` sockets are
  * invisible to `http.Server#close`, which is why the old shutdown just let `process.exit` cut them.
  */
-import { WebSocketServer } from 'ws'
+import { WebSocket, WebSocketServer } from 'ws'
+import type { IncomingMessage } from 'http'
 import type { Socket } from 'net'
 
-// A raw upgrade socket carries its pre-auth-slot release fn under this symbol (set in server.ts). createWss
-// calls it on a successful upgrade so a completed handshake frees its slot immediately, rather than being
-// held for the connection's lifetime or a fixed timeout.
+// A raw upgrade socket carries its pre-auth-slot release fn under this symbol (set in server.ts). Every server made by
+// createWss calls it as a handshake completes, before the socket's own handler.
 export const RELEASE_UPGRADE_SLOT = Symbol('releaseUpgradeSlot')
 export type SlotSocket = Socket & { [RELEASE_UPGRADE_SLOT]?: () => void }
+
+/** First in every 'upgrade' handler: the socket has an error listener for its whole life. Node destroys an errored socket
+ *  and still emits 'close', which is what frees whatever the socket held. */
+export function keepErrorListener(socket: { on(event: 'error', listener: () => void): unknown }): void {
+  socket.on('error', () => { /* 'close' follows */ })
+}
+
+/** Every WebSocket accepted here: the same from its construction. `ws` closes it itself, with the error's close code. */
+class AcceptedWebSocket extends WebSocket {
+  constructor(...args: any[]) { // the server's own call, passed on as it is
+    super(...args as ConstructorParameters<typeof WebSocket>)
+    keepErrorListener(this)
+  }
+}
 
 export const WS_LIMITS = {
   /** Terminal envelopes are capped at 512 KiB (terminalRelay); chat/RPC frames are far smaller. */
   web: 1024 * 1024,
   /** PCM chunks are ~640 B (20 ms @ 16 kHz); device JSON RPCs are tiny. */
   device: 256 * 1024,
-  /** App-proxy frames ride these sockets: 8 MiB of body → ~11.2 MiB once base64'd into JSON. */
+  /** App-proxy frames ride the manager socket: an 8 MiB WebSocket message → ~11.2 MiB once base64'd into JSON. Its `up`
+   *  frames come from the machine-manager, outside this repo, in the adapter's vocabulary. */
   manager: 16 * 1024 * 1024,
+  /** No app-proxy frames: the CLI's events and RPC replies (cli/src/gateway). Measured for roadmap 2.8, these are not
+   *  bounded below this: a Claude or Codex history page is up to ~5.4 MiB sealed, and history of the engines the core
+   *  reads itself and images inline in a user message have no byte cap at all. A frame past this closes the link (1009)
+   *  and drops every remote client of that machine, so it stays until the CLI caps those replies. */
   adapter: 16 * 1024 * 1024,
   /** Sealed shared-tab frames between daemons are capped at 128 KiB by the relay; leave room for the envelope. */
   agentMessages: 256 * 1024,
+  /** The streaming voice socket's PCM chunks: one cable frame each, 1 KB today and at most 8 KB. */
+  voiceStream: 16 * 1024,
 } as const
 
 const servers = new Set<WebSocketServer>()
@@ -41,17 +62,19 @@ export interface CreateWssOptions {
 export function createWss(maxPayload: number, opts: CreateWssOptions = {}): WebSocketServer {
   const wss = new WebSocketServer({
     noServer: true,
+    WebSocket: AcceptedWebSocket,
     maxPayload,
     perMessageDeflate: false,
     ...(opts.echoFirstProtocol
       ? { handleProtocols: (protocols: Set<string>) => [...protocols][0] ?? false }
       : {}),
   })
-  // A successful upgrade means the pre-auth phase is over (the 101 was sent) → free its slot now. Sockets
-  // not created through server.ts's upgrade cap (e.g. the app-proxy) simply carry no release fn.
-  wss.on('connection', (ws) => {
-    const raw = (ws as unknown as { _socket?: SlotSocket })._socket
-    raw?.[RELEASE_UPGRADE_SLOT]?.()
+  // The callback means the pre-auth phase is over (the 101 was sent) → free its slot now. Sockets not taken
+  // through server.ts's upgrade cap (the app proxy's) carry no release fn.
+  const handleUpgrade = wss.handleUpgrade.bind(wss)
+  wss.handleUpgrade = (req, socket, head, accepted) => handleUpgrade(req, socket, head, (ws, request) => {
+    (socket as SlotSocket)[RELEASE_UPGRADE_SLOT]?.()
+    accepted(ws, request)
   })
   servers.add(wss)
   return wss
@@ -92,4 +115,12 @@ const UPGRADE_STATUS_TEXT: Record<number, string> = {
 /** Reason phrase for a refused upgrade. Clients key off the number; this is for whoever reads a capture. */
 export function upgradeStatusText(status: number): string {
   return UPGRADE_STATUS_TEXT[status] ?? 'Service Unavailable'
+}
+
+/** A socket signed in with the person's SSO access token alone (the device and voice-stream sockets): precisely the
+ *  first WS subprotocol, never x-api-key. */
+export function accessTokenFromProtocol(req: IncomingMessage): string | undefined {
+  const raw = req.headers['sec-websocket-protocol']
+  const first = (Array.isArray(raw) ? raw[0] : raw)?.split(',')[0]?.trim()
+  return first || undefined
 }

@@ -2,7 +2,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { NOT_RUNNING, pidIn, refused, SANDBOXED, sandboxed, START_OUTSIDE, startRefusalText, unreachableText } from './unreachable.js'
+import { lineOf } from './knownLine.js'
+import {
+  NOT_RUNNING, pidIn, refused, SANDBOXED, sandboxed, START_OUTSIDE, startRefusalText, UNREACHABLE_LINES, unreachableKind, unreachableText,
+} from './unreachable.js'
 
 const errno = (code: string) => Object.assign(new Error(code), { code })
 const failing = (code: string) => () => { throw errno(code) }
@@ -63,14 +66,31 @@ describe('a daemon this shell cannot reach', () => {
     expect(startRefusalText({ error: new Error('busy'), env: CODEX, pid: 42, signal: daemon.sandboxed })).toBeNull()
   })
 
+  it('is told by a kind of the unreachable table, in the same words (#5378)', () => {
+    const cases = [
+      [{ env: {}, pid: 42, signal: daemon.gone }, 'daemon_not_running', NOT_RUNNING],
+      [{ error: errno('EPERM'), env: {}, pid: 42, signal: daemon.sandboxed }, 'daemon_sandboxed', SANDBOXED],
+      [{ env: CODEX, pid: null }, 'daemon_start_outside', START_OUTSIDE],
+    ] as const
+    for (const [evidence, kind, text] of cases) {
+      expect(unreachableKind(evidence)).toBe(kind)
+      expect(lineOf(UNREACHABLE_LINES, kind)).toBe(text)
+      expect(unreachableText(evidence)).toBe(text)
+    }
+    expect(NOT_RUNNING).toBe('Harness is not running here. Start it with `harness start`.')
+    expect(SANDBOXED).toBe('Harness is running, but a sandbox keeps this shell from reaching it (Codex runs commands in one). '
+      + 'Run this harness command by itself, not piped or joined with other commands: Harness lets Codex run it outside the '
+      + 'sandbox then, without asking. If it is still blocked, run it outside the sandbox. Harness needs no starting.')
+  })
+
   it('reads the pid file of the daemon it is asked about, and knows a refusal from an absent daemon', () => {
     const dir = mkdtempSync(join(tmpdir(), 'unreachable-'))
     try {
       expect(pidIn(dir)).toBeNull()
       writeFileSync(join(dir, 'adapter.pid'), '4242\n')
       expect(pidIn(dir)).toBe(4242)
-      // 0 and below name process groups: kill(0, 0) always succeeds.
-      for (const text of ['0', '-1', 'nope']) {
+      // 0 and below name process groups: kill(0, 0) always succeeds. A file that is not a pid names no process.
+      for (const text of ['0', '-1', 'nope', '12x']) {
         writeFileSync(join(dir, 'adapter.pid'), text)
         expect(pidIn(dir), text).toBeNull()
       }

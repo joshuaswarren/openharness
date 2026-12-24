@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { expect, it } from 'vitest'
-import { appProductUsageReport, APP_USAGE_VOCABULARY, isAppProductUsageReport } from './appProductUsageReport.js'
+import { APP_USAGE_VOCABULARY } from '../core/api.js'
+import { appProductUsageReport, isAppProductUsageReport } from './appProductUsageReport.js'
 import { HEALTH_MEASURES, CLI_REPORT_FAILURES } from './productHealthContract.js'
 import { PRODUCT_USAGE_ADD_PHONE_METRICS, PRODUCT_USAGE_UI_METRICS } from './productUsageContract.js'
 
@@ -84,13 +85,15 @@ it('drops names this contract does not know yet, says so once, and refuses every
   ]) expect(appProductUsageReport(refused), JSON.stringify(refused)).toBeUndefined()
 })
 
-it('announces vocabulary 3, the revision whose frame-phase and Add Phone names a Desktop waits for', () => {
-  expect(APP_USAGE_VOCABULARY).toBe(3)
+it('announces vocabulary 6 including first-arrival, invite and existing Add Phone names', () => {
+  expect(APP_USAGE_VOCABULARY).toBeGreaterThanOrEqual(6)
   for (const measure of ['frame_slow_wait', 'frame_slow_build', 'frame_slow_raster', 'frame_long_collector']) {
     expect(appProductUsageReport({ ...native, counters: { [`health_desktop_${measure}`]: 1 } })).toBeDefined()
   }
   // The Add Phone card's flow and each way into Add Phone, from a Desktop, forwarded as they are.
   const addPhone = { ...native, counters: { ui_desktop_phone_offer_started: 1, ui_desktop_phone_offer_ok: 1,
+    ui_desktop_phone_offer_after_work_started: 1, ui_desktop_phone_offer_after_work_cancelled: 1,
+    ui_desktop_phone_offer_away_waited_ok: 1, ui_desktop_phone_offer_away_finished_unknown: 1,
     ui_desktop_phone_offer_cancelled: 1, ui_desktop_phone_offer_over_1m: 1,
     ...Object.fromEntries(PRODUCT_USAGE_ADD_PHONE_METRICS.map(metric => [metric, 1])) } }
   expect(appProductUsageReport(addPhone)).toBe(addPhone)
@@ -98,4 +101,61 @@ it('announces vocabulary 3, the revision whose frame-phase and Add Phone names a
     'ui_desktop_add_phone_menu', 'ui_desktop_add_phone_account', 'ui_desktop_add_phone_machines', 'ui_desktop_add_phone_command'])
   // Only a Desktop report with its context files them: not the legacy UI-only form.
   expect(appProductUsageReport({ ...old, counters: { ui_desktop_add_phone_menu: 1 } })).toBeUndefined()
+})
+
+it('forwards returning offers, every skip reason and every pairing source in vocabulary 6', () => {
+  expect(APP_USAGE_VOCABULARY).toBeGreaterThanOrEqual(6)
+  const metrics = [
+    ...['started', 'ok', 'cancelled', 'unknown', 'under_1s', 'over_1m'].map(x => `ui_desktop_phone_offer_returning_${x}`),
+    ...['has_phone', 'no_device_list', 'already_shown', 'stopped', 'cap_reached', 'not_signed_in',
+      'viewer', 'card_showing', 'no_storage', 'account_changed', 'read_limit'].map(x => `ui_desktop_phone_offer_skipped_${x}`),
+    ...['offer', 'titlebar', 'menu', 'account', 'machines', 'command'].map(x => `ui_desktop_add_phone_paired_${x}`),
+  ]
+  for (const metric of metrics) {
+    const report = { ...native, counters: { [metric]: 1 } }
+    expect(appProductUsageReport(report), metric).toEqual(report)
+  }
+})
+
+it('forwards Import agent outcomes in vocabulary 7 (task #2379)', () => {
+  expect(APP_USAGE_VOCABULARY).toBeGreaterThanOrEqual(7)
+  const report = { ...native, counters: Object.fromEntries(['started', 'ok', 'failed', 'cancelled', 'unknown', 'over_1m']
+    .map(measure => [`ui_desktop_agent_import_${measure}`, 1])) }
+  expect(appProductUsageReport(report)).toBe(report)
+})
+
+it('forwards an opened agent Browser from a Desktop in vocabulary 9, and only the name', () => {
+  expect(APP_USAGE_VOCABULARY).toBeGreaterThanOrEqual(9)
+  const report = { ...native, counters: { ...native.counters, agent_browser_opened: 3 } }
+  expect(appProductUsageReport(report)).toBe(report)
+  // Only a Desktop report with its context files it, and never the daemon's own agent browser counts.
+  expect(appProductUsageReport({ ...old, counters: { agent_browser_opened: 1 } })).toBeUndefined()
+  expect(appProductUsageReport({ ...native, counters: { agent_browser_start_ok: 1 } })).toBeUndefined()
+  // An older vocabulary's names are forwarded as before.
+  const older = { ...native, counters: { ui_desktop_agent_import_ok: 1, ui_desktop_add_phone_paired_menu: 1 } }
+  expect(appProductUsageReport(older)).toBe(older)
+})
+
+it('forwards an older Desktop\'s report without its Hachi names, and says so once', () => {
+  // Gone with Hachi (#5466): a Desktop from before still counts its window's, and its report is not refused for it.
+  expect(appProductUsageReport({ ...native, counters: { ui_desktop_hachi_switch_on: 1, ui_desktop_sign_in_ok: 1 } }))
+    .toEqual({ ...native, counters: { ui_desktop_sign_in_ok: 1, health_desktop_report_unknown_metric: 1 } })
+  expect(appProductUsageReport({ ...native, counters: { hachi_open_failed_home_asleep: 1, ui_desktop_layout_chosen_list: 1 } }))
+    .toEqual({ ...native, counters: { ui_desktop_layout_chosen_list: 1, health_desktop_report_unknown_metric: 1 } })
+  // Hachi's names alone are refused as any report of unknown names alone is, as at the backend.
+  expect(appProductUsageReport({ ...native, counters: { ui_desktop_hachi_open_tab: 1 } })).toBeUndefined()
+})
+
+it('forwards the Layout palette\'s choice from a Desktop in vocabulary 11, and never from an older report', () => {
+  expect(APP_USAGE_VOCABULARY).toBe(11)
+  const report = { ...native, counters: { ui_desktop_layout_chosen_list: 1, ui_desktop_layout_chosen_grid: 1 } }
+  expect(appProductUsageReport(report)).toBe(report)
+  expect(appProductUsageReport({ ...old, counters: { ui_desktop_layout_chosen_list: 1 } })).toBeUndefined()
+})
+
+it('forwards Team account removal outcomes in vocabulary 8 (2026-11-10)', () => {
+  expect(APP_USAGE_VOCABULARY).toBeGreaterThanOrEqual(8)
+  const report = { ...native, counters: Object.fromEntries(['started', 'ok', 'failed', 'cancelled', 'unknown', 'under_1s']
+    .map(measure => [`ui_desktop_team_account_removal_${measure}`, 1])) }
+  expect(appProductUsageReport(report)).toBe(report)
 })

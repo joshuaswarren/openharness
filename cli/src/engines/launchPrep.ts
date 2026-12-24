@@ -1,14 +1,13 @@
 /**
- * What a launch prepares in the person's files before the engine starts: the folder trust an engine asks
- * about, and a conversation's history made resumable. Composed from each engine's launch contract (data,
- * engines/{claude,codex}/launch.ts) and the kit's mechanics (kit/folderTrust.ts, kit/resumeRepair.ts), so the
- * launch paths (core/agents/create.ts, launches.ts, launch.ts) name no engine. Both run in core, in line: a
- * launch is session control and waits on no engine worker (docs/design/2026-10-08-engine-launch.md).
+ * Folder trust before launch, from the engine's declared contract. History repair is prepared in the supervised
+ * worker; its explicit inline/older-master implementation lives in resumePreparation.ts, outside core's closure.
  */
 import { join } from 'node:path'
-import { homeRoots, launchHomeOf } from '../lib/engineHomes.js'
+import { launchHomeOf } from '../lib/engineHomes.js'
+import { hashOf } from '../lib/log.js'
+import { homeIsNetworkOrDevice } from './kit/homeAdoption.js'
 import { recordTrustIn, trustsIn } from './kit/folderTrust.js'
-import { repairHistory } from './kit/resumeRepair.js'
+import { recordInheritedMcp } from './kit/inheritedMcp.js'
 import { launchContract } from './launches.js'
 import type { AgentEngine } from './types.js'
 
@@ -16,8 +15,11 @@ import type { AgentEngine } from './types.js'
 export interface FolderTrust {
   /** Whether the engine already trusts `path`. */
   trusts(path: string): boolean
-  /** Record trust in `path`: never removes anything, and leaves a file it cannot safely extend alone. */
+  /** Record trust in `path`: never removes anything, and leaves a file it cannot safely extend alone. The folder's other
+   *  question, the MCP servers it inherits, is answered with it. */
   record(path: string): 'trusted' | 'already' | 'skipped'
+  /** The trust alone, for a folder whose other question the person has met already. */
+  recordTrust(path: string): 'trusted' | 'already' | 'skipped'
 }
 
 /**
@@ -26,32 +28,32 @@ export interface FolderTrust {
  * may have moved it since.
  */
 export function folderTrust(engine: AgentEngine, profile?: string | null, environment?: NodeJS.ProcessEnv): FolderTrust | null {
-  const trust = launchContract(engine)?.trust
+  const contract = launchContract(engine)
+  const trust = contract?.trust
   if (!trust) return null
-  const file = (): string => join(launchHomeOf(trust.home, profile, environment), trust.file)
-  return { trusts: (path) => trustsIn(trust, file(), path), record: (path) => recordTrustIn(trust, file(), path) }
-}
-
-/** The session a resume relaunches. `codexHome` is the agent's own engine home, the row's profile. */
-export interface ResumeSource {
-  engine: string
-  sessionId: string
-  transcriptPath?: string | null
-  codexHome?: string | null
-}
-
-/**
- * Make a stopped conversation's history resumable, before the engine is launched on it. `repairedBytes`,
- * set only when something was repaired, is the history's new length: a tail of that file moves there.
- */
-export function prepareResume(source: ResumeSource): { repairedItems: number; repairedBytes?: number; backupPath?: string } {
-  const contract = launchContract(source.engine)?.resumeRepair
-  if (!contract || !source.sessionId) return { repairedItems: 0 }
-  // The agent's own profile, else every home the person moved too (lib/engineHomes.ts): a rollout in a moved
-  // CODEX_HOME was refused as outside the profile, so a restart or reopen failed after Codex had stopped.
-  const { home, folder } = contract.sessions
-  const roots = (source.codexHome ? [source.codexHome] : homeRoots(home.setting)).map((root) => join(root, folder))
-  return repairHistory(contract, source.sessionId, source.transcriptPath, roots)
+  const home = (): string => launchHomeOf(trust.home, profile, environment)
+  const file = (): string => join(home(), trust.file)
+  // Windows: a network or device home counts as no trust file. Opening it could start an outbound connection.
+  const network = (): boolean => homeIsNetworkOrDevice(home())
+  const recordTrust: FolderTrust['recordTrust'] = (path) => network() ? 'skipped' : recordTrustIn(trust, file(), path)
+  return {
+    trusts: (path) => !network() && trustsIn(trust, file(), path),
+    recordTrust,
+    record: (path) => {
+      if (network()) return 'skipped'
+      const recorded = recordTrust(path)
+      // The folder's other question, asked as the engine starts there: the MCP servers it inherits from above. A folder
+      // Harness trusts for its agent is one whose questions are Harness's, so it is answered here too, by its default.
+      const mcp = contract.inheritedMcp
+      if (mcp) {
+        try {
+          const settled = recordInheritedMcp(mcp, path, launchHomeOf(mcp.user.home, profile, environment))
+          if (settled.length) console.log(`[launch] ${engine}: continues without the ${settled.length} MCP servers it found above ${hashOf(path)}, as its question does by default`)
+        } catch { /* the engine asks, as before */ }
+      }
+      return recorded
+    },
+  }
 }
 
 /** What `prepareResume` repairs in `engine`'s history, in the daemon's log's words. */

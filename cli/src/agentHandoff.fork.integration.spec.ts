@@ -1,6 +1,7 @@
 // Cross-unit seams of the A2/A3 fork handoff, with the real modules on each side rather than fakes:
 //  - the fork record as cli.ts builds it at `agent_fork` → registry.openPendingAgent (normalizer) → the stopped
 //    copy (StoppedAgentStore save/get, through strictPersistedRow) → lib/agentHandoff.ts inheritance;
+//  - the same record through the fork's first hook (registry.register) → lib/agentTokenUsage.ts's count;
 //  - lib/agentHandoff.ts's transcript gate and lookup wired to the real registry.validTranscriptPath and
 //    sessionRepair.findResumedTranscript, as cli.ts wires them (`backend.handoffRequestProvider`);
 //  - lib/handoffDiscovery.ts (through cli.ts's `handoffProviderDeps`) over the real sessionRepair searches: Claude only
@@ -12,6 +13,14 @@ import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { RegisteredSession } from './lib/registry.js'
+import { REGISTRY_WRITE_DEADLINE_MS } from './lib/registryPersistence.js'
+
+// A registry write the disk stalls past its deadline fails by design (the product's 5 s bound); no case here means it
+// to. A loaded runner expired one (#5240): the deadline, and the clock a write checks it on, are held off the host's.
+vi.mock('node:perf_hooks', async original => ({ ...await original<object>(), performance: { now: () => 0 } }))
+const deadline = await vi.hoisted(() => import('./testing/registryDeadline.js'))
+vi.mock('node:fs/promises', original => deadline.slowSyncFsPromises(original))
+beforeEach(() => { deadline.holdRegistryDeadline(REGISTRY_WRITE_DEADLINE_MS) })
 
 const CHANGE = '0123456789abcdef0123456789abcdef'
 const OTHER_CHANGE = 'fedcba9876543210fedcba9876543210'
@@ -126,10 +135,10 @@ describe('fork record → registry → stopped copy → inheritance (real module
       // Rebound after the fork: only a RECORDED session may still be inherited.
       registeredAt: t0 - 3_600_000, boundAt: t0 + 60_000, projectDir: 'ws',
     } as unknown as RegisteredSession
-    const fork = m.registry.openPendingAgent({
+    const fork = (await m.registry.openPendingAgent({
       engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%7' }], cwd: ws,
       forkedFrom: forkOriginAsCliBuildsIt(parent, 'harness Devops'),
-    })!
+    }))!
     return { parent, parentFile, fork }
   }
 
@@ -169,6 +178,18 @@ describe('fork record → registry → stopped copy → inheritance (real module
     }
   })
 
+  it('a fork cleared before any hook had bound it hands over nothing of its source', async () => {
+    const m = await modules()
+    const { parent, fork } = await forkOfParent(m)
+    const transcriptPath = join(projects, '-ws', `${FOUND_SESSION}.jsonl`)
+    writeFileSync(transcriptPath, JSON.stringify({ sessionId: FOUND_SESSION, type: 'system', cwd: ws, timestamp: iso(Date.now()) }) + '\n')
+    await m.registry.register({ sessionId: FOUND_SESSION, transcriptPath, tmuxPane: '%7', cwd: ws, source: 'clear' })
+    const cleared = m.registry.byAgent(fork.agentId)!
+    expect(cleared.sessionId).toBe(FOUND_SESSION)
+    const { file } = await m.prepareAgentHandoff(cliDeps(m, [parent, cleared]), { agentId: fork.agentId, changeId: CHANGE, targetEngine: 'codex' })
+    expect(file ? handoffMd(fork.agentId) : '').not.toContain('PRE-FORK ask')
+  })
+
   it('a recorded transcript that moved is found again by session id through the real lookup', async () => {
     const m = await modules()
     const { parent, parentFile, fork } = await forkOfParent(m)
@@ -193,6 +214,27 @@ describe('fork record → registry → stopped copy → inheritance (real module
     await expect(m.prepareAgentHandoff(cliDeps(m, [parent, fork]), { agentId: fork.agentId, changeId: CHANGE, targetEngine: 'codex' }))
       .rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
     expect(existsSync(join(ws, '.harness'))).toBe(false)
+  })
+})
+
+describe('fork record → registry → its first hook → what it counts (real modules)', () => {
+  it('a bound fork counts its own tokens, not those of the conversation it copied', async () => {
+    const m = await modules()
+    const { AgentTokenUsageCache } = await import('./lib/agentTokenUsage.js')
+    const fork = (await m.registry.openPendingAgent({
+      engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%8' }], cwd: ws, forkedFrom: { agentId: 'parent-1', name: 'Parent', sessionId: PARENT_SESSION },
+    }))!
+    // Claude's copy names the fork's session on every record and keeps the source's times.
+    const answer = (id: string, at: number, output: number): string => JSON.stringify({ type: 'assistant', sessionId: FOUND_SESSION, timestamp: iso(at),
+      requestId: id, message: { id, usage: { input_tokens: 0, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } }) + '\n'
+    const transcriptPath = join(projects, '-ws', `${FOUND_SESSION}.jsonl`)
+    mkdirSync(join(transcriptPath, '..'), { recursive: true })
+    writeFileSync(transcriptPath, answer('copied', fork.registeredAt - 60_000, 1_000) + answer('own', fork.registeredAt + 60_000, 7))
+    await m.registry.register({ sessionId: FOUND_SESSION, transcriptPath, tmuxPane: '%8', cwd: ws })
+    const bound = m.registry.byAgent(fork.agentId)!
+    expect(bound.sessionId).toBe(FOUND_SESSION)
+    const usage = new AgentTokenUsageCache(join(data, 'usage'))
+    try { expect((await usage.read(bound))?.totalTokens).toBe(7) } finally { usage.dispose(); await usage.settled() }
   })
 })
 
@@ -276,7 +318,7 @@ describe('discovery through the real Claude process record (handoffDiscovery ↔
     const marker = startMarker()
     ownFile(Date.parse(marker) + 500)
     processRecord(FOUND_SESSION, marker)
-    const holder = m.registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%9' }], cwd: ws })!
+    const holder = (await m.registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%9' }], cwd: ws }))!
     new m.StoppedAgentStore(join(data, 'stopped-agents')).save({ ...holder, sessionId: FOUND_SESSION, active: false })
     await expect(ask(m, cliDeps(m, [unbound(marker)]))).rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
   })
@@ -286,7 +328,7 @@ describe('discovery through the real Claude process record (handoffDiscovery ↔
     const marker = startMarker()
     ownFile(Date.parse(marker) + 500)
     processRecord(FOUND_SESSION, marker)
-    const other = m.registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%10' }], cwd: ws })!
+    const other = (await m.registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%10' }], cwd: ws }))!
     const store = new m.StoppedAgentStore(join(data, 'stopped-agents'))
     store.save({ ...other, sessionId: 'unrelated-session', active: false })
     // Readable and not the holder: discovery goes ahead.

@@ -25,17 +25,19 @@
  * sharing of one shared with this account changed), after each change made here, and every few minutes
  * while anything is shared either way.
  */
-import { homedir } from 'node:os'
-import { isAbsolute, join, resolve } from 'node:path'
-import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { isAbsolute, join, parse, resolve, sep, win32 } from 'node:path'
+import { statSync } from 'node:fs'
 import type { CoreApi, CorePorts, GuestLaunchInput, ServiceRequests } from '../core/api.js'
 import { createGuestAccounts, guestHomeRoot, guestWorkspaceFor, type SharedFolder } from '../lib/guestAccounts.js'
 import { guestHelperStatus, installGuestHelper, type GuestHelperInstallResult, type GuestHelperState } from '../lib/guestHelperInstall.js'
-import { createOwnerSubscriptions } from '../lib/ownerSubscriptions.js'
+import { codeOrLength, errorKind } from '../lib/log.js'
+import { codeOf, lineOf, type KnownLines } from '../lib/knownLine.js'
+import { atomicWriteJson, jsonObject, readState, requireState } from '../lib/secureState.js'
+import { createWindowsGuestAccounts } from '../lib/windows/windowsGuestAccounts.js'
 import { failed, type PortFailure, type ShareMember, type SharedMachinesPort, type SharePolicy,
   type SharedTrustPeer } from '../lib/sharedMachinesPort.js'
-import { startSubscriptionRelay } from '../lib/subscriptionRelay.js'
 import { createGuestLaunches, type GuestLaunches } from './guestLaunches.js'
+import { accountHome } from '../lib/accountHome.js'
 
 /** The request shared machines answers for the apps, declared in core/api.ts for the core to route. */
 export { SHARED_MACHINES_REQUESTS } from '../core/api.js'
@@ -64,7 +66,7 @@ export interface SharedMachinesDeps {
   file: string
   setTimer: (fn: () => void, ms: number) => { cancel(): void }
   log: (line: string) => void
-  /** Guests' harnesses (services/guestLaunches.ts): their OS accounts and the owner's subscription relay. */
+  /** Guests' harnesses (services/guestLaunches.ts): their OS accounts, the owner's folders and the pane's command. */
   guests: GuestLaunches
   /** Whether guest access is on here (lib/guestHelperInstall.ts), and turning it on: the owner's one admin prompt. */
   guestAccess: () => Promise<GuestHelperState>
@@ -78,10 +80,20 @@ export interface SharedMachinesDeps {
 const OFF: LocalPolicy = { emails: [], sameDomain: false, folders: [] }
 
 export function readPolicy(file: string): LocalPolicy {
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf-8')) as Partial<LocalPolicy>
-    return { emails: normalizeEmails(raw.emails) ?? [], sameDomain: raw.sameDomain === true, folders: normalizeFolders(raw.folders) ?? [] }
-  } catch { return OFF }
+  const read = readState(file, 'cache', jsonObject)
+  return policyOf(read.state === 'ok' ? read.value : null)
+}
+
+/** The policy a change or a refresh starts from. One that cannot be read now throws (StateFileUnreadable): read as off,
+ *  it would be told to the backend, written over the file and taken from the guests. */
+function policyToChange(file: string): LocalPolicy {
+  return policyOf(requireState(file, jsonObject, 'cache'))
+}
+
+function policyOf(saved: Record<string, unknown> | null): LocalPolicy {
+  if (!saved) return OFF
+  const raw = saved as Partial<LocalPolicy>
+  return { emails: normalizeEmails(raw.emails) ?? [], sameDomain: raw.sameDomain === true, folders: normalizeFolders(raw.folders) ?? [] }
 }
 
 /** Folders as the owner shares them: full paths, each once, never /; null when one is not. One a line in the
@@ -93,28 +105,44 @@ export function normalizeFolders(raw: unknown): SharedFolder[] | null {
     const { path, write } = (folder ?? {}) as { path?: unknown; write?: unknown }
     if (typeof path !== 'string' || !isAbsolute(path) || path.length > 4096 || /[\t\n\r\0]/.test(path) || typeof write !== 'boolean') return null
     const resolved = resolve(path)
-    if (resolved === '/' || folders.some((f) => f.path === resolved)) return null
+    if (resolved === parse(resolved).root || folders.some((f) => f.path === resolved)) return null
     folders.push({ path: resolved, write })
   }
   return folders
 }
 
+/** Whether two resolved paths name one folder on [platform]: Windows has one spelling per folder, so it ignores
+ *  case there (`c:\\programdata\\harnessguests` must not slip past the guests' root); POSIX paths are exact. */
+export function sameSharedPath(a: string, b: string, platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/** Whether [path] is [root] or inside it, with Windows' one-spelling rule. */
+export function withinSharedPath(path: string, root: string, platform: NodeJS.Platform = process.platform): boolean {
+  if (sameSharedPath(path, root, platform)) return true
+  const separator = platform === 'win32' ? win32.sep : sep
+  return platform === 'win32'
+    ? path.toLowerCase().startsWith(`${root.toLowerCase()}${separator}`)
+    : path.startsWith(`${root}${separator}`)
+}
+
 /** The helper's own rules, said here first in words: a folder of the owner's, on this computer, never its whole
  *  home or a guest's. */
-export function ownerFolderProblem(path: string, home = homedir(), guests = guestHomeRoot(), uid = process.getuid?.()): string | null {
+export function ownerFolderProblem(path: string, home = accountHome(), guests = guestHomeRoot(), uid = process.getuid?.()): string | null {
   let info
   try { info = statSync(path) } catch { return `No such folder on this computer: ${path}` }
   if (!info.isDirectory()) return `Not a folder: ${path}`
-  if (resolve(path) === resolve(home)) return 'Your whole home folder cannot be shared. Choose a folder in it.'
-  if (path === guests || path.startsWith(`${guests}/`)) return `This folder belongs to someone you share with and can't be shared: ${path}`
+  if (sameSharedPath(resolve(path), resolve(home))) return 'Your whole home folder cannot be shared. Choose a folder in it.'
+  // The guests' own tree: their host homes and records, which the setup task owns (`\` or `/`, by platform).
+  const guestRoot = resolve(guests)
+  const resolved = resolve(path)
+  if (withinSharedPath(resolved, guestRoot)) return `This folder belongs to someone you share with and can't be shared: ${path}`
   if (uid !== undefined && info.uid !== uid) return `Only your own folders can be shared: ${path}`
   return null
 }
 
 function writePolicy(file: string, policy: LocalPolicy): void {
-  const temp = `${file}.${process.pid}.tmp`
-  writeFileSync(temp, JSON.stringify(policy, null, 2), { mode: 0o600 })
-  renameSync(temp, file)
+  atomicWriteJson(file, policy, 'cache')
 }
 
 /** Addresses trimmed, lower case, each once; null when one is not an address or there are too many. */
@@ -147,16 +175,46 @@ export function trustedKeys(local: LocalPolicy, remote: SharePolicy): SharedTrus
     .flatMap((m) => m.machines.map((machine) => ({ ...machine, label: `${machine.label || 'Machine'} · ${m.email}`, email: m.email })))
 }
 
-const answerFailure = (f: PortFailure): Record<string, unknown> => ({ error: f.failed.code, message: f.failed.message })
+type SharedMachineLineKind = 'not_shared' | 'public_domain' | 'not_found' | 'unreachable' | 'refused'
 
-/** The real guests: OS accounts through the helper, the owner's sign-ins read where the engines keep them. */
-function machineGuests(log: (line: string) => void, file: string): GuestLaunches {
+/** What the owner reads when the backend refused: these words alone, never the backend's own, which reached the
+ *  Desktop as they came (#5366). */
+export const SHARED_MACHINE_LINES: KnownLines<SharedMachineLineKind> = {
+  not_shared: 'This machine is not shared with you.',
+  public_domain: 'Sharing with a public email domain isn\'t offered.',
+  not_found: 'Machine not found.',
+  unreachable: 'The Harness backend could not be reached. Try again in a moment.',
+  refused: 'Harness refused it ({status}). Try again in a moment.',
+}
+
+/** The line each code the backend or the port says is read as; any other code is `refused`. */
+export const KIND_OF_CODE: Readonly<Record<string, SharedMachineLineKind>> = {
+  NOT_SHARED: 'not_shared', PUBLIC_DOMAIN: 'public_domain', NOT_FOUND: 'not_found',
+  UNAVAILABLE: 'unreachable', NOT_SIGNED_IN: 'unreachable', AUTH_UNAVAILABLE: 'unreachable',
+  BACKEND_UNREACHABLE: 'unreachable', BACKEND_TIMEOUT: 'unreachable', BACKEND_BAD_RESPONSE: 'unreachable',
+}
+
+/** A refusal as the Desktop is told it: the code only when it has a code's shape, and a fixed line by that code.
+ *  A thrown error (the core's op, or this service's link to the core) reaches here as a 502 with its code, or
+ *  UNAVAILABLE (lib/sharedMachinesPort.ts). Logged by status and code, never the message (#5366). */
+export function answerFailure(f: PortFailure, log: (line: string) => void): Record<string, unknown> {
+  const { status, code } = f.failed
+  log(`refused: ${status} ${codeOrLength(code)}`)
+  const error = codeOf(code, status === 502 ? 'UNAVAILABLE' : 'REFUSED')
+  return { error, message: lineOf(SHARED_MACHINE_LINES, Object.hasOwn(KIND_OF_CODE, error) ? KIND_OF_CODE[error] : 'refused', { status }) }
+}
+
+/** The real guests: OS accounts through the setup task on Windows, the helper elsewhere, the owner's sign-ins
+ *  read where the engines keep them. Exported with its platform so a test proves both accounts' sides. */
+export function machineGuests(log: (line: string) => void, file: string, platform: NodeJS.Platform = process.platform): GuestLaunches {
   return createGuestLaunches({
-    accounts: createGuestAccounts(),
+    accounts: platform === 'win32'
+      ? createWindowsGuestAccounts({ ownerHome: accountHome() })
+      : createGuestAccounts(),
     helperState: async () => (await guestHelperStatus()).state,
     folders: () => readPolicy(file).folders,
-    startRelay: () => startSubscriptionRelay({ owner: createOwnerSubscriptions(), log: (line) => log(`relay · ${line}`) }),
     ...(process.env.LANG ? { lang: process.env.LANG } : {}),
+    platform,
     log: (line) => log(`guest ${line}`),
   })
 }
@@ -192,7 +250,7 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
   if (overrides.ports) {
     overrides.ports.sharedMachines = {
       guestLaunch: (input) => guests.launch(input),
-      stop: async () => { timer?.cancel(); await guests.stop() },
+      stop: () => { timer?.cancel() },
     }
   }
   let timer: { cancel(): void } | null = null
@@ -203,7 +261,7 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
 
   /** Publish this machine's policy and trust whom it names; pin the machines shared with this account. */
   const refresh = async (port: SharedMachinesPort): Promise<void> => {
-    const local = readPolicy(deps.file)
+    const local = policyToChange(deps.file)
     const desired: { pins?: SharedTrustPeer[]; keys?: SharedTrustPeer[] } = {}
     const shared = await port.shared()
     if (!failed(shared)) {
@@ -214,19 +272,23 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
     }
     let remote = await port.policy()
     // The backend is told again what this machine holds, whenever it says otherwise (a write that failed,
-    // a backend that lost it, the owner's domain now public).
+    // a backend that lost it, the owner's domain now public). What it then holds is kept here, as `set` keeps it:
+    // it drops an address it never shares with (the owner's own), and a policy still naming one read back as
+    // different at every read, so it was written again every two minutes and each write had every member's
+    // apps re-read their machines (Diego's, every 1 to 3 minutes, 2026-10-28).
     if (!failed(remote) && !samePolicy(local, remote)) {
-      const sameDomain = local.sameDomain && !!remote.domain
-      remote = await port.publish(local.emails, sameDomain)
-      if (!failed(remote) && sameDomain !== local.sameDomain) writePolicy(deps.file, { ...local, sameDomain })
+      remote = await port.publish(local.emails, local.sameDomain && !!remote.domain)
+      if (!failed(remote) && !samePolicy(local, remote)) {
+        writePolicy(deps.file, { ...local, emails: remote.emails, sameDomain: remote.sameDomain })
+      }
     }
     if (!failed(remote)) desired.keys = shares(local) ? trustedKeys(local, remote) : []
     if (desired.pins || desired.keys) {
       const held = await port.trust(desired)
-      if (failed(held)) deps.log(`could not update the trust stores: ${held.failed.message}`)
+      if (failed(held)) deps.log(`could not update the trust stores: ${codeOrLength(held.failed.code)}`)
     }
-    // A guest sharing no longer names spends nothing more of the owner's subscriptions and keeps none of the
-    // owner's folders; every guest it names has the folders the owner shares.
+    // A guest sharing no longer names keeps none of the owner's folders; every guest it names has the folders
+    // the owner shares.
     if (!failed(remote)) await syncGuests(local, remote.domain, remote.members.map((m) => m.email))
   }
 
@@ -239,7 +301,7 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
     reading = (async () => {
       do {
         again = false
-        await refresh(port).catch((error: unknown) => deps.log(`read failed: ${error instanceof Error ? error.message : String(error)}`))
+        await refresh(port).catch((error: unknown) => deps.log(`read failed: ${errorKind(error)}`))
       } while (again)
     })().finally(() => {
       reading = null
@@ -255,14 +317,16 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
 
   if (port) {
     schedule(port, START_MS)
-    core.account.onNotice((notice) => { if (notice.type === 'machines_changed') schedule(port, NOTICE_MS) })
+    // A harness shared or taken back (`harness_shares`) changes no machine's sharing: read again on every one of those, every
+    // member's daemon followed each invitation with this read (review of #1977, 2026-10-28).
+    core.account.onNotice((notice) => { if (notice.type === 'machines_changed' && notice.reason !== 'harness_shares') schedule(port, NOTICE_MS) })
   }
 
   const view = async (): Promise<Record<string, unknown>> => {
     const local = readPolicy(deps.file)
     const remote = port ? await port.policy() : null
     if (!remote || failed(remote)) {
-      return { ...local, domain: null, members: [], ...(remote ? answerFailure(remote) : { error: 'NOT_SIGNED_IN' }) }
+      return { ...local, domain: null, members: [], ...(remote ? answerFailure(remote, deps.log) : { error: 'NOT_SIGNED_IN' }) }
     }
     return { ...local, sameDomain: local.sameDomain && !!remote.domain, domain: remote.domain,
       members: remote.members.filter((m) => names(local, remote.domain, m))
@@ -284,8 +348,8 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
           }
           if (!port) return { error: 'NOT_SIGNED_IN', message: 'Sign in to share this machine.' }
           const published = await port.publish(emails, payload.sameDomain)
-          if (failed(published)) return answerFailure(published)
-          writePolicy(deps.file, { ...readPolicy(deps.file), emails: published.emails, sameDomain: published.sameDomain })
+          if (failed(published)) return answerFailure(published, deps.log)
+          writePolicy(deps.file, { ...policyToChange(deps.file), emails: published.emails, sameDomain: published.sameDomain })
           await read(port)
           return view()
         }
@@ -293,8 +357,8 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
         case 'remove': {
           if (typeof payload.machineId !== 'string') return { error: 'BAD_REQUEST' }
           if (!port) return { error: 'NOT_SIGNED_IN', message: 'Sign in to add a shared machine.' }
-          const done = payload.action === 'add' ? await port.add(payload.machineId) : await port.remove(payload.machineId)
-          if (failed(done)) return answerFailure(done)
+          const done = await (payload.action === 'add' ? port.add(payload.machineId) : port.remove(payload.machineId))
+          if (failed(done)) return answerFailure(done, deps.log)
           await read(port)
           return { ok: true }
         }
@@ -310,7 +374,7 @@ export function startSharedMachines(core: CoreApi, overrides: Partial<SharedMach
           if (!folders) return { error: 'BAD_REQUEST', message: `Choose up to ${SHARED_FOLDERS_MAX} folders, each by its full path.` }
           const problem = folders.map((f) => deps.folderProblem(f.path)).find((p) => p !== null)
           if (problem) return { error: 'BAD_REQUEST', message: problem }
-          const local = { ...readPolicy(deps.file), folders }
+          const local = { ...policyToChange(deps.file), folders }
           writePolicy(deps.file, local)
           // Given to every guest now (or taken back), not at their next harness.
           if (port) await read(port)

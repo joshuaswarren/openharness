@@ -1,0 +1,590 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+/// One row of an agent's conversation as chat (`chat/chat_view.dart`).
+enum ChatRole { user, assistant, tool }
+
+class ChatItem {
+  ChatItem.user(this.text) : role = ChatRole.user, toolId = null, tool = null;
+
+  ChatItem.assistant(this.text, {this.commentary = false})
+    : role = ChatRole.assistant,
+      toolId = null,
+      tool = null;
+
+  ChatItem.tool({required this.toolId, required this.tool, required this.text})
+    : role = ChatRole.tool;
+
+  final ChatRole role;
+
+  /// The words: what was asked, what was answered, or what a tool was given (its command, its file).
+  String text;
+
+  /// What the agent says on the way rather than as its answer (Codex's commentary): drawn quieter.
+  bool commentary = false;
+
+  final String? toolId;
+  final String? tool;
+
+  /// A tool's end has arrived.
+  bool toolDone = false;
+  bool toolError = false;
+
+  /// The conversation went on past it. Without its end too, how it went is not known.
+  bool toolOver = false;
+}
+
+/// Where a conversation's first read stands. [unavailable]: the machine cannot give this chat at all (a shared
+/// agent's owner, or the person's own computer carrying it, runs a Harness from before shared chat), so asking again
+/// does not help.
+enum ChatLoad { idle, loading, loaded, failed, unavailable }
+
+/// What a [ChatHistoryReader] throws when the machine cannot give the chat at all, rather than failed this once.
+class ChatUnavailable implements Exception {
+  const ChatUnavailable({this.computer});
+
+  /// The person's own computer whose Harness is too old for it, by its name; null for a shared agent's owner's.
+  final String? computer;
+}
+
+/// What `session_get` answers with: a page of the conversation's events, oldest first.
+typedef ChatHistoryPage = ({
+  List<Map<String, dynamic>> events,
+  bool hasMore,
+  String? oldestCursor,
+});
+
+/// Reads a page of history: the newest one when [before] is null, else the page before that cursor.
+/// Throws when the machine could not answer.
+typedef ChatHistoryReader = Future<ChatHistoryPage> Function(String? before);
+
+/// One agent's conversation, as chat: its history read a page at a time, and its live events on top.
+///
+/// ⚠️ **Live events that land while the first page is being read wait for it, and are dropped when
+/// the page already holds them.** The read and the stream overlap: an answer written to the
+/// transcript during the read is both in the page and on its way live. See [_alreadyAtTail].
+class ChatConversation extends ChangeNotifier {
+  ChatConversation({required this.read, this.streamsText = false});
+
+  /// Tells how many history events a page asks for — transcript records, not chat rows.
+  static const pageSize = 80;
+
+  /// The most rows kept: older ones go when more arrive, as a terminal's scrollback does.
+  static const maxItems = 1500;
+
+  /// Reads a page of this conversation's history.
+  final ChatHistoryReader read;
+
+  /// The engine sends its answer in pieces (OpenCode, Kilo) rather than a block at a time.
+  final bool streamsText;
+
+  final List<ChatItem> items = [];
+  ChatLoad load = ChatLoad.idle;
+
+  /// While [load] is [ChatLoad.unavailable]: the person's own computer to update ([ChatUnavailable.computer]), null
+  /// for a shared agent's owner's.
+  String? updateOn;
+  bool hasMore = false;
+  String? _oldestCursor;
+  bool loadingOlder = false;
+
+  /// A turn is under way: the agent is working on what was last asked.
+  bool working = false;
+  DateTime? workingSince;
+
+  /// How long the last finished turn took, and whether it was stopped.
+  Duration? lastTurn;
+  bool lastTurnStopped = false;
+
+  /// Live events held while the first page is read — see the class note.
+  List<(String, Map<String, dynamic>)>? _held;
+
+  bool _disposed = false;
+
+  /// Moves on at each [forget] and each read of the newest page: a read that went out before it lands nowhere.
+  int _generation = 0;
+
+  /// Reads the newest page, once; a failed read can be asked again.
+  Future<void> open() async {
+    if (load == ChatLoad.loading || load == ChatLoad.loaded) return;
+    await readNewest();
+  }
+
+  /// Reads the newest page, whatever was read before: the rows held stay until it lands, and it replaces them. A
+  /// shared agent's chat asks it at each open of its window, whose observer follows it only from a read of its own
+  /// and knows only the cursors it handed out. A row that is the same message stays the row it was ([_keepRows]).
+  Future<void> readNewest() async {
+    final generation = ++_generation;
+    // A page before an older cursor lands nowhere: this one brings its own.
+    loadingOlder = false;
+    if (load != ChatLoad.loaded) load = ChatLoad.loading;
+    _held = [];
+    _changed();
+    try {
+      final page = await read(null);
+      if (_disposed || generation != _generation) return;
+      final before = [...items];
+      final newest = before.lastOrNull;
+      final over = newest?.toolOver ?? false;
+      items.clear();
+      for (final event in page.events) {
+        _apply(event['type'], event['payload'], live: false);
+      }
+      _keepRows(before);
+      // Its turn's end was heard live only: the page does not say it.
+      if (over && identical(items.lastOrNull, newest)) _endTools();
+      hasMore = page.hasMore;
+      _oldestCursor = page.oldestCursor;
+      load = ChatLoad.loaded;
+      final held = _held ?? const [];
+      _held = null;
+      final rows = items.length, running = _running.toList();
+      for (final (type, payload) in held) {
+        if (!_alreadyAtTail(type, payload)) {
+          _apply(type, payload, live: true);
+        } else if (type == 'tool_start' && items.length == rows) {
+          // The end of the turn before it, held too, was not of the tools the page ends on.
+          for (final tool in running) {
+            tool.toolOver = false;
+          }
+        }
+      }
+    } catch (error) {
+      if (_disposed || generation != _generation) return;
+      _held = null;
+      load = error is ChatUnavailable ? ChatLoad.unavailable : ChatLoad.failed;
+      updateOn = error is ChatUnavailable ? error.computer : null;
+    }
+    _trim();
+    _changed();
+  }
+
+  /// Puts each of [before] that was read again back in its place, so that the chat knows the row somebody is reading.
+  ///
+  /// Words said once in both say which row they are. Those said more than once ("go on") go by the row beside them. The
+  /// rows kept stay in their order: words said again after them are a new message.
+  void _keepRows(List<ChatItem> before) {
+    (ChatRole, String?, String) said(ChatItem row) =>
+        (row.role, row.toolId, row.text);
+    Map<(ChatRole, String?, String), int> once(List<ChatItem> rows) {
+      final places = <(ChatRole, String?, String), int>{};
+      for (final (i, row) in rows.indexed) {
+        places.update(said(row), (_) => -1, ifAbsent: () => i);
+      }
+      return places;
+    }
+
+    final onceBefore = once(before), onceNow = once(items);
+    final places = List<int?>.filled(items.length, null);
+    final taken = <int>{};
+    void keep(int i, int place) {
+      if (places[i] != null || place < 0 || place >= before.length) return;
+      if (said(before[place]) == said(items[i]) && taken.add(place)) {
+        places[i] = place;
+      }
+    }
+
+    var last = -1;
+    for (final (i, row) in items.indexed) {
+      if (i > 0 && places[i - 1] != null) keep(i, places[i - 1]! + 1);
+      final place = onceBefore[said(row)] ?? -1;
+      if (place > last && onceNow[said(row)] == i) keep(i, place);
+      last = places[i] ?? last;
+    }
+    for (var i = items.length - 2; i >= 0; i--) {
+      if (places[i + 1] != null) keep(i, places[i + 1]! - 1);
+    }
+    for (final (i, place) in places.indexed) {
+      if (place == null) continue;
+      items[i] = before[place]
+        ..commentary = items[i].commentary
+        ..toolDone = items[i].toolDone
+        ..toolError = items[i].toolError
+        ..toolOver = items[i].toolOver;
+    }
+  }
+
+  /// Reads the page before the oldest one held, for a reader scrolled to the top.
+  Future<void> loadOlder() async {
+    final cursor = _oldestCursor;
+    // Not while the newest page is read again ([_held]): it brings a cursor of its own.
+    if (!hasMore ||
+        cursor == null ||
+        loadingOlder ||
+        load != ChatLoad.loaded ||
+        _held != null) {
+      return;
+    }
+    loadingOlder = true;
+    _changed();
+    final generation = _generation;
+    try {
+      final page = await read(cursor);
+      if (_disposed || generation != _generation) return;
+      final older = ChatConversation(read: read, streamsText: streamsText);
+      for (final event in page.events) {
+        older._apply(event['type'], event['payload'], live: false);
+      }
+      // What is held goes on after it.
+      older._endTools();
+      items.insertAll(0, older.items);
+      older.dispose();
+      hasMore = page.hasMore;
+      _oldestCursor = page.oldestCursor;
+    } catch (_) {
+      // The top stays where it is; scrolling there again asks again.
+    } finally {
+      if (generation == _generation) {
+        loadingOlder = false;
+        _changed();
+      }
+    }
+  }
+
+  /// Lets go of everything heard, at once: a shared agent's chat whose access ended is held nowhere. Not disposed, as a
+  /// page may still listen; a read still out lands nowhere.
+  void forget() {
+    _generation++;
+    items.clear();
+    hasMore = false;
+    _oldestCursor = null;
+    loadingOlder = false;
+    _held = null;
+    working = false;
+    workingSince = null;
+    lastTurn = null;
+    lastTurnStopped = false;
+    load = ChatLoad.idle;
+    updateOn = null;
+    _changed();
+  }
+
+  /// One live event from the machine (`turn_started`, `user_message`, `text_delta`, `tool_start`,
+  /// `tool_end`, `turn_ended`).
+  void ingest(String type, Map<String, dynamic> payload) {
+    if (_disposed) return;
+    final held = _held;
+    if (held != null) {
+      held.add((type, payload));
+      // The turn's state is not in the transcript, so it is not waited for.
+      _turnState(type);
+      _changed();
+      return;
+    }
+    if (load != ChatLoad.loaded) {
+      _turnState(type);
+      _changed();
+      return;
+    }
+    _apply(type, payload, live: true);
+    _trim();
+    _changed();
+  }
+
+  void _turnState(String type) {
+    if (type == 'turn_started') {
+      working = true;
+      workingSince = DateTime.now();
+    } else if (type == 'turn_ended') {
+      working = false;
+    }
+  }
+
+  /// The events that say the tools before them are over. Their `tool_end` may never come: the machine sends none while
+  /// no terminal app is open (`TUI_ONLY_EVENTS`, cli/src/gateway/gateway.ts).
+  static const _endsTools = {
+    'turn_started',
+    'user_message',
+    'text_delta',
+    'turn_ended',
+  };
+
+  /// The tools at the end of the conversation that it has not gone on past, newest first.
+  Iterable<ChatItem> get _running => items.reversed.takeWhile(
+    (row) => row.role == ChatRole.tool && !row.toolOver,
+  );
+
+  void _endTools() {
+    for (final tool in _running) {
+      tool.toolOver = true;
+    }
+  }
+
+  void _apply(Object? type, Object? rawPayload, {required bool live}) {
+    if (type is! String) return;
+    final payload = rawPayload is Map
+        ? rawPayload.cast<String, dynamic>()
+        : const <String, dynamic>{};
+    // A page holds each end that came, so one tool after another there says nothing of the first: side by side, it may
+    // still wait for its permission. Live, whether its end was kept back is not known.
+    if (_endsTools.contains(type) || (live && type == 'tool_start')) {
+      _endTools();
+    }
+    switch (type) {
+      case 'turn_started':
+        working = true;
+        workingSince = DateTime.now();
+        _addUser(payload['userMessage']);
+      case 'user_message':
+        _addUser(payload['content']);
+      case 'text_delta':
+        final content = payload['content'];
+        if (content is! String || content.isEmpty) return;
+        final commentary = payload['commentary'] == true;
+        final last = items.isEmpty ? null : items.last;
+        if (streamsText &&
+            last != null &&
+            last.role == ChatRole.assistant &&
+            last.commentary == commentary) {
+          last.text += content;
+        } else {
+          items.add(ChatItem.assistant(content, commentary: commentary));
+        }
+      case 'tool_start':
+        final id = payload['id'];
+        items.add(
+          ChatItem.tool(
+            toolId: id is String ? id : null,
+            tool: payload['tool'] is String
+                ? payload['tool'] as String
+                : 'Tool',
+            text: toolInputSummary(payload['input']),
+          ),
+        );
+      case 'tool_end':
+        final id = payload['id'];
+        for (var i = items.length - 1; i >= 0; i--) {
+          final item = items[i];
+          if (item.role == ChatRole.tool && item.toolId == id) {
+            item.toolDone = true;
+            item.toolError = payload['isError'] == true;
+            break;
+          }
+        }
+      case 'turn_ended':
+        working = false;
+        final since = workingSince;
+        lastTurn = live && since != null
+            ? DateTime.now().difference(since)
+            : null;
+        lastTurnStopped = payload['aborted'] == true;
+        workingSince = null;
+    }
+  }
+
+  /// A request is said twice live — `turn_started` carries it, and `user_message` follows — and
+  /// drawn once.
+  void _addUser(Object? content) {
+    if (content is! String || content.trim().isEmpty) return;
+    for (var i = items.length - 1; i >= 0; i--) {
+      final item = items[i];
+      if (item.role != ChatRole.user) continue;
+      if (item.text.trim() == content.trim() && i >= items.length - 1) return;
+      break;
+    }
+    items.add(ChatItem.user(content));
+  }
+
+  /// Whether a live event held during the first read is already in what the read returned.
+  bool _alreadyAtTail(String type, Map<String, dynamic> payload) {
+    final tail = items.length > 12 ? items.sublist(items.length - 12) : items;
+    switch (type) {
+      case 'turn_started':
+      case 'user_message':
+        final text = (payload['userMessage'] ?? payload['content']);
+        return text is String &&
+            tail.any((i) => i.role == ChatRole.user && i.text == text);
+      case 'text_delta':
+        final text = payload['content'];
+        return text is String &&
+            tail.any((i) => i.role == ChatRole.assistant && i.text == text);
+      case 'tool_start':
+        return tail.any(
+          (i) => i.role == ChatRole.tool && i.toolId == payload['id'],
+        );
+      default:
+        return false;
+    }
+  }
+
+  void _trim() {
+    if (items.length > maxItems) {
+      items.removeRange(0, items.length - maxItems);
+      hasMore = false;
+    }
+  }
+
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+}
+
+/// What a tool was given, in a line: the command, the file, the search — whichever it has.
+String toolInputSummary(Object? input) {
+  String cut(String s) {
+    final line = s.trim().split('\n').first;
+    return line.length > 160 ? '${line.substring(0, 159)}…' : line;
+  }
+
+  if (input is String) return cut(input);
+  if (input is! Map) return '';
+  for (final key in const [
+    'command',
+    'cmd',
+    'file_path',
+    'path',
+    'pattern',
+    'query',
+    'url',
+    'description',
+    'prompt',
+  ]) {
+    final value = input[key];
+    if (value is String && value.trim().isNotEmpty) return cut(value);
+    if (value is List && value.isNotEmpty) return cut(value.join(' '));
+  }
+  for (final value in input.values) {
+    if (value is String && value.trim().isNotEmpty) return cut(value);
+  }
+  return '';
+}
+
+/// The conversations open as chat, one per agent and session, at most [maxOpen]: the one least
+/// recently opened goes first.
+class ChatConversations {
+  ChatConversations({required this.reader});
+
+  static const maxOpen = 6;
+
+  /// How a conversation reads its history: [machineId]'s `session_get` for [sessionId].
+  final ChatHistoryReader Function(String machineId, String sessionId) reader;
+
+  final Map<String, ChatConversation> _open = {};
+
+  /// Shared agents' conversations, one per agent, in memory only. Held apart from [_open] and not counted in [maxOpen]:
+  /// one's own chats never push one out, and the app's shared windows bound them.
+  final Map<String, ChatConversation> _shared = {};
+
+  static String _key(String machineId, String agentId, String sessionId) =>
+      '$machineId\u0000$agentId\u0000$sessionId';
+
+  /// [agentId]'s conversation [sessionId], opened (and its history read) if it is not already.
+  ///
+  /// A null [sessionId] is an agent nobody has talked to yet — OpenCode makes its session at the first message: an
+  /// empty chat, read from nowhere. Its first message gives the agent a session, and that empty chat becomes the
+  /// session's, unread: it heard the turn live ([ingest]), and the page names the session only a frame after the daemon
+  /// does, once the turn has begun. A chat of its own read then held the question alone (Pixel, 2026-11-26).
+  ChatConversation open(
+    String machineId,
+    String agentId,
+    String? sessionId, {
+    bool streamsText = false,
+  }) {
+    final key = _key(machineId, agentId, sessionId ?? '');
+    // Asked on every build of the page showing it: only a conversation not yet held reads anything.
+    // A failed read is asked again from its Retry, never by a rebuild.
+    final held =
+        _open.remove(key) ??
+        (sessionId == null ? null : _open.remove(_key(machineId, agentId, '')));
+    final conversation =
+        held ??
+        ChatConversation(
+          read: sessionId == null
+              ? (_) async => (
+                  events: const <Map<String, dynamic>>[],
+                  hasMore: false,
+                  oldestCursor: null,
+                )
+              : reader(machineId, sessionId),
+          streamsText: streamsText,
+        );
+    _open[key] = conversation;
+    if (held != null) return conversation;
+    // Let go of, not disposed: a page still showing one keeps it, and it simply hears no more.
+    while (_open.length > maxOpen) {
+      _open.remove(_open.keys.first);
+    }
+    unawaited(conversation.open());
+    return conversation;
+  }
+
+  /// A live event for [agentId]'s session — nothing when it is not open as chat. The empty chat of an agent with no
+  /// session yet hears whichever session it begins ([open]).
+  void ingest(
+    String machineId,
+    String agentId,
+    String? sessionId,
+    String type,
+    Map<String, dynamic> payload,
+  ) {
+    for (final entry in _open.entries) {
+      final parts = entry.key.split('\u0000');
+      if (parts[0] != machineId || parts[1] != agentId) continue;
+      if (sessionId != null && parts[2] != sessionId && parts[2] != '') {
+        continue;
+      }
+      entry.value.ingest(type, payload);
+    }
+  }
+
+  /// [agentId]'s shared conversation on [machineId], opened (and its history read through [read]) if it is not already.
+  ChatConversation openShared(
+    String machineId,
+    String agentId,
+    ChatHistoryReader read,
+  ) {
+    final key = _key(machineId, agentId, '');
+    final held = _shared[key];
+    if (held != null) return held;
+    final conversation = ChatConversation(read: read);
+    _shared[key] = conversation;
+    unawaited(conversation.open());
+    return conversation;
+  }
+
+  ChatConversation? sharedOf(String machineId, String agentId) =>
+      _shared[_key(machineId, agentId, '')];
+
+  /// Live events for a shared agent, oldest first — nothing when its chat is not open.
+  void ingestShared(
+    String machineId,
+    String agentId,
+    List<Map<String, dynamic>> events,
+  ) {
+    final conversation = _shared[_key(machineId, agentId, '')];
+    if (conversation == null) return;
+    for (final event in events) {
+      final type = event['type'];
+      final payload = event['payload'];
+      if (type is! String) continue;
+      conversation.ingest(
+        type,
+        payload is Map
+            ? payload.cast<String, dynamic>()
+            : const <String, dynamic>{},
+      );
+    }
+  }
+
+  /// The shared agent's access is gone: its conversation is forgotten, then let go of.
+  void dropShared(String machineId, String agentId) {
+    final key = _key(machineId, agentId, '');
+    _shared[key]?.forget();
+    _shared.remove(key);
+  }
+
+  void clear() {
+    _open.clear();
+    for (final conversation in _shared.values) {
+      conversation.forget();
+    }
+    _shared.clear();
+  }
+}

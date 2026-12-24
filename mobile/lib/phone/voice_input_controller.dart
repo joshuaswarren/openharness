@@ -1,16 +1,30 @@
 import 'dart:async';
+import 'dart:math';
 
+import 'package:dio/dio.dart' show CancelToken, DioException, DioExceptionType;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart'
+    show AppLifecycleState, WidgetsBinding, WidgetsBindingObserver;
 
+import 'package:harness_mobile/api/api_client.dart' show VoiceLimitException;
 import 'package:harness_mobile/logging/app_log.dart';
 
 import 'voice_language_store.dart';
 import 'voice_mic_mode.dart';
 import 'voice_notice.dart';
 import 'voice_recorder.dart';
+import 'voice_stream.dart';
+import 'voice_wav.dart';
 
-/// Turns one WAV recording into the words in it — `ApiClient.transcribeVoice`.
-typedef VoiceTranscriber = Future<String> Function(Uint8List wav, String lang);
+/// Turns one WAV recording into the words in it — `ApiClient.transcribeVoice`: the batch path,
+/// which a streamed take falls back to.
+typedef VoiceTranscriber =
+    Future<({String transcript, bool fallback})> Function(
+      Uint8List wav,
+      String lang, {
+      required bool fallback,
+      required CancelToken cancel,
+    });
 
 enum VoiceInputStatus {
   /// Not recording. What was heard so far stays.
@@ -33,21 +47,65 @@ enum VoiceInputStatus {
 /// Voice input for one pager of terminal pages: what is being recorded, and what
 /// has been heard and not yet sent.
 ///
-/// Record, then transcribe — the dial's shape, and the backend's: its
-/// `/api/voice/stt` takes a finished recording and answers with its words, so
-/// nothing appears while someone is still talking. Each take's words join the
-/// transcript when it ends.
+/// A take streams to the backend's `/api/voice-stream-ws` while it is spoken, so
+/// its final text is one round trip after the stop (#5723). Nothing of it shows
+/// while it is spoken (#5803): the mic's face, and a line only when something
+/// went wrong. When the stream cannot give it, the take falls back in
+/// the order of design §3: the confirmed words stay, the audio after them goes to
+/// `/api/voice/stt`, and an empty answer goes once to the second transcriber.
+/// Each take's words join the transcript when it ends, and are sent once.
 ///
 /// Owned by `AgentSwipeHost`, not by a page, for the reason the keyboard is one
 /// screen-wide fact in `terminal_page.dart`: swiping to the next agent must not
 /// drop what was said. What is SENT goes to whichever page's mic is pressed.
-class VoiceInputController extends ChangeNotifier {
+class VoiceInputController extends ChangeNotifier with WidgetsBindingObserver {
   VoiceInputController({
     required this.transcriber,
     VoiceRecorder? recorder,
     ValueListenable<String>? language,
+    VoiceStreamDial? stream,
   }) : _recorder = recorder ?? MicVoiceRecorder(),
-       _language = language ?? voiceLanguageStore;
+       _language = language ?? voiceLanguageStore,
+       _dial = stream {
+    _alive.add(this);
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// Every controller alive, for [forgetKeptTakes].
+  static final Set<VoiceInputController> _alive = {};
+
+  /// Signing out: every kept take goes, as the account's other data does (design §1).
+  static void forgetKeptTakes() {
+    for (final voice in _alive) {
+      voice._forgetKept();
+    }
+  }
+
+  /// The kept take goes, and with it a Retry or a transcription on its way: its words must not be
+  /// sent, nor the take kept again, once the session that said them is gone.
+  ///
+  /// ⚠️ **The take is bumped whatever it is doing, idle included**: a take ended from outside a
+  /// moment ago may still be leaving the mic ([_keepFromMic]), and must keep nothing of the old
+  /// session when it lands. Words held from a send that failed go too.
+  void _forgetKept() {
+    _abandonTake();
+    _heard = '';
+    if (_status != VoiceInputStatus.idle &&
+        _status != VoiceInputStatus.unavailable) {
+      _setStatus(VoiceInputStatus.idle);
+    }
+    _dropKept();
+    _notify();
+  }
+
+  /// The loudest sample of a dead mic: digital silence, give or take a bit. A take with no sample
+  /// above it from its start says at its stop that no sound reaches the mic; any sound at all, and
+  /// a silent take is a quiet room with nothing said into it (#5734).
+  static const deadPeak = 2;
+
+  /// A take whose microphone stops delivering for this long has been ended from outside: a
+  /// headset pulled out stops the audio engine with no event of its own.
+  static const stallAfter = Duration(seconds: 2);
 
   /// Below this, a take is silence rather than quiet speech: digital zero, or
   /// the hiss of an input nobody is speaking into. Speech peaks in the
@@ -92,8 +150,23 @@ class VoiceInputController extends ChangeNotifier {
   final VoiceTranscriber transcriber;
   final VoiceRecorder _recorder;
 
-  /// A code from `voiceLanguages`, read when a take is transcribed — so a language picked
-  /// mid-take is the one that take is heard in.
+  /// Where takes stream. Null, a take goes whole to the batch path at its stop.
+  final VoiceStreamDial? _dial;
+
+  /// The take being streamed.
+  VoiceStream? _stream;
+
+  /// The take's mic has delivered nothing above [deadPeak] since it started.
+  bool _dead = true;
+
+  /// Ends the take as cut off when the microphone stops delivering; armed by its first buffer.
+  Timer? _stall;
+
+  /// The one take kept on this phone ([kept]).
+  VoiceKept? _kept;
+
+  /// A code from `voiceLanguages`, read as a take starts, for its stream, and again for the batch
+  /// path at its stop.
   final ValueListenable<String> _language;
 
   VoiceInputStatus _status = VoiceInputStatus.idle;
@@ -103,6 +176,10 @@ class VoiceInputController extends ChangeNotifier {
   bool _disposed = false;
   Timer? _takeLimit;
 
+  /// The take's uploads to the backend, which [_abandonTake] stops: a take nobody waits for
+  /// must not keep minutes of audio going up, nor the backend transcribing it.
+  CancelToken? _upload;
+
   /// Clears [notice] once [noticeLinger] has passed — see [_restartNoticeTimer].
   Timer? _noticeLimit;
 
@@ -111,27 +188,56 @@ class VoiceInputController extends ChangeNotifier {
   /// [clear], where words arriving late would bring back what was dropped.
   int _take = 0;
 
+  /// The take in progress is a pretend one ([startListening]'s `pretend`), and this is what it will
+  /// be heard as.
+  String? Function()? _pretending;
+  final ValueNotifier<double> _pretendLevel = ValueNotifier(0);
+  Timer? _pretendMeter;
+  final Random _pretendRandom = Random(7);
+
+  /// Whether the take in progress is a pretend one: listening, with no microphone open.
+  bool get pretending => _pretending != null;
+
   bool get isSending => _isSending;
+
   VoiceInputStatus get status => _status;
   String get transcript => _heard;
   String? get notice => _notice;
 
+  /// The last take whose words were lost on the way or that was cut off, with its audio, in memory
+  /// only (design §1): a tap on the mic transcribes it again without speaking again
+  /// ([retryKept]). Gone once sent, on a swipe down ([deleteKept]), when a new take starts, at
+  /// sign-out, or with the app.
+  VoiceKept? get kept => _kept;
+
+  /// What ran in an agent's pane as the words in hand were begun there, or first sent there from another's page
+  /// ([beginWords]): they are meant for that, however long they are spoken, heard out or held.
+  final meantFor = <({String machineId, String agentId}), String>{};
+
+  /// An empty take is with the backend's second transcriber — the one wait a swipe down on the
+  /// mic can call off, as it can a take being recorded: it runs as long as the backend's 110 s
+  /// budget, inside the call's 3-minute receive timeout.
+  bool get tryingAgain =>
+      _status == VoiceInputStatus.transcribing &&
+      _notice == VoiceNotice.tryingAgain;
+
   /// How loud the microphone is right now, 0…1 — what the waveform beside the
   /// mic draws while a take is recorded. Silence from a recorder that has no
   /// meter (see [VoiceLevelMeter]).
-  ValueListenable<double> get level => switch (_recorder) {
-    final VoiceLevelMeter meter => meter.level,
-    _ => _silence,
-  };
+  ///
+  /// ⚠️ **One object for the controller's life.** A widget adds its listener here as it mounts and
+  /// takes it off as it goes, and the take may have changed from recorded to pretend in between:
+  /// handing out whichever meter was live left the listener on the other.
+  late final ValueListenable<double> level = _TakeLevel(
+    recorded: switch (_recorder) {
+      final VoiceLevelMeter meter => meter.level,
+      _ => _silence,
+    },
+    pretended: _pretendLevel,
+    pretending: () => _pretending != null,
+  );
 
   static final ValueListenable<double> _silence = ValueNotifier(0);
-
-  /// How long the take being recorded has run; zero before the first one.
-  ///
-  /// ⚠️ Kept here rather than by the widget that shows it: this controller is
-  /// shared by every page of the pager, and a page swiped to mid-take has to
-  /// show the take's time, not the time since that page appeared.
-  Duration get takeLength => _takeClock?.elapsed ?? Duration.zero;
 
   /// Runs from the moment a take starts recording until it ends.
   Stopwatch? _takeClock;
@@ -144,22 +250,156 @@ class VoiceInputController extends ChangeNotifier {
       _heard.isEmpty &&
       !_isSending;
 
-  /// Drops the take in progress, the words held from a send that failed, and
-  /// the notice. A send already on its way is not recalled.
+  /// Drops the take in progress, the words held from a send that failed, the kept take, and the
+  /// notice — a swipe down on the mic, a hold slid off it. A send already on its way is not
+  /// recalled.
   void clear() {
     if (_disposed) return;
     _abandonTake();
     _heard = '';
+    _kept = null;
     _setStatus(VoiceInputStatus.idle);
   }
 
-  Future<void> startListening() async {
+  /// Deletes the kept take, audio and all.
+  void deleteKept() {
+    if (_kept == null) return;
+    _dropKept();
+  }
+
+  /// Transcribes the kept take again, whole, through the batch path — and sends its words, as a
+  /// finished take is sent. A failure keeps it, for another try; no words keep nothing.
+  Future<void> retryKept(Future<bool> Function(String text) deliver) async {
+    final kept = _kept;
+    if (kept == null || _isSending || _disposed) return;
+    if (_status != VoiceInputStatus.idle &&
+        _status != VoiceInputStatus.unavailable) {
+      return;
+    }
+    final take = ++_take;
+    _kept = null;
+    _setStatus(VoiceInputStatus.transcribing);
+    final cancel = _upload = CancelToken();
+    try {
+      final language = _language.value;
+      final words = await _batch(kept._recording.wav, language, cancel, take);
+      if (take != _take) return;
+      if (words.isEmpty) {
+        _setStatus(VoiceInputStatus.idle, notice: VoiceNotice.nothingHeard);
+        return;
+      }
+      _heard = _joinWords(_heard, words);
+      _setStatus(VoiceInputStatus.idle);
+      await submit(deliver);
+    } catch (error) {
+      if (error is DioException && CancelToken.isCancel(error)) return;
+      appLog.warn('voice', 'retry failed', error: error);
+      if (take != _take) return;
+      // A limit is a final answer, at a retry as at a stop: said, and nothing kept.
+      if (error is VoiceLimitException) {
+        _setStatus(
+          VoiceInputStatus.idle,
+          notice: _limitLine(error.daily, error.resetAt),
+        );
+        return;
+      }
+      _keep(
+        kept._recording,
+        _offline(error) ? VoiceKeptWhy.offline : VoiceKeptWhy.failed,
+      );
+    }
+  }
+
+  /// Keeps [recording] as the one kept take, with the line that says why.
+  void _keep(VoiceTake recording, VoiceKeptWhy why) {
+    _kept = VoiceKept._(recording, why: why);
+    _setStatus(
+      _status == VoiceInputStatus.unavailable
+          ? VoiceInputStatus.unavailable
+          : VoiceInputStatus.idle,
+      notice: why.line,
+    );
+  }
+
+  /// The take still on the microphone, stopped and kept, when it carried a voice. Its audio arrives
+  /// a moment later: a take started meanwhile owns the mic, and this keeps nothing then.
+  void _keepFromMic(VoiceKeptWhy why) {
+    final take = _take;
+    unawaited(
+      _recorder.stop().then(
+        (recording) {
+          if (take != _take || _disposed) return;
+          if (recording == null || recording.peak < silencePeak) return;
+          _keep(recording, why);
+        },
+        onError: (Object error) {
+          appLog.warn('voice', 'kept take lost', error: error);
+          // A stop that failed may have left the mic on — this take's only: the recorder runs its
+          // calls in order, so a cancel for an old take would land on a new take's mic.
+          if (take != _take || _disposed) return;
+          unawaited(_recorder.cancel());
+          // Its audio is gone with the failed stop: said, with nothing to send.
+          _setStatus(_status, notice: VoiceNotice.lost);
+        },
+      ),
+    );
+  }
+
+  void _dropKept() {
+    final kept = _kept;
+    if (kept == null) return;
+    _kept = null;
+    if (_notice == kept.why.line) _notice = null;
+    _restartNoticeTimer();
+    _notify();
+  }
+
+  /// Something outside the app ended the take: a call, the app left, the screen locked, the mic
+  /// taken away. What was heard and the audio stay as the kept take; nothing is sent by itself.
+  void _endFromOutside() {
+    if (_status != VoiceInputStatus.listening) return;
+    if (_pretending != null) {
+      clear();
+      return;
+    }
+    _report(_stream, 'interrupted', _takeClock?.elapsed);
+    _abandonTake(stopMic: false);
+    _heard = '';
+    // Its line comes with the kept take: a take that carried no voice keeps nothing to send.
+    _setStatus(VoiceInputStatus.idle);
+    _keepFromMic(VoiceKeptWhy.interrupted);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      _endFromOutside();
+    }
+  }
+
+  /// Starts a take.
+  ///
+  /// With [pretend], and while it has something to say, the take opens no microphone and asks for no
+  /// permission: it shows as listening, its meter moving as if somebody spoke, and when it ends it is
+  /// heard as what [pretend] says then. The mic of the first session's terminal (owner, 2026-10-23), not
+  /// of its chat: speaking there sends the task in the prompt, whatever was said — a microphone
+  /// permission prompt in the middle of the onboarding costs it more than the words are worth. [pretend] saying null — the first
+  /// send has gone, or a question is open — makes it an ordinary recording.
+  Future<void> startListening({String? Function()? pretend}) async {
     if (_isSending || _disposed) return;
     if (_status != VoiceInputStatus.idle &&
         _status != VoiceInputStatus.unavailable) {
       return;
     }
     final take = ++_take;
+    _dead = true;
+    // A new take replaces the kept one: one take is kept at most.
+    _kept = null;
+    if (pretend != null && pretend() != null) {
+      _startPretending(pretend);
+      return;
+    }
     _setStatus(VoiceInputStatus.starting);
     if (!await _micAllowed()) {
       if (take != _take) return;
@@ -168,21 +408,56 @@ class VoiceInputController extends ChangeNotifier {
     }
     // Closed, cleared or stopped while the permission prompt was up.
     if (take != _take) return;
+    // Opened before the microphone, so the socket's handshake runs while the mic opens.
+    final stream = _stream = _openStream();
     try {
-      await _recorder.start();
+      await _recorder.start(
+        (pcm) => _onPcm(take, pcm),
+        onInterrupted: () {
+          if (take == _take) _endFromOutside();
+        },
+      );
     } on Exception {
       if (take != _take) return;
+      _closeStream();
       _setStatus(VoiceInputStatus.idle, notice: VoiceNotice.couldNotStart);
       return;
     }
     if (take != _take) {
+      stream?.close();
       unawaited(_recorder.cancel());
       return;
     }
-    _takeLimit = Timer(maxTake, () => unawaited(stopListening()));
+    _takeLimit = Timer(maxTake, _reachLimit);
     _takeClock = Stopwatch()..start();
     _setStatus(VoiceInputStatus.listening);
   }
+
+  VoiceStream? _openStream() {
+    final dial = _dial;
+    if (dial == null) return null;
+    return VoiceStream(dial, lang: _language.value);
+  }
+
+  void _closeStream() {
+    _stream?.close();
+    _stream = null;
+  }
+
+  /// One buffer of the take, as the microphone delivered it: streamed, and listened to for any
+  /// sound at all.
+  void _onPcm(int take, Uint8List pcm) {
+    if (take != _take) return;
+    _stream?.push(pcm);
+    _stall?.cancel();
+    _stall = Timer(stallAfter, () {
+      if (take == _take) _endFromOutside();
+    });
+    if (_dead && pcm16Peak(pcm) > deadPeak) _dead = false;
+  }
+
+  /// [maxTake] has passed: the take ends and is transcribed, its words kept for the next send.
+  void _reachLimit() => unawaited(stopListening());
 
   /// Ends the take and transcribes it.
   Future<void> stopListening() async {
@@ -210,9 +485,12 @@ class VoiceInputController extends ChangeNotifier {
   /// So the hold is a fact of its own, held here, and the release is applied to
   /// whatever state the start has reached by then — including a start that has
   /// not finished yet, which [_holdReleased] makes it check for itself.
-  Future<void> startHold(Future<bool> Function(String text) deliver) async {
+  Future<void> startHold(
+    Future<bool> Function(String text) deliver, {
+    String? Function()? pretend,
+  }) async {
     _holdReleased = false;
-    await startListening();
+    await startListening(pretend: pretend);
     // Let go while the microphone was still opening: the take that just became
     // live has no thumb on it, so it is ended and sent from here — the release
     // could not do it itself, because at that moment there was no take to end.
@@ -250,6 +528,21 @@ class VoiceInputController extends ChangeNotifier {
   /// Whether the thumb has come up while a hold's [startListening] is still on
   /// its way to `listening`. See [startHold].
   bool _holdReleased = false;
+
+  /// A first-task chip takes the same send and feedback path as spoken words.
+  /// Never replaces an unfinished voice take.
+  Future<void> submitText(
+    String text,
+    Future<bool> Function(String) deliver,
+  ) async {
+    if (_isSending ||
+        _status != VoiceInputStatus.idle ||
+        transcript.isNotEmpty) {
+      return;
+    }
+    _heard = text;
+    await submit(deliver);
+  }
 
   /// Sends everything heard, and empties the transcript once it is sent — kept
   /// when delivery fails, so nothing said has to be said twice.
@@ -296,8 +589,15 @@ class VoiceInputController extends ChangeNotifier {
   ///
   /// Nothing while a send is on its way: those words are already the message,
   /// and handing them to the keyboard too would put them in the prompt twice.
+  ///
+  /// Nothing for a pretend take either: nothing was said in it, and what it stands for is the
+  /// prompt's own text, already there.
   Future<String> takeTranscript() async {
     if (_isSending) return '';
+    if (_pretending != null) {
+      clear();
+      return '';
+    }
     if (_status == VoiceInputStatus.listening) await _transcribeTake();
     final text = transcript;
     clear();
@@ -306,8 +606,12 @@ class VoiceInputController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _alive.remove(this);
+    WidgetsBinding.instance.removeObserver(this);
+    _kept = null;
     _abandonTake();
     _noticeLimit?.cancel();
+    _pretendLevel.dispose();
     _disposed = true;
     unawaited(_recorder.dispose());
     super.dispose();
@@ -318,9 +622,45 @@ class VoiceInputController extends ChangeNotifier {
     final take = _take;
     _takeLimit?.cancel();
     _takeClock?.stop();
+    if (_pretending case final heard?) {
+      final length = _takeClock?.elapsed ?? Duration.zero;
+      _stopPretending();
+      // A brushed button, as with a recording: nothing to send.
+      if (length < minTake) {
+        _setStatus(VoiceInputStatus.idle);
+        return _Take.tap;
+      }
+      String words;
+      try {
+        words = (heard() ?? '').trim();
+      } catch (error) {
+        appLog.warn('voice', 'pretend take unread', error: error);
+        words = '';
+      }
+      // The prompt as it stands, and nothing held from an earlier send that failed: that was the same
+      // task, and joined it would be sent twice.
+      _heard = words;
+      _setStatus(
+        VoiceInputStatus.idle,
+        notice: words.isEmpty ? VoiceNotice.nothingHeard : null,
+      );
+      return words.isEmpty ? _Take.failed : _Take.heard;
+    }
     _setStatus(VoiceInputStatus.transcribing);
+    final stream = _stream;
+    _stall?.cancel();
+    // Out here, for the failure below to keep.
+    VoiceTake? recording;
     try {
-      final recording = await _recorder.stop();
+      try {
+        recording = await _recorder.stop();
+      } catch (_) {
+        // A stop that failed may have left the mic on — this take's only, as in [_keepFromMic].
+        if (take == _take) unawaited(_recorder.cancel());
+        rethrow;
+      }
+      // Again once the mic has let go: a late buffer must not arm it for a take that is over.
+      _stall?.cancel();
       if (take != _take) return _Take.failed;
       appLog.info(
         'voice',
@@ -333,34 +673,161 @@ class VoiceInputController extends ChangeNotifier {
       // no failure to report, and a notice would be the app talking back about
       // something the person did not mean to do.
       if (recording != null && recording.length < minTake) {
+        _closeStream();
         _setStatus(VoiceInputStatus.idle);
         return _Take.tap;
       }
       if (recording == null || recording.peak < silencePeak) {
-        _setStatus(VoiceInputStatus.idle, notice: VoiceNotice.noSound);
+        _closeStream();
+        // A mic dead from the start says so. A live one that only heard a quiet room had nothing
+        // said into it: nothing to send, and nothing to say about it (#5734).
+        _setStatus(
+          VoiceInputStatus.idle,
+          notice: _dead ? VoiceNotice.noSound : null,
+        );
         return _Take.failed;
       }
       final language = _language.value;
-      final words = await transcriber(recording.wav, language);
+      final cancel = _upload = CancelToken();
+      final heard = await _hear(recording, stream, language, cancel, take);
+      _report(stream, heard.end, recording.length);
+      if (identical(_stream, stream)) _stream = null;
+      final words = heard.words;
       // The count, never the words: a transcript is what someone said.
       appLog.info('voice', 'stt[$language]: ${words.length} chars');
       if (take != _take) return _Take.failed;
+      // A limit, or no words after the second try: said, and nothing kept — a tap on the mic is a
+      // new take.
+      if (heard.refusal != null || words.isEmpty) {
+        _setStatus(
+          VoiceInputStatus.idle,
+          notice: heard.refusal ?? VoiceNotice.nothingHeard,
+        );
+        return _Take.failed;
+      }
       _heard = _joinWords(_heard, words);
-      _setStatus(
-        VoiceInputStatus.idle,
-        notice: words.isEmpty ? VoiceNotice.nothingHeard : null,
-      );
-      return words.isEmpty ? _Take.failed : _Take.heard;
+      _setStatus(VoiceInputStatus.idle);
+      return _Take.heard;
     } catch (error) {
+      // A take called off stopped its own upload: no failure, and no notice below.
+      if (error is DioException && CancelToken.isCancel(error)) {
+        return _Take.failed;
+      }
+      final offline = _offline(error);
+      _report(stream, offline ? 'offline' : 'error', _takeClock?.elapsed);
+      if (identical(_stream, stream)) _closeStream();
       // ⚠️ Every throwable, not only [Exception]: a reply of an unexpected shape
       // fails as a TypeError, and one that escaped would leave the status on
       // `transcribing` — the mic busy, for good, until the pager is closed.
       appLog.warn('voice', 'stt[${_language.value}] failed', error: error);
-      if (take == _take) {
-        _setStatus(VoiceInputStatus.idle, notice: VoiceNotice.notTranscribed);
+      // Below the check: a take started since owns what is in hand now.
+      if (take != _take) return _Take.failed;
+      if (error is VoiceLimitException) {
+        // The batch path's limits, as the stream's: a final answer, and nothing kept.
+        _setStatus(
+          VoiceInputStatus.idle,
+          notice: _limitLine(error.daily, error.resetAt),
+        );
+      } else if (recording == null) {
+        // The mic's stop failed: there is no audio to keep, nor to transcribe again.
+        _setStatus(VoiceInputStatus.idle, notice: VoiceNotice.lost);
+      } else {
+        _keep(recording, offline ? VoiceKeptWhy.offline : VoiceKeptWhy.failed);
       }
       return _Take.failed;
     }
+  }
+
+  /// The line for the backend's voice limits: the per-minute count, or the day's voice spent.
+  static String _limitLine(bool daily, DateTime? resetAt) =>
+      daily ? VoiceNotice.limitReached(resetAt) : VoiceNotice.tooManyTakes;
+
+  /// Nothing reached the backend: no connection, or none in time.
+  static bool _offline(Object error) =>
+      error is DioException &&
+      (error.type == DioExceptionType.connectionError ||
+          error.type == DioExceptionType.connectionTimeout);
+
+  /// The take's words, in the fallback order of design §3, and how they came (`end`, for its
+  /// measures line). [refusal] is a final answer's notice: nothing goes to the batch path then,
+  /// which would be refused the same way.
+  Future<({String words, String end, String? refusal})> _hear(
+    VoiceTake recording,
+    VoiceStream? stream,
+    String language,
+    CancelToken cancel,
+    int take,
+  ) async {
+    if (stream == null) {
+      final words = await _batch(recording.wav, language, cancel, take);
+      return (words: words, end: 'batch', refusal: null);
+    }
+    final end = await stream.finish();
+    // Called off while the stream finished: nothing more goes up for it.
+    if (take != _take) return (words: '', end: 'cancel', refusal: null);
+    switch (end) {
+      case VoiceStreamDone(:final text) when text.isNotEmpty:
+        return (words: text, end: 'done', refusal: null);
+      case VoiceStreamDone():
+        // A whole done with no words, for a take that carried speech: the whole take to the
+        // backend's second transcriber, since the stream has tried the first already.
+        if (take == _take) {
+          _setStatus(
+            VoiceInputStatus.transcribing,
+            notice: VoiceNotice.tryingAgain,
+          );
+        }
+        final answer = await transcriber(
+          recording.wav,
+          language,
+          fallback: true,
+          cancel: cancel,
+        );
+        return (words: answer.transcript, end: 'again', refusal: null);
+      case VoiceStreamRefused(:final daily, :final resetAt):
+        return (words: '', end: 'error', refusal: _limitLine(daily, resetAt));
+      case VoiceStreamFailed(:final confirmed, :final confirmedMs):
+        final rest = _audioAfter(recording.wav, confirmedMs);
+        final words = rest == null
+            ? ''
+            : await _batch(rest, language, cancel, take);
+        return (
+          words: stream.join(confirmed, words),
+          end: 'batch',
+          refusal: null,
+        );
+    }
+  }
+
+  /// One recording through `/api/voice/stt`; an empty answer the backend offers again goes once
+  /// more, to its second transcriber — as the daemon's `again` does for the devices.
+  Future<String> _batch(
+    Uint8List wav,
+    String language,
+    CancelToken cancel,
+    int take,
+  ) async {
+    var answer = await transcriber(
+      wav,
+      language,
+      fallback: false,
+      cancel: cancel,
+    );
+    if (answer.transcript.isEmpty && answer.fallback && take == _take) {
+      appLog.info('voice', 'stt[$language]: empty, asking the fallback');
+      _setStatus(
+        VoiceInputStatus.transcribing,
+        notice: VoiceNotice.tryingAgain,
+      );
+      answer = await transcriber(wav, language, fallback: true, cancel: cancel);
+    }
+    return answer.transcript;
+  }
+
+  /// The streamed take's one measures line (design §5), once.
+  void _report(VoiceStream? stream, String end, Duration? length) {
+    final line = stream?.measuresLine(end, length ?? Duration.zero);
+    if (line != null) appLog.info('voice', line);
   }
 
   Future<bool> _micAllowed() async {
@@ -371,12 +838,47 @@ class VoiceInputController extends ChangeNotifier {
     }
   }
 
-  void _abandonTake() {
+  /// A pretend take: listening at once, with no microphone to open, and a meter shaped like speech —
+  /// a syllable's rise and fall, with some breath in it.
+  void _startPretending(String? Function() heard) {
+    _pretending = heard;
+    var beats = 0;
+    _pretendMeter = Timer.periodic(const Duration(milliseconds: 90), (_) {
+      beats++;
+      final syllable = (sin(beats * 0.9) + 1) / 2;
+      _pretendLevel.value =
+          0.15 + 0.6 * syllable * (0.6 + 0.4 * _pretendRandom.nextDouble());
+    });
+    _takeLimit = Timer(maxTake, _reachLimit);
+    _takeClock = Stopwatch()..start();
+    _setStatus(VoiceInputStatus.listening);
+  }
+
+  void _stopPretending() {
+    _pretending = null;
+    _pretendMeter?.cancel();
+    _pretendMeter = null;
+    _pretendLevel.value = 0;
+  }
+
+  /// Ends the take in progress, whatever it was doing. [stopMic] false leaves the microphone to the
+  /// caller, which stops it to keep the audio.
+  void _abandonTake({bool stopMic = true}) {
     _take++;
+    _report(_stream, 'cancel', _takeClock?.elapsed);
+    _closeStream();
+    _stall?.cancel();
+    _upload?.cancel();
+    _upload = null;
     _takeLimit?.cancel();
     _takeClock?.stop();
-    if (_status == VoiceInputStatus.starting ||
-        _status == VoiceInputStatus.listening) {
+    if (_pretending != null) {
+      _stopPretending();
+      return;
+    }
+    if (stopMic &&
+        (_status == VoiceInputStatus.starting ||
+            _status == VoiceInputStatus.listening)) {
       unawaited(_recorder.cancel());
     }
   }
@@ -399,14 +901,22 @@ class VoiceInputController extends ChangeNotifier {
   /// one is not a report of something that just happened; it is the standing
   /// reason the mic cannot be used, and the row is the only place that says so.
   /// Everything else is transient and goes.
+  ///
+  /// ⚠️ **So does [VoiceNotice.tryingAgain] stay, while the take is transcribing.** It says why
+  /// the mic is still busy, for as long as the second transcriber takes — the backend's 110 s
+  /// budget, inside the call's 3-minute receive timeout.
   void _restartNoticeTimer() {
     _noticeLimit?.cancel();
     _noticeLimit = null;
     if (_disposed ||
         _notice == null ||
-        _status == VoiceInputStatus.unavailable) {
+        _status == VoiceInputStatus.unavailable ||
+        _status == VoiceInputStatus.transcribing) {
       return;
     }
+    // ⚠️ **A kept take's line stays while it is kept**: it is the mic's retry face's reason, not
+    // news.
+    if (_kept != null) return;
     _noticeLimit = Timer(noticeLinger, () {
       _noticeLimit = null;
       // Only if it is still the same notice: anything that has set another one
@@ -420,6 +930,76 @@ class VoiceInputController extends ChangeNotifier {
   void _notify() {
     if (!_disposed) notifyListeners();
   }
+}
+
+/// [VoiceInputController.level]: the recorder's meter, or the pretend one while a pretend take is on —
+/// one listenable whichever it is, so a listener added and taken off lands on the same two.
+class _TakeLevel implements ValueListenable<double> {
+  _TakeLevel({
+    required this.recorded,
+    required this.pretended,
+    required this.pretending,
+  });
+
+  final ValueListenable<double> recorded;
+  final ValueListenable<double> pretended;
+  final bool Function() pretending;
+
+  @override
+  double get value => pretending() ? pretended.value : recorded.value;
+
+  @override
+  void addListener(VoidCallback listener) {
+    recorded.addListener(listener);
+    pretended.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    recorded.removeListener(listener);
+    pretended.removeListener(listener);
+  }
+}
+
+/// Why a take is kept ([VoiceInputController.kept]), and the line that says so. Each is sent by a
+/// tap on the mic.
+enum VoiceKeptWhy {
+  /// Its words could not be had.
+  failed(VoiceNotice.notTranscribed),
+
+  /// Nothing reached the backend.
+  offline(VoiceNotice.offline),
+
+  /// Ended from outside the app.
+  interrupted(VoiceNotice.interrupted);
+
+  const VoiceKeptWhy(this.line);
+  final String line;
+}
+
+/// The one take kept on this phone: why, and, private to the controller, its audio — a few
+/// megabytes at most, never written anywhere.
+class VoiceKept {
+  VoiceKept._(this._recording, {required this.why});
+
+  final VoiceTake _recording;
+  final VoiceKeptWhy why;
+}
+
+/// The audio in [wav] after its first [ms], as a WAV of its own; null when nothing after them
+/// carries a voice. Cut on a whole sample, at the rate the header states.
+Uint8List? _audioAfter(Uint8List wav, int ms) {
+  const header = 44;
+  if (wav.length <= header) return null;
+  final format = ByteData.sublistView(wav);
+  final channels = format.getUint16(22, Endian.little);
+  final rate = format.getUint32(24, Endian.little);
+  final block = channels * 2;
+  final from = header + (ms * rate ~/ 1000) * block;
+  if (from >= wav.length) return null;
+  final pcm = Uint8List.sublistView(wav, from);
+  if (pcm16Peak(pcm) < VoiceInputController.silencePeak) return null;
+  return wavFromPcm16(pcm, sampleRate: rate, channels: channels);
 }
 
 String _joinWords(String first, String second) =>

@@ -1,5 +1,8 @@
 import { parseEngineQuestionPane } from '../engines/screens.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { questionRequestId, type QuestionView } from '../lib/questionController.js'
+import type { PaneAsk, PersonDialog } from '../engines/facets/screen.js'
+import { DIALOG_LINES } from '../lib/dialogLines.js'
 import type { RegisteredSession } from '../lib/registry.js'
 import { createQuestionResponse, createQuestions, type QuestionDeps } from './questions.js'
 
@@ -11,7 +14,7 @@ const agents = new Map<string, RegisteredSession>([
 function setup(over: Partial<QuestionDeps> = {}) {
   const deps: QuestionDeps = {
     questionControlFor: () => undefined,
-    readQuestion: (session, capture) => parseEngineQuestionPane(session.engine, capture),
+    readQuestion: (session, capture) => ({ question: parseEngineQuestionPane(session.engine, capture), dialog: null }),
     resolve: (id) => agents.get(id),
     terminal: {
       captureTerminal: vi.fn(async () => 'pane'),
@@ -19,15 +22,24 @@ function setup(over: Partial<QuestionDeps> = {}) {
       keyTerminal: vi.fn(async () => true),
     },
     acquireTerminalControl: vi.fn(() => () => {}),
-    clients: { sendCommander: vi.fn(), sendLocal: vi.fn() },
+    clients: { sendCommander: vi.fn(), sendLocal: vi.fn(), sendRemote: vi.fn() },
     agentIdFor: (sessionId) => agents.get(sessionId)?.agentId ?? sessionId,
     sessionTurnOpen: (sessionId) => sessionId === 'busy',
     someoneCanAnswer: () => true,
+    followedByTool: () => false,
     deviceInput: { setUserAction: vi.fn() },
+    waitOver: vi.fn(),
     ...over,
   }
   return { deps, asking: createQuestions(deps) }
 }
+
+const REGION = 'Which region should the deploy use?'
+const HOOK = [{ question: REGION, options: ['us-east-1', 'eu-west-1', 'ap-south-1', 'sa-east-1'] }]
+const option = (number: string, label: string) => ({ number, label, checked: false })
+// Rows 1-2 and the question scrolled off; Claude Code's own rows at the bottom.
+const CUT: QuestionView = { kind: 'question', partial: true, question: '', multi: false, typeRow: null,
+  rows: [option('3', 'ap-south-1'), option('4', 'sa-east-1'), option('5', 'Type something.'), option('6', 'Chat about this')] }
 
 /** What a controller was constructed with. */
 const given = (controller: object) => (controller as unknown as { deps: Record<string, (...args: unknown[]) => unknown> }).deps
@@ -38,6 +50,41 @@ const waiting = (sessionId: string, agentId = sessionId) => ({
 
 describe('questions', () => {
   afterEach(() => vi.restoreAllMocks())
+
+  it('knows the AskUserQuestion open for a session, and since when; not a permission prompt, not one answered', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1234)
+    const { asking } = setup()
+    const watcher = given(asking.questionWatcher)
+    watcher.onQuestion('s1', 'r1', [{ q: 'Ship it?', options: [] }])
+    expect(asking.pendingQuestion('s1')).toEqual({ openedAt: 1234, text: 'Ship it?' })
+    watcher.onQuestionGone('s1', 'r1')
+    expect(asking.pendingQuestion('s1')).toBeNull()
+    watcher.onQuestion('s1', 'r2', [], { permission: {}, dialog: 'Run printf hi?' })
+    expect(asking.pendingQuestion('s1')).toBeNull()
+  })
+
+  it('says which question an agent has open by its id alone, and none once it closed (#5687)', () => {
+    const { asking } = setup()
+    const watcher = given(asking.questionWatcher)
+    expect(asking.openRequestId('a1')).toBeNull()
+    watcher.onQuestion('s1', 'r1', [{ q: 'Ship it?', options: [] }])
+    expect(asking.openRequestId('a1')).toBe('r1')
+    watcher.onDialog('s1', 'd_1', 'account')
+    expect(asking.openRequestId('a1')).toBe('d_1')
+    watcher.onQuestionGone('s1', 'd_1')
+    expect(asking.openRequestId('a1')).toBeNull()
+  })
+
+  it('says it for an agent not bound yet, and after its conversation bound (#5687)', () => {
+    let session = { agentId: 'a7', engine: 'claude' } as RegisteredSession
+    const { asking } = setup({ resolve: (id) => id === 'a7' || id === 's7' ? session : undefined })
+    const watcher = given(asking.questionWatcher)
+    watcher.onQuestion('a7', 'r7', [{ q: 'Ship it?', options: [] }])
+    expect(asking.openRequestId('a7')).toBe('r7')
+    session = { ...session, sessionId: 's7' } as RegisteredSession
+    watcher.onRekey('a7', 's7')
+    expect(asking.openRequestId('a7')).toBe('r7')
+  })
 
   it('drives the pane through the terminal it was given, holding it for the whole answer', () => {
     const { deps, asking } = setup()
@@ -50,10 +97,22 @@ describe('questions', () => {
     const watcher = given(asking.questionWatcher)
     expect((watcher.getSession('a1') as RegisteredSession).sessionId).toBe('s1')
     expect(watcher.capture).toBe(deps.terminal.captureTerminal)
-    expect(watcher.hasDevice()).toBe(true)
+    expect(watcher.hasDevice('s1')).toBe(true)
     const driving = vi.spyOn(asking.questions, 'isDriving').mockReturnValue(true)
     expect(watcher.isDriving('s1')).toBe(true)
     expect(driving).toHaveBeenCalledWith('s1')
+  })
+
+  // An agent's `harness wait` or `watch` follows a harness by what is pushed (core/toolWatches.ts): with no window, dial or
+  // app here, its question was never looked for, and the wait read the screen itself every 3 s to see it.
+  it('looks for a question on the screen of a harness a tool follows, though nobody else is here', () => {
+    const followed = new Set<string>()
+    const { asking } = setup({ someoneCanAnswer: () => false, followedByTool: (agentId) => followed.has(agentId) })
+    const watcher = given(asking.questionWatcher)
+    expect(watcher.hasDevice('s1')).toBe(false)
+    followed.add('a1')
+    expect(watcher.hasDevice('s1')).toBe(true)
+    expect(watcher.hasDevice('s2')).toBe(false)
   })
 
   it('keeps the dial working while an answer is on its way, and returns the answer\'s result', async () => {
@@ -96,11 +155,23 @@ describe('questions', () => {
     // A question is always news: the person is needed.
     expect(asked.payload.notification).toEqual({ id: 'r1', kind: 'needsYou' })
     expect(vi.mocked(deps.clients.sendCommander).mock.calls).toEqual([[waiting('s1', 'a1')], [asked]])
+    // The owner's apps away from this desk hear the same question, over the relay.
+    expect(vi.mocked(deps.clients.sendRemote).mock.calls.at(-1)).toEqual([asked])
     expect(asking.openQuestions.get('s1')).toBe(asked)
-    expect(log.mock.calls[0][0]).toContain('asking the user · "Ship it?" · req=r1')
+    expect(log.mock.calls[0][0]).toContain('asking the user · question 8 chars · req=r1')
     // A question with nothing shaped still goes out, and still says so.
     given(asking.questionWatcher).onQuestion('s1', 'r2', [])
-    expect(log.mock.calls[1][0]).toContain('asking the user · "" · req=r2')
+    expect(log.mock.calls[1][0]).toContain('asking the user · question 0 chars · req=r2')
+  })
+
+  it('logs the size of a question, never its words', () => {
+    const { asking } = setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onQuestion('s1', 'r1', [{ q: 'SECRET-QUESTION-MARKER?', options: [] }])
+    const line = log.mock.calls.map(([said]) => String(said)).find((said) => said.includes('asking the user'))
+    expect(line).toContain('[question] s1 ')
+    expect(line).toContain('req=r1')
+    expect(line).not.toContain('SECRET')
   })
 
   it.each([true, false])('preserves permission metadata only for approval dialogs (%s)', permission => {
@@ -110,6 +181,52 @@ describe('questions', () => {
     expect(frame.payload.permission).toEqual(permission ? { dialog: 'Run printf hi?', resolution: 'desktop' } : undefined)
     expect(deps.clients.sendLocal).toHaveBeenCalledWith(frame)
     expect(asking.openQuestions.get('s1')).toBe(frame)
+  })
+
+  it('a command\'s card carries its command and whether it is whole, beside the dialog (#6063)', () => {
+    const { deps, asking } = setup()
+    given(asking.questionWatcher).onQuestion('s1', 'r1', [], { permission: true, dialog: 'Bash command', command: 'ls out', whole: false })
+    const frame = vi.mocked(deps.clients.sendCommander).mock.calls[1][0]
+    expect(frame.payload.permission).toEqual({ dialog: 'Bash command', resolution: 'desktop', command: 'ls out', whole: false })
+  })
+
+  // A question the agent asks while its turn goes on (#5520): every client shows it as a question with its own options,
+  // but the agent waits on no answer to go on, so no message of the person's is held behind it.
+  it('shows a queued question as a question with its own options, flagged queued, holding no message behind it (#5520)', async () => {
+    const { deps, asking } = setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const remember = vi.spyOn(asking.questions, 'remember')
+    const heard = vi.fn()
+    asking.hearQuestions(heard)
+    const shaped = [{ key: 'Ship it today?', q: 'Ship it today?', options: ['Yes', 'No'], multi: false }]
+    given(asking.questionWatcher).onQuestion('s1', 'qu_1', shaped, { permission: false, dialog: 'Ship it today?', queued: true })
+    const asked = { type: 'commander_question', agentId: 'a1', dbSessionId: 's1',
+      payload: { requestId: 'qu_1', questions: shaped, notification: { id: 'qu_1', kind: 'needsYou' }, queued: true } }
+    expect(vi.mocked(deps.clients.sendCommander).mock.calls).toEqual([[waiting('s1', 'a1')], [asked]])
+    expect(vi.mocked(deps.clients.sendLocal).mock.calls).toEqual([[asked]])
+    expect(vi.mocked(deps.clients.sendRemote).mock.calls).toEqual([[asked]])
+    expect(asking.pendingQuestion('s1')).toBeNull()
+    expect(asking.monitorActivity('s1')).toBe('needsInput')
+    expect(asking.openQuestionFrames()).toEqual([asked])
+    expect(remember).toHaveBeenCalledWith('qu_1', 's1')
+    expect(heard).toHaveBeenCalledWith('asked', 's1', 'qu_1')
+    expect(deps.deviceInput.setUserAction).toHaveBeenCalledWith('a1', true)
+    expect(log.mock.calls.at(-1)?.[0]).toMatch(/\[question\] .* asking the user · queued question 14 chars · req=qu_1$/)
+    // An answer that names only the request goes to the agent that asked it, while the watcher holds it.
+    const held = vi.spyOn(asking.questionWatcher, 'queuedQuestion')
+      .mockReturnValue({ requestId: 'qu_1', callId: 'c1', index: 0, question: 'Ship it today?', options: ['Yes', 'No'] })
+    await asking.answer({ requestId: 'qu_1', answers: { 'Ship it today?': 'Yes' } })
+    expect(held).toHaveBeenCalledWith('s1', 'qu_1')
+    expect(deps.acquireTerminalControl).toHaveBeenCalledWith('a1', { forAnswer: true })
+  })
+
+  it('a stopping question still holds a message behind it', () => {
+    vi.spyOn(Date, 'now').mockReturnValue(1234)
+    const { deps, asking } = setup()
+    const shaped = [{ key: 'Ship it today?', q: 'Ship it today?', options: ['Yes', 'No'], multi: false }]
+    given(asking.questionWatcher).onQuestion('s1', 'q_1', shaped, { permission: false, dialog: 'Ship it today?' })
+    expect(asking.pendingQuestion('s1')).toEqual({ openedAt: 1234, text: 'Ship it today?' })
+    expect(vi.mocked(deps.clients.sendLocal).mock.calls[0][0].payload).not.toHaveProperty('queued')
   })
 
   it('closes a question answered elsewhere on every client it was shown on', () => {
@@ -130,8 +247,313 @@ describe('questions', () => {
     expect(deps.deviceInput.setUserAction).toHaveBeenCalledWith('a1', false)
     expect(deps.clients.sendCommander).toHaveBeenCalledWith(closed)
     expect(deps.clients.sendLocal).toHaveBeenCalledWith(closed)
+    expect(deps.clients.sendRemote).toHaveBeenCalledWith(closed)
     expect(asking.openQuestions.has('s1')).toBe(false)
     expect(log.mock.calls[0][0]).toContain('answered elsewhere · closing on every client · req=r1')
+  })
+
+  // A dialog the engine waits on the person to answer in its terminal (#5479): said as needs-you with its kind, a code;
+  // never its words, which can name the person's accounts.
+  it('shows a dialog on the dial, the windows here and the apps away as needs-you, with its kind and no words (#5479)', () => {
+    const { deps, asking } = setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const remember = vi.spyOn(asking.questions, 'remember')
+    const heard = vi.fn()
+    asking.hearQuestions(heard)
+    given(asking.questionWatcher).onDialog('s1', 'd_1', 'account')
+    const asked = { type: 'commander_question', agentId: 'a1', dbSessionId: 's1',
+      payload: { requestId: 'd_1', questions: [], dialog: 'account', line: 'Choose a Claude account', notification: { id: 'd_1', kind: 'needsYou' } } }
+    for (const send of [deps.clients.sendCommander, deps.clients.sendLocal, deps.clients.sendRemote]) {
+      expect(vi.mocked(send).mock.calls).toEqual([[asked]])
+    }
+    expect(asking.openQuestionFrames()).toEqual([asked])
+    expect(asking.monitorActivity('s1')).toBe('needsInput')
+    // Nothing to answer, and no AskUserQuestion: no answer is remembered for it, and a message is not held behind it.
+    expect(remember).not.toHaveBeenCalled()
+    expect(asking.pendingQuestion('s1')).toBeNull()
+    // A dialog at a resume has no turn: the dial is not told it works.
+    expect(vi.mocked(deps.clients.sendCommander).mock.calls).not.toContainEqual([waiting('s1', 'a1')])
+    expect(heard).toHaveBeenCalledWith('asked', 's1', 'd_1')
+    expect(deps.deviceInput.setUserAction).toHaveBeenCalledWith('a1', true)
+    expect(log.mock.calls.at(-1)?.[0]).toMatch(/\[question\] .* asking the user · dialog account · req=d_1$/)
+    // An app that connects later is told it, as a question.
+    vi.mocked(deps.clients.sendRemote).mockClear()
+    asking.reannounceRemote('joined')
+    expect(vi.mocked(deps.clients.sendRemote).mock.calls[0]).toEqual([asked, 'joined'])
+  })
+
+  // Each dialog goes with Harness's own fixed line for its kind, so an app shows a kind it has never heard of with no
+  // release of its own (#5694). The log still names the kind alone.
+  it.each(Object.entries(DIALOG_LINES) as [PersonDialog, string][])('says each dialog with its line, and again to an app that joins: %s (#5694)', (kind, line) => {
+    const { deps, asking } = setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onDialog('s1', 'd_1', kind)
+    const asked = { type: 'commander_question', agentId: 'a1', dbSessionId: 's1',
+      payload: { requestId: 'd_1', questions: [], dialog: kind, line, notification: { id: 'd_1', kind: 'needsYou' } } }
+    for (const send of [deps.clients.sendCommander, deps.clients.sendLocal, deps.clients.sendRemote]) {
+      expect(vi.mocked(send).mock.calls).toEqual([[asked]])
+    }
+    expect(asking.openQuestionFrames()).toEqual([asked])
+    const logged = String(log.mock.calls.at(-1)?.[0])
+    expect(logged).toMatch(new RegExp(`· dialog ${kind} · req=d_1$`))
+    expect(logged).not.toContain(line)
+    vi.mocked(deps.clients.sendRemote).mockClear()
+    asking.reannounceRemote('joined')
+    expect(vi.mocked(deps.clients.sendRemote).mock.calls[0]).toEqual([asked, 'joined'])
+  })
+
+  it('closes a dialog on every client as a question', () => {
+    const { deps, asking } = setup()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onDialog('s1', 'd_1', 'account')
+    given(asking.questionWatcher).onQuestionGone('s1', 'd_1')
+    const closed = { type: 'commander_question_close', agentId: 'a1', dbSessionId: 's1', payload: { requestId: 'd_1' } }
+    for (const send of [deps.clients.sendCommander, deps.clients.sendLocal, deps.clients.sendRemote]) {
+      expect(vi.mocked(send).mock.calls.at(-1)).toEqual([closed])
+    }
+    expect(asking.openQuestionFrames()).toEqual([])
+    expect(deps.deviceInput.setUserAction).toHaveBeenLastCalledWith('a1', false)
+  })
+
+  it('reads the pane once for both: the drive takes its question, the watcher its dialog', async () => {
+    const pane = { question: null, dialog: 'account' as const }
+    const readQuestion = vi.fn(async () => pane)
+    const { asking } = setup({ readQuestion })
+    const row = agents.get('s1')!
+    expect(await given(asking.questions).readQuestion(row, 'pane')).toBeNull()
+    expect(await given(asking.questionWatcher).readPane(row, 'pane')).toBe(pane)
+    expect(readQuestion.mock.calls).toEqual([[row, 'pane'], [row, 'pane']])
+  })
+
+  // A hook said the agent waits on the person (core/turns/turnHooks.ts): the watcher says when it no longer does.
+  it('tells the turn hooks when a question closes and when the pane reads clear', async () => {
+    vi.useFakeTimers()
+    try {
+      const waitOver = vi.fn()
+      const { asking } = setup({ waitOver })
+      vi.spyOn(console, 'log').mockImplementation(() => {})
+      given(asking.questionWatcher).onQuestionGone('s1', 'r1')
+      expect(waitOver).toHaveBeenCalledExactlyOnceWith('s1')
+      // A dialog answered before any poll found it: two polls in a row read the pane with none.
+      asking.questionWatcher.start('s1')
+      asking.questionWatcher.awaitDialog('s1')
+      await vi.advanceTimersByTimeAsync(1_500 * 2)
+      expect(waitOver.mock.calls).toEqual([['s1'], ['s1']])
+      asking.questionWatcher.stopAll()
+    } finally { vi.useRealTimers() }
+  })
+
+  it('tells an app that connects, and it alone, every question still open, then which are open at all', () => {
+    const { deps, asking } = setup()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const remote = vi.mocked(deps.clients.sendRemote)
+    // Nothing open: only the list, empty, so an app that was here before lets go of what it held.
+    asking.reannounceRemote('joined')
+    expect(remote.mock.calls).toEqual([[{ type: 'commander_questions_open', payload: { requestIds: [] } }, 'joined']])
+    given(asking.questionWatcher).onQuestion('s1', 'r1', [{ q: 'Ship it?', options: [] }])
+    given(asking.questionWatcher).onQuestion('s2', 'r2', [{ q: 'Which branch?', options: [] }])
+    given(asking.questionWatcher).onQuestionGone('s2', 'r2')
+    const asked = asking.openQuestions.get('s1')
+    remote.mockClear()
+    asking.reannounceRemote('joined')
+    expect(remote.mock.calls).toEqual([[asked, 'joined'], [{ type: 'commander_questions_open', payload: { requestIds: ['r1'] } }, 'joined']])
+  })
+
+  // An app that joins is told what is open; the apps already here were told each question as it opened, and are not
+  // told again (#5300: every 10 min, a machine's trust-group sync joining told every app here the list).
+  it('tells an app already joined a question that opens after another app joins, and its close', () => {
+    const { deps, asking } = setup()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const remote = vi.mocked(deps.clients.sendRemote)
+    asking.reannounceRemote('joined')
+    remote.mockClear()
+    given(asking.questionWatcher).onQuestion('s1', 'r1', [{ q: 'Ship it?', options: [] }])
+    given(asking.questionWatcher).onQuestionGone('s1', 'r1')
+    expect(remote.mock.calls.map((call) => [call[0].type, call.length])).toEqual([['commander_question', 1], ['commander_question_close', 1]])
+  })
+
+  it('never tells the relay a question it did not ask: a cloud agent\'s shares the open list, not the relay', () => {
+    const { deps, asking } = setup()
+    asking.openQuestions.set('cloud-a', { type: 'commander_question', agentId: 'cloud-a', payload: { requestId: 'cloud_q_1' } })
+    asking.reannounceRemote('joined')
+    expect(vi.mocked(deps.clients.sendRemote).mock.calls).toEqual([[{ type: 'commander_questions_open', payload: { requestIds: [] } }, 'joined']])
+  })
+
+  it('checks an answer against the id the watcher holds', () => {
+    const { asking } = setup()
+    const view = { kind: 'question' as const, question: 'Which drink?', rows: [], multi: false, dialog: 'Which drink?' }
+    const held = vi.spyOn(asking.questionWatcher, 'heldRequestId').mockReturnValue('r1')
+    expect(given(asking.questions).heldRequestId('s1', view)).toBe('r1')
+    expect(held).toHaveBeenCalledWith('s1', view)
+  })
+
+  // A Claude Code dialog taller than its pane has lost its question off the top (#4874): the words its
+  // AskUserQuestion hook sent make it whole.
+  it('puts a cut Claude Code dialog in front of every client with its hook question\'s words', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const { deps, asking } = setup({ readQuestion: async () => ({ question: CUT, dialog: null }) })
+    asking.questionWatcher.noteHookQuestions('s1', HOOK)
+    await (asking.questionWatcher as unknown as { tick: (id: string) => Promise<void> }).tick('s1')
+    for (const send of [deps.clients.sendCommander, deps.clients.sendLocal, deps.clients.sendRemote]) {
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'commander_question', agentId: 'a1',
+        payload: expect.objectContaining({ questions: [{ key: REGION, q: REGION, options: HOOK[0].options, multi: false, canText: true }] }) }))
+    }
+  })
+
+  // What lets a turn's end, or a window's, close a dialog answered here but still drawn (QuestionWatcher.noteAnswered).
+  it('tells the watcher of an answer that went in, under its session and request id', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const question: QuestionView = { kind: 'question', question: 'Drink?', multi: false, typeRow: null,
+      rows: [option('1', 'Tea'), option('2', 'Coffee')] }
+    const readQuestion = vi.fn(async (): Promise<PaneAsk> => ({ question: null, dialog: null }))
+      .mockResolvedValueOnce({ question, dialog: null })
+    const { asking } = setup({ readQuestion, questionControlFor: () => ({ apply: async () => true }) })
+    const noteAnswered = vi.spyOn(asking.questionWatcher, 'noteAnswered')
+    const requestId = questionRequestId('s1', question)
+    expect(await asking.answer({ requestId, sessionId: 's1', answers: { 'Drink?': 'Tea' } })).toEqual({ ok: true })
+    expect(noteAnswered).toHaveBeenCalledExactlyOnceWith('s1', requestId)
+  })
+
+  it('answers from the hook questions the watcher keeps', () => {
+    const { asking } = setup()
+    asking.questionWatcher.noteHookQuestions('s1', HOOK)
+    expect(given(asking.questions).hookQuestions('s1')).toEqual(HOOK)
+  })
+
+  // An answer to a question queued while the turn goes on (#5520) is typed behind the pane's queued part, for the question
+  // the watcher holds, which the drive's answer then drops.
+  it('gives the controller the pane\'s whole reading and the watcher\'s queued question', () => {
+    const { deps, asking } = setup()
+    const controller = given(asking.questions)
+    expect(controller.readPane).toBe(deps.readQuestion)
+    const asked = { requestId: 'qu_1', callId: 'c1', index: 0, question: 'Ship it today?', options: ['Yes', 'No'] }
+    const held = vi.spyOn(asking.questionWatcher, 'queuedQuestion').mockReturnValue(asked)
+    expect(controller.queuedQuestion('s1', 'qu_1')).toBe(asked)
+    expect(held).toHaveBeenCalledExactlyOnceWith('s1', 'qu_1')
+    const answered = vi.spyOn(asking.questionWatcher, 'queuedAnswered').mockImplementation(() => {})
+    controller.queuedAnswered('s1', 'qu_1')
+    expect(answered).toHaveBeenCalledExactlyOnceWith('s1', 'qu_1')
+  })
+
+  it('hands a dial or window that attaches no question of an agent that is gone, and forgets it', () => {
+    const { asking } = setup()
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onQuestion('s1', 'r1', [{ q: 'Ship it?', options: [] }])
+    given(asking.questionWatcher).onQuestion('s9', 'r9', [{ q: 'Which branch?', options: [] }])
+    const asked = asking.openQuestions.get('s1')
+    expect(asking.openQuestionFrames()).toEqual([asked])
+    expect(asking.openQuestions.has('s9')).toBe(false)
+    expect(asking.pendingQuestion('s9')).toBeNull()
+    expect(asking.monitorActivity('s9')).not.toBe('needsInput')
+    expect(log.mock.calls.at(-1)?.[0]).toContain('s9 forgotten · its agent is gone · req=r9')
+  })
+
+  // A session that changed its id (a /clear) under a question kept past its turn: the clients already showing that
+  // question are told it closed, or each would show it until restarted.
+  it('tells every client that already shows a question of an agent that is gone that it closed', () => {
+    const { deps, asking } = setup()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onQuestion('s9', 'r9', [{ q: 'Which branch?', options: [] }])
+    asking.openQuestionFrames()
+    const closed = { type: 'commander_question_close', agentId: 's9', dbSessionId: 's9', payload: { requestId: 'r9' } }
+    for (const send of [deps.clients.sendCommander, deps.clients.sendLocal, deps.clients.sendRemote]) expect(send).toHaveBeenCalledWith(closed)
+  })
+
+  // The window that attaches when none was here: a Desktop that reconnects, or a second window, starts nothing.
+  it('has the watcher read again for a window that attaches when no other is here, and only then', () => {
+    const { asking } = setup()
+    const came = vi.spyOn(asking.questionWatcher, 'clientCame')
+    asking.windowAttached(2)
+    expect(came).not.toHaveBeenCalled()
+    asking.windowAttached(1)
+    expect(came).toHaveBeenCalledOnce()
+  })
+
+  it('closes it once when the watcher still held it, and the watcher lets go of the session', () => {
+    const { deps, asking } = setup()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onQuestion('s9', 'r9', [{ q: 'Which branch?', options: [] }])
+    // As the watcher's stop closes a question it held: through the same close.
+    const stop = vi.spyOn(asking.questionWatcher, 'stop').mockImplementation((sessionId) => { given(asking.questionWatcher).onQuestionGone(sessionId, 'r9') })
+    asking.openQuestionFrames()
+    expect(stop).toHaveBeenCalledExactlyOnceWith('s9')
+    const closes = vi.mocked(deps.clients.sendCommander).mock.calls.filter(([frame]) => frame.type === 'commander_question_close')
+    expect(closes).toEqual([[{ type: 'commander_question_close', agentId: 's9', dbSessionId: 's9', payload: { requestId: 'r9' } }]])
+  })
+
+  it('keeps a cloud agent\'s question, which the registry never knows', () => {
+    const { asking } = setup()
+    const cloud = { type: 'commander_question', agentId: 'cloud-a', payload: { requestId: 'cloud_q_1' } }
+    asking.openQuestions.set('cloud-a', cloud)
+    expect(asking.openQuestionFrames()).toEqual([cloud])
+  })
+
+  it('tells an app that connects no question of an agent that is gone', () => {
+    const { deps, asking } = setup()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    given(asking.questionWatcher).onQuestion('s1', 'r1', [{ q: 'Ship it?', options: [] }])
+    given(asking.questionWatcher).onQuestion('s9', 'r9', [{ q: 'Which branch?', options: [] }])
+    const asked = asking.openQuestions.get('s1')
+    const remote = vi.mocked(deps.clients.sendRemote)
+    remote.mockClear()
+    asking.reannounceRemote('joined')
+    // The gone agent's question is closed on every app that shows it, then the one that joined is told what is open.
+    expect(remote.mock.calls).toEqual([
+      [{ type: 'commander_question_close', agentId: 's9', dbSessionId: 's9', payload: { requestId: 'r9' } }],
+      [asked, 'joined'], [{ type: 'commander_questions_open', payload: { requestIds: ['r1'] } }, 'joined'],
+    ])
+  })
+
+  // A pane read from its launch rings under its agent id; at the bind the watcher moves it to the session (#5650), and
+  // what this module holds of it moves too, so it is still open there and closes once, under the id it rang with.
+  it('moves what it holds of a question asked before the bind to the session at the hand-over, and closes it once', () => {
+    const bound = { agentId: 'a7', sessionId: 's7', engine: 'claude' } as RegisteredSession
+    const { deps, asking } = setup({
+      resolve: (id) => id === 'a7' || id === 's7' ? bound : agents.get(id),
+      agentIdFor: (id) => id === 's7' ? 'a7' : agents.get(id)?.agentId ?? id,
+    })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const watcher = given(asking.questionWatcher)
+    watcher.onQuestion('a7', 'r7', [{ q: 'Ship it?', options: [] }])
+    const asked = asking.openQuestions.get('a7')
+    watcher.onRekey('a7', 's7')
+    expect(asking.monitorActivity('s7')).toBe('needsInput')
+    expect(asking.monitorActivity('a7')).toBe('idle')
+    expect(asking.pendingQuestion('s7')).toMatchObject({ text: 'Ship it?' })
+    expect(asking.pendingQuestion('a7')).toBeNull()
+    expect(asking.openQuestionFrames()).toEqual([asked])
+    // A hand-over with nothing left under the agent's id takes nothing from the session.
+    watcher.onRekey('a7', 's7')
+    expect(asking.monitorActivity('s7')).toBe('needsInput')
+    const remote = vi.mocked(deps.clients.sendRemote)
+    remote.mockClear()
+    asking.reannounceRemote('joined')
+    expect(remote.mock.calls).toEqual([[asked, 'joined'], [{ type: 'commander_questions_open', payload: { requestIds: ['r7'] } }, 'joined']])
+
+    const local = vi.mocked(deps.clients.sendLocal)
+    local.mockClear()
+    watcher.onQuestionGone('s7', 'r7')
+    expect(local.mock.calls).toEqual([[{ type: 'commander_question_close', agentId: 'a7', dbSessionId: 's7', payload: { requestId: 'r7' } }]])
+    expect(asking.openQuestionFrames()).toEqual([])
+    expect(asking.monitorActivity('s7')).toBe('idle')
+  })
+
+  // The recaps hold back a turn's "done" while a question waits in its session (lib/agentNotifications.ts): told the
+  // hand-over, they hold it back for the session's first turn while the moved dialog still waits (#5650, review m2).
+  it('tells the recaps the hand-over: the question is answered under the agent id and asked under the session, once', () => {
+    const bound = { agentId: 'a7', sessionId: 's7', engine: 'claude' } as RegisteredSession
+    const { asking } = setup({
+      resolve: (id) => id === 'a7' || id === 's7' ? bound : agents.get(id),
+      agentIdFor: (id) => id === 's7' ? 'a7' : agents.get(id)?.agentId ?? id,
+    })
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const heard = vi.fn()
+    asking.hearQuestions(heard)
+    const watcher = given(asking.questionWatcher)
+    watcher.onDialog!('a7', 'd7', 'trust')
+    watcher.onRekey!('a7', 's7')
+    watcher.onRekey!('a7', 's7')
+    expect(heard.mock.calls).toEqual([['asked', 'a7', 'd7'], ['answered', 'a7', 'd7'], ['asked', 's7', 'd7']])
   })
 })
 

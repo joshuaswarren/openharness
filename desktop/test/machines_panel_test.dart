@@ -22,6 +22,7 @@ import 'package:harness/shared/theme/app_theme.dart' as grid;
 import 'package:harness/shortcuts/app_keymap.dart';
 import 'package:harness/shortcuts/keymap_host.dart';
 import 'package:harness/state/app_state.dart';
+import 'package:harness/widgets/browser_menu_guard.dart';
 import 'package:harness/widgets/machines_panel.dart';
 import 'package:harness/widgets/sign_in_step.dart';
 
@@ -281,6 +282,40 @@ void main() {
     const ValueKey('connect-password-remote-input'),
   );
 
+  testWidgets(
+    'in a browser, pointing at a machine with a menu switches the browser menu off',
+    (tester) async {
+      final told = <bool>[];
+      BrowserMenuGuard.debugWeb = true;
+      BrowserMenuGuard.debugSink = (off) async => told.add(off);
+      addTearDown(BrowserMenuGuard.debugReset);
+      await mount(tester);
+      final row = find.byKey(const ValueKey('machine-local'));
+      await tester.ensureVisible(row);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: const Offset(1, 1));
+      await mouse.moveTo(tester.getCenter(row));
+      await tester.pump();
+      expect(told, [true]);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'in a browser, the browser menu stays off while a machine\'s menu is open',
+    (tester) async {
+      BrowserMenuGuard.debugWeb = true;
+      BrowserMenuGuard.debugSink = (_) async {};
+      addTearDown(BrowserMenuGuard.debugReset);
+      await mount(tester);
+      await options(tester, 'local');
+      expect(BrowserMenuGuard.isOff, isTrue);
+      await tester.pumpWidget(const SizedBox());
+      expect(BrowserMenuGuard.isOff, isFalse);
+    },
+  );
+
   testWidgets('a full machine list stays quiet and reveals all setup steps', (
     tester,
   ) async {
@@ -327,9 +362,11 @@ void main() {
       expect(bounds.bottom, lessThan(tester.getRect(panel).bottom));
     }
 
-    visible(find.text('1. Open Harness on your other computer.'));
-    visible(find.text('Download Harness'));
+    visible(find.text('1. Open Tim on your other computer.'));
+    visible(find.text('Download Tim'));
     visible(find.text('2. Open Machines and choose Set password.'));
+    // flutter_test runs as Android: a phone's word (audit finding S8).
+    visible(find.text('Back here, tap Connect and enter that password.'));
     visible(find.text('Set up a server…'));
     await capture(tester, 'machines-clean-setup', panelOnly: true);
 
@@ -670,10 +707,7 @@ void main() {
       cli.status = const RemotePasswordStatus(error: 'CLI unavailable');
       await mount(tester);
       expect(find.text('Looking for your machines…'), findsOneWidget);
-      expect(
-        find.text('1. Open Harness on your other computer.'),
-        findsNothing,
-      );
+      expect(find.text('1. Open Tim on your other computer.'), findsNothing);
       expect(localInput, findsNothing);
       expect(find.text('CLI unavailable'), findsOneWidget);
       app.machinesLoading = false;
@@ -686,10 +720,7 @@ void main() {
       );
       await tap(tester, find.text('Try again').last);
       expect(app.refreshes, 1);
-      expect(
-        find.text('1. Open Harness on your other computer.'),
-        findsNothing,
-      );
+      expect(find.text('1. Open Tim on your other computer.'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -702,7 +733,7 @@ void main() {
       expect(find.textContaining('Offline'), findsNothing);
       expect(find.byIcon(AppIcons.monitorOff), findsOneWidget);
       expect(
-        find.byTooltip('Open Harness on Mac mini to bring it online.'),
+        find.byTooltip('Open Tim on Mac mini to bring it online.'),
         findsOneWidget,
       );
       expect(remoteInput, findsNothing);
@@ -724,10 +755,7 @@ void main() {
       expect(localInput, findsNothing);
       expect(find.text('Set password'), findsOneWidget);
       await tap(tester, find.byTooltip('Add a machine'));
-      expect(
-        find.text('1. Open Harness on your other computer.'),
-        findsOneWidget,
-      );
+      expect(find.text('1. Open Tim on your other computer.'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -1142,26 +1170,23 @@ void main() {
       );
       await mount(tester);
       await tap(tester, find.text('Add a second machine'));
-      expect(
-        find.text('1. Open Harness on your other computer.'),
-        findsOneWidget,
-      );
+      expect(find.text('1. Open Tim on your other computer.'), findsOneWidget);
       expect(find.textContaining('curl -fsSL'), findsNothing);
-      await tap(tester, find.text('Download Harness'));
+      await tap(tester, find.text('Download Tim'));
       expect(
         find.text('Couldn’t open your browser. Copy the link instead.'),
         findsOneWidget,
       );
       result = PlatformException(code: 'browser-unavailable');
-      await tap(tester, find.text('Download Harness'));
+      await tap(tester, find.text('Download Tim'));
       expect(find.text('Copy download link'), findsOneWidget);
       result = true;
-      await tap(tester, find.text('Download Harness'));
+      await tap(tester, find.text('Download Tim'));
       expect(find.textContaining('Couldn’t open your browser'), findsNothing);
       expect(launches.toSet(), {'https://www.autonomous.ai/harness'});
       final pending = Completer<bool>();
       result = pending;
-      await tap(tester, find.text('Download Harness'));
+      await tap(tester, find.text('Download Tim'));
       await key(tester, LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       pending.complete(false);

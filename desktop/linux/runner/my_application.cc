@@ -246,7 +246,7 @@ static void my_application_activate(GApplication* application) {
   g_setenv("HARNESS_LINUX_TITLE_BAR", title_bar, TRUE);
   // Keep the native window metadata correct even when a custom header is
   // drawn. Window managers use it for non-GNOME captions and accessibility.
-  gtk_window_set_title(window, "Harness");
+  gtk_window_set_title(window, "Tim");
 
   gtk_window_set_default_size(window, 1280, 720);
 
@@ -268,7 +268,12 @@ static void my_application_activate(GApplication* application) {
   gdk_rgba_parse(&background_color, "#000000");
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
-  gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+  // Install the WebView host before FlView is realized: reparenting a live
+  // Flutter GL surface can leave it blank when the first viewer opens.
+  GtkWidget* viewer_overlay = gtk_overlay_new();
+  gtk_container_add(GTK_CONTAINER(viewer_overlay), GTK_WIDGET(view));
+  gtk_container_add(GTK_CONTAINER(window), viewer_overlay);
+  gtk_widget_show(viewer_overlay);
   g_signal_connect(view, "key-press-event", G_CALLBACK(super_as_meta_cb),
                    nullptr);
   g_signal_connect(view, "key-release-event", G_CALLBACK(super_as_meta_cb),

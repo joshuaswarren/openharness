@@ -51,8 +51,17 @@ describe('a guest session', () => {
     const { socket, ask } = session('kim@acme.io')
     const askers: unknown[] = []
     socket.serviceRouter = (_type, _payload, asker, reply) => { askers.push(asker); reply({ ok: true }); return true }
-    await ask('usage_read')
+    await ask('guest_folders')
     expect(askers).toEqual([expect.objectContaining({ owner: false, guest: 'kim@acme.io' })])
+  })
+
+  it('never hears the owner\'s plan allowances: the usage service is not asked', async () => {
+    const { socket, ask, answered } = session('kim@acme.io')
+    const routed = vi.fn(() => true)
+    socket.serviceRouter = routed
+    await ask('usage_read')
+    expect(routed).not.toHaveBeenCalled()
+    expect(answered()).toEqual([{ type: 'usage_read', payload: expect.objectContaining({ error: 'GUEST_NOT_ALLOWED' }) }])
   })
 
   it('lists only its own harnesses, and opens only their terminals', async () => {
@@ -129,5 +138,15 @@ describe('a guest session', () => {
       ['agent_synced', 'kim@acme.io'], ['turn_started', 'kim@acme.io'], ['agent_deleted', 'kim@acme.io'],
       ['agent_synced', undefined], ['machines_changed', undefined],
     ])
+  })
+
+  it('hears a question about its own harness sent to the apps away from this desk; the owner\'s goes to the group only', () => {
+    const { socket, gw } = session('kim@acme.io')
+    socket.agentGuest = (agentId) => (agentId === 'mine' ? 'kim@acme.io' : null)
+    const broadcast = vi.spyOn(gw, 'broadcast')
+    socket.sendRemote({ type: 'commander_question', agentId: 'mine', payload: { requestId: 'q1' } })
+    socket.sendRemote({ type: 'commander_question', agentId: 'owners', payload: { requestId: 'q2' } })
+    expect(broadcast.mock.calls.map(([frame, guest]) => [(frame.payload as { requestId?: unknown }).requestId, guest]))
+      .toEqual([['q1', 'kim@acme.io'], ['q2', undefined]])
   })
 })

@@ -11,10 +11,16 @@
  * - Nothing here holds a credential: each call goes through the Connections bridge (cloud/bridge.ts).
  */
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { CloudCore, CloudPort, CloudResult, ServiceRequests } from '../core/api.js'
-import { CLOUD_AGENT_IDS, CLOUD_AGENTS, SAID_MAX, cloudAgentFrame, isCloudAgent, type CloudAgentId, type CloudAgentInfo, type CloudHarness } from '../lib/cloudAgents.js'
+import { CLOUD_AGENT_IDS, CLOUD_AGENTS, SAID_MAX, cloudAgentFrame, cloudRequestRefusal, isCloudAgent, repositoryOf, type CloudAgentId, type CloudCard, type CloudHarness } from '../lib/cloudAgents.js'
+import { deriveTurnSummary } from '../lib/deviceRecap.js'
+import { errorKind } from '../lib/log.js'
+import { splitSummary } from '../lib/recapReads.js'
+import { maskSecrets } from '../lib/secretMask.js'
+import { maskCut } from '../lib/secretMaskCut.js'
+import { atomicWriteFile, jsonObject, readState } from '../lib/secureState.js'
 import { connectionFor, connectionsBridge, type Bridge } from './bridge.js'
 import { cursorAdapter } from './cursor.js'
 import { devinAdapter } from './devin.js'
@@ -25,7 +31,8 @@ import { CloudError, type CloudAdapter, type CloudUpdate, type Remote } from './
 interface Entry {
   harness: CloudHarness
   remote: Remote
-  question: { requestId: string; text: string; choices: string[] } | null
+  /** Its open question as the dial shows it, masked, and the choices as the agent offered them, which an answer sends. */
+  question: { requestId: string; text: string; choices: string[]; offered: string[] } | null
   /** When it last changed: one unchanged for a day is no longer looked at. */
   changedAt: number
   failures: number
@@ -34,9 +41,28 @@ interface Entry {
   heard: boolean
   /** The New Harness that made it (`creationId`): a retry of the same one gets this harness, never a second. */
   creationId?: string
+  /** Its last words as the dial's card reads them, and the words they were worked out from: never saved. */
+  card?: { said: string; lines: CloudCard | null }
 }
 
 export interface TranscriptMessage { id: string; from: 'agent' | 'person'; text: string; at: string }
+
+/** A cloud agent's words as the dial's card reads them (lib/deviceRecap.ts): a headline and the text under it, or null
+ *  when they hold nothing to show. Worked out here, not in the core: the words are a maker's agent's, and their markdown
+ *  is read in the process that faces it (the audit of 2026-11-12). */
+export function cloudCard(said: string): CloudCard | null {
+  const summary = deriveTurnSummary(said)
+  if (!summary) return null
+  const { recap, body } = splitSummary(summary)
+  return { recap, text: body }
+}
+
+/** A question's choices as the dial shows them: masked, and two that mask the same with their place first
+ *  (`(2) use [secret]`), so the label an answer comes back with still names one. */
+function shownChoices(choices: string[]): string[] {
+  const masked = choices.map((choice) => maskSecrets(choice).text)
+  return masked.map((choice, at) => (masked.indexOf(choice) === masked.lastIndexOf(choice) ? choice : `(${at + 1}) ${choice}`))
+}
 
 export interface CloudServiceOptions {
   dataDir: string
@@ -58,13 +84,8 @@ const QUIET_MS = 24 * 60 * 60_000
  *  never be asked again at once, for a day. */
 const LOOK_MIN_MS = 5_000
 const TRANSCRIPT_MAX = 500
-
-/** `owner/name` from a GitHub address or the pair itself, or null. */
-export function repositoryOf(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const match = /^(?:https:\/\/github\.com\/|git@github\.com:)?([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(value.trim())
-  return match ? `${match[1]}/${match[2]}` : null
-}
+/** The longest question the core asks (core/agents/cloud.ts cuts there too). */
+const QUESTION_MAX = 500
 
 /** A harness's name from its task: its first line, short. */
 export function nameFor(task: string, agent: CloudAgentId): string {
@@ -104,7 +125,7 @@ export function startCloudService(options: CloudServiceOptions) {
     fo: options.adapters?.fo ?? foAdapter(async () => {
       const url = bridge.mcpUrl(await codeFor('fo')())
       let client = mcpClients.get(url)
-      if (!client) { client = new McpClient(url, CLOUD_AGENTS.fo.name); mcpClients.set(url, client) }
+      if (!client) { client = new McpClient(url, CLOUD_AGENTS.fo.name, bridge.fetch); mcpClients.set(url, client) }
       return client
     }),
     'devin-cloud': options.adapters?.['devin-cloud'] ?? devinAdapter(bridge, codeFor('devin-cloud')),
@@ -112,29 +133,49 @@ export function startCloudService(options: CloudServiceOptions) {
   }
 
   const transcriptFile = (agentId: string): string => join(dir, `${agentId}.jsonl`)
+  let unread = false
   const save = (): void => {
+    if (unread) return
     mkdirSync(dir, { recursive: true, mode: 0o700 })
-    const temp = `${stateFile}.${process.pid}.tmp`
-    writeFileSync(temp, JSON.stringify({ harnesses: [...entries.values()].map(({ harness, remote, question, changedAt, creationId }) => ({ harness, remote, question, changedAt, creationId })) }), { mode: 0o600 })
-    renameSync(temp, stateFile)
+    atomicWriteFile(stateFile, JSON.stringify({ harnesses: [...entries.values()].map(({ harness, remote, question, changedAt, creationId }) => ({ harness, remote, question, changedAt, creationId })) }), 'cache')
   }
   const transcript = (agentId: string): TranscriptMessage[] => {
     try {
       return readFileSync(transcriptFile(agentId), 'utf8').split('\n').flatMap((line) => {
-        try { return line ? [JSON.parse(line) as TranscriptMessage] : [] } catch { return [] }
+        // A line of another shape (`null`, a number for its words) is no message: its readers read its words.
+        try {
+          const message = (line ? JSON.parse(line) : null) as TranscriptMessage | null
+          return typeof message?.text === 'string' ? [message] : []
+        } catch { return [] }
       })
     } catch { return [] }
   }
   const record = (entry: Entry, message: TranscriptMessage): void => {
     mkdirSync(dir, { recursive: true, mode: 0o700 })
+    // not a state file: a transcript, appended line by line; its reader skips a torn last line
     appendFileSync(transcriptFile(entry.harness.agentId), `${JSON.stringify(message)}\n`, { mode: 0o600 })
     entry.harness.messages += 1
-    if (message.from === 'agent') entry.harness.said = message.text.slice(0, SAID_MAX)
+    if (message.from === 'agent') {
+      // Masked before the cut: cut first, a key across it would leave a part no shape matches. The transcript keeps
+      // the words as said: it is read in the app, while `said` and its card go to the dial.
+      entry.harness.said = maskSecrets(message.text).text.slice(0, SAID_MAX)
+      // Its card is worked out as the words arrive, not as the list is published: a question reaches the core before
+      // its harness's new state does (`apply`, then `touched`), and the list must follow it with nothing in between.
+      cardOf(entry)
+    }
+  }
+
+  /** What it said last as the dial's card reads it, worked out again only when it says something new. */
+  const cardOf = (entry: Entry): CloudCard | null => {
+    const said = entry.harness.said
+    if (!said) return null
+    if (entry.card?.said !== said) entry.card = { said, lines: cloudCard(said) }
+    return entry.card.lines
   }
 
   const publish = (): void => {
     if (stopped) return
-    options.core.publish([...entries.values()].map((entry) => ({ ...entry.harness, links: [...entry.harness.links] })))
+    options.core.publish([...entries.values()].map((entry) => ({ ...entry.harness, links: [...entry.harness.links], card: cardOf(entry) })))
   }
   const touched = (entry: Entry): void => {
     entry.harness.updatedAt = new Date(now()).toISOString()
@@ -148,13 +189,18 @@ export function startCloudService(options: CloudServiceOptions) {
     return run
   }
 
-  const ask = (entry: Entry, question: { text: string; choices: string[] } | null): void => {
+  const ask = (entry: Entry, asking: { text: string; choices: string[] } | null): void => {
+    // The question goes to the dial and the phone. Masked here alone, whole, and only then cut: the adapters hand it
+    // uncut, as a key across a cut would leave a part no shape matches. Its choices are shown masked and answered by
+    // their place (`answer`). Other choices that mask the same are a new question: an answer to the old one is refused,
+    // never sent as the choice now in its place.
+    const question = asking && { text: maskSecrets(asking.text).text.slice(0, QUESTION_MAX), choices: shownChoices(asking.choices), offered: asking.choices }
     const asked = entry.question
-    if (asked && question && asked.text === question.text && asked.choices.join('\n') === question.choices.join('\n')) return
+    if (asked && question && asked.text === question.text && asked.offered.join('\n') === question.offered.join('\n')) return
     if (asked) { options.core.unask(entry.harness.agentId, asked.requestId); entry.question = null }
     if (!question) return
     entry.question = { requestId: `cloud_q_${randomBytes(6).toString('hex')}`, ...question }
-    options.core.ask(entry.harness.agentId, entry.question.requestId, question)
+    options.core.ask(entry.harness.agentId, entry.question.requestId, { text: question.text, choices: question.choices })
   }
 
   /** What one look found, applied: new messages recorded, where it is now, and its question. */
@@ -169,7 +215,10 @@ export function startCloudService(options: CloudServiceOptions) {
     // "Waiting for you" with nothing said since the person wrote is the wait they just answered: not a new one.
     if (update.state === 'needs_input' && !entry.heard) update = { ...update, state: undefined, question: undefined }
     if (update.state) entry.harness.state = update.state
-    if (update.activity !== undefined) entry.harness.activity = update.activity
+    if (update.activity !== undefined) entry.harness.activity = update.activity === null ? null : maskSecrets(update.activity).text
+    // Refreshed even when this look brought no messages, and when its "waiting" was the wait just answered.
+    // A null detail replaces the old one: the maker no longer reports it.
+    if (update.providerStatus) entry.harness.providerStatus = { status: update.providerStatus.status, detail: update.providerStatus.detail }
     if (update.branch !== undefined) entry.harness.branch = update.branch
     if (update.links) entry.harness.links = update.links
     if (update.remote) entry.remote = { ...entry.remote, ...update.remote }
@@ -178,7 +227,7 @@ export function startCloudService(options: CloudServiceOptions) {
     // Waiting, with nothing new said and nothing asked yet (a restart): it asks what it last said.
     else if (!entry.question) {
       const said = transcript(entry.harness.agentId).filter((message) => message.from === 'agent').at(-1)?.text
-      ask(entry, { text: (said ?? `${CLOUD_AGENTS[entry.harness.agent].name} is waiting for you.`).slice(0, 500), choices: [] })
+      ask(entry, { text: said ?? `${CLOUD_AGENTS[entry.harness.agent].name} is waiting for you.`, choices: [] })
     }
     return JSON.stringify([entry.harness, entry.remote, entry.question?.text]) !== before
   }
@@ -206,8 +255,8 @@ export function startCloudService(options: CloudServiceOptions) {
       if (controller.signal.aborted) return
     
       entry.failures += 1
-      const said = error instanceof CloudError ? error.message : `${CLOUD_AGENTS[entry.harness.agent].name} could not be reached.`
-      log(`[cloud] ${agentId} look failed (${entry.failures}): ${error instanceof Error ? error.name : 'error'}`)
+      const said = error instanceof CloudError ? maskSecrets(error.message).text : `${CLOUD_AGENTS[entry.harness.agent].name} could not be reached.`
+      log(`[cloud] ${agentId} look failed (${entry.failures}): ${errorKind(error)}`)
       if (entry.harness.activity !== said) { entry.harness.activity = said; touched(entry) }
       schedule(agentId, Math.min(BACKOFF_MAX_MS, WORKING_MS * 2 ** entry.failures))
       return
@@ -220,9 +269,10 @@ export function startCloudService(options: CloudServiceOptions) {
     if (watching(entry)) schedule(agentId, waitedLong ? 0 : update.waited ? LOOK_MIN_MS : entry.harness.state === 'needs_input' ? WAITING_MS : WORKING_MS)
   })
 
+  // Anything else is no answer, or one cut off: its maker may have the words (core/input.ts `createCloudMessage`).
   const refused = (error: unknown, agent?: CloudAgentId): { ok: false; error: string; detail: string } => error instanceof CloudError
     ? { ok: false, error: error.code, detail: error.message }
-    : { ok: false, error: 'CLOUD_FAILED', detail: `${agent ? CLOUD_AGENTS[agent].name : 'The cloud agent'} could not be reached. Try again.` }
+    : { ok: false, error: 'UNREACHABLE', detail: `${agent ? CLOUD_AGENTS[agent].name : 'The cloud agent'} could not be reached. Try again.` }
 
   /** New Harnesses still starting at their maker, by `creationId`: a retry while one starts gets its answer. */
   const creating = new Map<string, ReturnType<CloudPort['create']>>()
@@ -242,12 +292,9 @@ export function startCloudService(options: CloudServiceOptions) {
     const agent = request.engine
     if (!isCloudAgent(agent)) return { ok: false, error: 'INVALID_ENGINE', detail: 'That is not a cloud agent.' }
     const task = typeof request.prompt === 'string' ? request.prompt.trim() : ''
-    if (!task) return { ok: false, error: 'INVALID_REQUEST', detail: `Tell ${CLOUD_AGENTS[agent].name} what to do.` }
+    const refusal = cloudRequestRefusal(agent, task, [request.repositoryUrl, request.repository])
+    if (refusal) return { ok: false, error: 'INVALID_REQUEST', detail: refusal }
     const repository = repositoryOf(request.repositoryUrl) ?? repositoryOf(request.repository)
-    // A repository given but not read (a GitLab address, a typo) is refused: started without it, the agent would work blind.
-    if (!repository && (request.repositoryUrl || request.repository)) return { ok: false, error: 'INVALID_REQUEST', detail: 'That is not a GitHub repository: give owner/name or https://github.com/owner/name.' }
-    const info: CloudAgentInfo = CLOUD_AGENTS[agent]
-    if (info.kind === 'coding' && !info.repositoryOptional && !repository) return { ok: false, error: 'INVALID_REQUEST', detail: `Choose a GitHub repository for ${CLOUD_AGENTS[agent].name}.` }
     const acuLimit = typeof request.acuLimit === 'number' && Number.isInteger(request.acuLimit) && request.acuLimit > 0 && request.acuLimit <= 1000 ? request.acuLimit : undefined
     const model = typeof request.model === 'string' && request.model ? request.model.slice(0, 120) : undefined
     let started: Awaited<ReturnType<CloudAdapter['start']>>
@@ -289,9 +336,12 @@ export function startCloudService(options: CloudServiceOptions) {
     // Working from the moment the words go, as a terminal agent's turn starts with its prompt: Fo answers
     // `ask_fo` with its whole reply, 15 s later, and the dial sat on the last recap all that time (2026-10-11).
     // Told, not saved: refused, it is back where it was.
-    const was = { state: entry.harness.state, activity: entry.harness.activity }
+    const was = { state: entry.harness.state, activity: entry.harness.activity, providerStatus: entry.harness.providerStatus }
     entry.harness.state = 'working'
     entry.harness.activity = null
+    // The status from before these words is not this turn's. It stands again when the next look says so;
+    // a refused send puts the old one back, because the maker never took the words.
+    delete entry.harness.providerStatus
     publish()
     const adapter = adapters[entry.harness.agent]
     try {
@@ -299,6 +349,7 @@ export function startCloudService(options: CloudServiceOptions) {
       if (moved) entry.remote = { ...entry.remote, ...moved }
     } catch (error) {
       Object.assign(entry.harness, was)
+      if (!was.providerStatus) delete entry.harness.providerStatus
       publish()
       return refused(error, entry.harness.agent)
     }
@@ -315,13 +366,15 @@ export function startCloudService(options: CloudServiceOptions) {
     const entry = entries.get(agentId)
     const question = entry?.question
     if (!entry || !question || question.requestId !== requestId) return { ok: false, error: 'STALE_QUESTION', detail: 'That question was already answered.' }
-    const words = Object.values(answers).filter((value) => typeof value === 'string' && value.trim()).join('\n')
+    // A choice shown masked is sent as the agent offered it, found by its place; any other words are sent as written.
+    const words = Object.values(answers).filter((value) => typeof value === 'string' && value.trim())
+      .map((value) => question.offered[question.choices.indexOf(value)] ?? value).join('\n')
     // Taken at once, before anything waits: a second answer (the dial and the window both) finds it answered.
     entry.question = null
     options.core.unask(agentId, question.requestId)
     const result = await deliver(agentId, words)
     // Not taken: the question stands, asked again.
-    if (!result.ok && !entry.question && entry.harness.state === 'needs_input') ask(entry, { text: question.text, choices: question.choices })
+    if (!result.ok && !entry.question && entry.harness.state === 'needs_input') ask(entry, { text: question.text, choices: question.offered })
     return result
   }
 
@@ -346,6 +399,8 @@ export function startCloudService(options: CloudServiceOptions) {
     timers.delete(agentId)
     entry.harness.state = 'stopped'
     entry.harness.activity = adapter.stop ? null : `${CLOUD_AGENTS[entry.harness.agent].name} keeps working on its own.`
+    // A local stop is not the maker's last report. Showing that report would call a finished session current.
+    delete entry.harness.providerStatus
     ask(entry, null)
     touched(entry)
     return adapter.stop ? { ok: true } : { ok: true, detail: `${CLOUD_AGENTS[entry.harness.agent].name} keeps working on its own.` }
@@ -377,17 +432,22 @@ export function startCloudService(options: CloudServiceOptions) {
     },
   }
 
-  // The harnesses from before this start: told to the core again, and looked at where one was working.
-  try {
-    const saved = JSON.parse(readFileSync(stateFile, 'utf8')) as { harnesses?: Array<Omit<Entry, 'failures'>> }
-    for (const raw of saved.harnesses ?? []) {
-      if (!raw?.harness?.agentId || !isCloudAgent(raw.harness.agent) || !raw.remote?.id) continue
-      // A harness saved before it kept its last words finds them in its conversation.
-      if (typeof raw.harness.said !== 'string') raw.harness.said = transcript(raw.harness.agentId).filter((message) => message.from === 'agent').at(-1)?.text.slice(0, SAID_MAX) ?? null
-      entries.set(raw.harness.agentId, { harness: raw.harness, remote: raw.remote, question: null, changedAt: raw.changedAt ?? now(), failures: 0, heard: true,
-        ...(typeof raw.creationId === 'string' ? { creationId: raw.creationId } : {}) })
-    }
-  } catch { /* None yet. */ }
+  // The harnesses from before this start: told to the core again, and looked at where one was working. A file that
+  // cannot be read now (EACCES, EMFILE) may name them all: this run keeps its harnesses in memory and writes nothing.
+  const saved = readState(stateFile, 'cache', jsonObject)
+  unread = saved.state === 'unreadable'
+  const harnesses = saved.state === 'ok' && Array.isArray(saved.value.harnesses) ? saved.value.harnesses as Array<Omit<Entry, 'failures'>> : []
+  for (const raw of harnesses) {
+    if (!raw?.harness?.agentId || !isCloudAgent(raw.harness.agent) || !raw.remote?.id) continue
+    // Its last words are made again from its conversation as `record` made them, so a said read back is the said sent and
+    // the core sees no new words. Only words with no conversation behind them are read as saved: a run that cut before
+    // it masked may have left part of a key at SAID_MAX, so one cut there drops its last run.
+    const said = transcript(raw.harness.agentId).filter((message) => message.from === 'agent').at(-1)?.text
+    if (said !== undefined) raw.harness.said = maskSecrets(said).text.slice(0, SAID_MAX)
+    else raw.harness.said = typeof raw.harness.said === 'string' ? maskCut(raw.harness.said, { tail: raw.harness.said.length >= SAID_MAX }).text : null
+    entries.set(raw.harness.agentId, { harness: raw.harness, remote: raw.remote, question: null, changedAt: raw.changedAt ?? now(), failures: 0, heard: true,
+      ...(typeof raw.creationId === 'string' ? { creationId: raw.creationId } : {}) })
+  }
   for (const entry of entries.values()) if (watching(entry)) schedule(entry.harness.agentId, 1_000)
 
   return {

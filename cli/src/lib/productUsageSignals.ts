@@ -1,7 +1,7 @@
-import { AUTOMATIC_POLL_ACTIONS, HEALTH_FAILURES, HEALTH_MEASURES, type HealthSource, type ResumeReason } from './productHealthContract.js'
+import { AUTOMATIC_POLL_ACTIONS, HEALTH_FAILURES, HEALTH_MEASURES, RESUME_PREPARATION_KINDS, type HealthSource, type ResumeReason } from './productHealthContract.js'
 import type { MessageOutcome, MessageReceipt } from './sessionInput.js'
-import { LAUNCH_ERROR_CODES, PRODUCT_USAGE_FLOWS, PRODUCT_USAGE_LAUNCH_ENGINES, PRODUCT_USAGE_USER_OPENED_ACTIONS,
-  type LaunchErrorCode, type ProductUsageLaunchEngine, type ProductUsageMetric } from './productUsageContract.js'
+import { LAUNCH_ERROR_CODES, PRODUCT_USAGE_FLOWS, PRODUCT_USAGE_LAUNCH_ENGINES, PRODUCT_USAGE_USER_OPENED_ACTIONS, STORE_ERROR_CODES,
+  type LaunchErrorCode, type ProductUsageLaunchEngine, type ProductUsageMetric, type StoreErrorCode } from './productUsageContract.js'
 
 const actions = { agent_create: 'create', agent_resume: 'resume', agent_restart: 'restart',
   agent_retarget: 'model_change', agent_recent: 'history',
@@ -13,13 +13,32 @@ const actions = { agent_create: 'create', agent_resume: 'resume', agent_restart:
   browser_open: 'browser_open',
 } as const
 const unmeasured = (..._args: unknown[]): void => {}
-const setup = new Set(['TMUX_UNAVAILABLE', 'TMUX_TOO_OLD_FOR_DSH', 'TMUX_TOO_OLD_FOR_GRID', 'ENGINE_UNAVAILABLE',
-  'NATIVE_LAUNCH_HELD', 'DSH_MATERIALIZE_FAILED', 'SPAWN_FAILED', 'REGISTRATION_FAILED', 'GRID_CONFIG_FAILED'])
-const auth = new Set(['UNAUTHORIZED', 'AUTH_REQUIRED', 'LOGIN_REQUIRED', 'OWNER_REQUIRED', 'E2EE_REQUIRED'])
+// An OpenClaw with no Gateway token (`OPENCLAW_NO_TOKEN`) is a computer not set up yet, so it counts with setup's,
+// by its listed code.
+const setup = new Set(['TMUX_UNAVAILABLE', 'PTY_HOST_UNAVAILABLE', 'TMUX_TOO_OLD_FOR_DSH', 'TMUX_TOO_OLD_FOR_GRID',
+  'ENGINE_UNAVAILABLE', 'NATIVE_LAUNCH_HELD', 'DSH_MATERIALIZE_FAILED', 'SPAWN_FAILED', 'REGISTRATION_FAILED', 'GRID_CONFIG_FAILED',
+  'OPENCLAW_NO_TOKEN'])
+// The Browser's Start refusals (services/agentBrowser.ts) answer no launch, so they take a fixed kind, not the launch
+// code list, where each would have joined all twelve launch families: a guest's agent (`NOT_ALLOWED`) is `auth`, and an
+// agent that does not run here (`NOT_RUNNING`) is `invalid`.
+const auth = new Set(['UNAUTHORIZED', 'AUTH_REQUIRED', 'LOGIN_REQUIRED', 'OWNER_REQUIRED', 'E2EE_REQUIRED', 'NOT_ALLOWED'])
 const unavailable = new Set(['SERVICE_UNAVAILABLE', 'SERVICE_FAILED', 'GRID_UNAVAILABLE', 'API_UNAVAILABLE',
   'UNSUPPORTED', 'UNSUPPORTED_ON_REMOTE', 'TIMEOUT', 'NATIVE_UNAVAILABLE'])
+// A history page read for no session, or one this computer's index does not hold (services/search.ts): until
+// 2026-10-28 both were `other`, 2,225 that day, a Desktop list re-reading a conversation that had left the index.
 const invalid = new Set(['INVALID_ENGINE', 'INVALID_CWD', 'CWD_NOT_FOUND', 'INVALID_GRID', 'INVALID_DSH',
-  'INVALID_MODEL', 'INVALID_PERMISSION_MODE', 'INVALID_CREATION_ID', 'INVALID_PROJECT_SOURCE', 'WORKTREE_BUSY'])
+  'INVALID_MODEL', 'INVALID_PERMISSION_MODE', 'INVALID_LAUNCH_ARGS', 'INVALID_CREATION_ID', 'INVALID_PROJECT_SOURCE', 'WORKTREE_BUSY',
+  'BAD_SESSION', 'NOT_INDEXED', 'NOT_RUNNING'])
+/** A Store install's or update's own refusals (dsh/install.ts, dsh/update.ts), by kind. Until 2026-10-28 every one was
+ * `other`: that day's 11 failed installs, all on Windows, said nothing of why. For the Store's requests only, so a
+ * create's or a resume's totals keep their meaning. Its busy and not-installed refusals are named with the others'. */
+const storeFailures = new Map<string, Failure>([
+  ['SETUP_FAILED', 'setup'], ['DOCTOR_FAILED', 'setup'], ['GIT_UNAVAILABLE', 'setup'], ['SHELL_UNAVAILABLE', 'setup'],
+  ['CLONE_FAILED', 'unavailable'], ['VIEWER_UNAVAILABLE', 'unavailable'],
+  ['INVALID_MANIFEST', 'invalid'], ['INVALID_SOURCE', 'invalid'], ['SOURCE_NOT_FOUND', 'invalid'],
+  ['PACKAGE_ID_MISMATCH', 'invalid'], ['PACKAGE_KIND_MISMATCH', 'invalid'], ['LINKED_INSTALL', 'invalid'],
+  ['BUNDLED_PACKAGE', 'invalid'],
+])
 const resumeReasons = new Map<string, ResumeReason>([
   ['TMUX_UNAVAILABLE', 'runtime_unavailable'], ['NATIVE_LAUNCH_HELD', 'runtime_unavailable'],
   ['ENGINE_UNAVAILABLE', 'runtime_unavailable'],
@@ -51,17 +70,32 @@ export function launchErrorCode(error: unknown): LaunchErrorCode {
   const code = error.length <= 64 ? error.toLowerCase() : ''
   return listedCodes.has(code) ? code as LaunchErrorCode : 'unlisted'
 }
+const storeCodes = new Set<string>(STORE_ERROR_CODES.filter(code => code !== 'unlisted' && code !== 'none'))
+/** Which listed code a Store install's or update's refusal had (`STORE_ERROR_CODES`), as `launchErrorCode` names a
+ * launch's: the code lower-cased, `unlisted` for any other string and `none` for no code. Nothing else leaves here. */
+export function storeErrorCode(error: unknown): StoreErrorCode {
+  if (typeof error !== 'string') return 'none'
+  const code = error.length <= 64 ? error.toLowerCase() : ''
+  return storeCodes.has(code) ? code as StoreErrorCode : 'unlisted'
+}
 /** The engine a launch asked for, as one of the fixed names. */
 export function launchEngine(engine: unknown): ProductUsageLaunchEngine {
   return (PRODUCT_USAGE_LAUNCH_ENGINES as readonly unknown[]).includes(engine) ? engine as ProductUsageLaunchEngine : 'other'
 }
+/** A create turned down because the request was wrong, not because Harness failed: opening a conversation that is
+ *  already a harness or open elsewhere (core/agents/adopt.ts), a cloud agent with no task or repository
+ *  (cloud/service.ts). The Oct 26 report counted them as launch failures. */
+export const LAUNCH_REFUSALS: ReadonlySet<string> = new Set(['SESSION_IN_HARNESS', 'SESSION_OPEN_ELSEWHERE', 'SESSION_OPEN_IN_TERMINAL',
+  'SESSION_BUSY_IN_TERMINAL', 'INVALID_REQUEST'])
 export interface ProductUsageLaunchSignal {
   /** Local RAM only, discarded on stop/choice change; never part of a report or persisted queue. */
   id: string
-  phase: 'start' | 'pending' | 'created' | 'failed' | 'cancelled' | 'unconfirmed' | 'work_requested'
+  phase: 'start' | 'pending' | 'created' | 'failed' | 'refused' | 'cancelled' | 'unconfirmed' | 'work_requested'
+  /** On `start`: an agent asked for this launch (the create's `startedBy`), not a person. */
+  agentStarted?: true
   origin?: 'interactive' | 'tool'
   failure?: Failure
-  /** The listed code of an `other` failure, or of a created launch's late one (`late`). */
+  /** The listed code of an `other` or setup failure, of a refusal, or of a created launch's late one (`late`). */
   code?: LaunchErrorCode
   wait?: 'install' | 'model' | 'native' | 'other'
   /** The engine a new launch asked for (`start`), as a fixed name: an installation's first launch counts it. */
@@ -84,19 +118,22 @@ function createdSignal(agent: unknown): Omit<ProductUsageLaunchSignal, 'id'> {
 }
 
 /** Observe an actual new-harness receipt through subsequent status polls. Polling adds no attempts.
- * [engine] is the request's `engine`; the reply's [agent] is its agent frame, or whether it had one. */
-export function productUsageLaunch(type: string, id: unknown, emit: (signal: ProductUsageLaunchSignal) => void, engine?: unknown) {
+ * [engine] is the request's `engine`; the reply's [agent] is its agent frame, or whether it had one.
+ * [agentStarted]: the create says an agent started it (`startedBy: 'agent'`). */
+export function productUsageLaunch(type: string, id: unknown, emit: (signal: ProductUsageLaunchSignal) => void, engine?: unknown, agentStarted = false) {
   const known = ['agent_create', 'agent_create_status', 'agent_create_cancel'].includes(type)
     && typeof id === 'string' && /^[a-zA-Z0-9_-]{16,96}$/.test(id)
   if (!known) return unmeasured
   const send = (signal: Omit<ProductUsageLaunchSignal, 'id'>) => {
     if (known) { try { emit({ id: id as string, ...signal }) } catch { /* Optional measurement. */ } }
   }
-  if (type === 'agent_create') send({ phase: 'start', engine: launchEngine(engine) })
+  if (type === 'agent_create') send({ phase: 'start', engine: launchEngine(engine),
+    ...(agentStarted ? { agentStarted: true } : {}) })
   return (error: unknown, state: unknown, agent: unknown, held: unknown) => {
-    if (error != null || state === 'failed') {
+    if (typeof error === 'string' && LAUNCH_REFUSALS.has(error)) send({ phase: 'refused', code: launchErrorCode(error) })
+    else if (error != null || state === 'failed') {
       const failure = failureKind(error)
-      send({ phase: 'failed', failure, ...(failure === 'other' ? { code: launchErrorCode(error) } : {}) })
+      send({ phase: 'failed', failure, ...(failure === 'other' || failure === 'setup' ? { code: launchErrorCode(error) } : {}) })
     }
     else if (state === 'created' || agent) send(createdSignal(agent))
     else if (state === 'pending') send({ phase: 'pending', wait: held === 'install' ? 'install' : held === 'models' ? 'model' : held === 'native' ? 'native' : 'other' })
@@ -143,12 +180,17 @@ export function productUsageRequest(type: string, emit: (metric: ProductUsageMet
   count('requests'); detail('started')
   if (userAction && (PRODUCT_USAGE_USER_OPENED_ACTIONS as readonly string[]).includes(action)) count('user_requests')
   // [failure]: the kind of a refusal its caller already knows (a message's, [messageReceipt]), not read off a code.
-  return (error: unknown, state: unknown, hasAgent: boolean, ok?: unknown, failure?: typeof HEALTH_FAILURES[number]) => {
+  // [preparation]: the reply's `reason` — for a resume whose history could not be prepared, which check refused it.
+  return (error: unknown, state: unknown, hasAgent: boolean, ok?: unknown, failure?: typeof HEALTH_FAILURES[number], preparation?: unknown) => {
     if (!action || answered) return
     answered = true
     if (action === 'resume' && (error != null || ok === false || ['failed', 'cancelled', 'unconfirmed', 'unavailable'].some(value => state === value))) {
       const reason = typeof error === 'string' ? resumeReasons.get(error) : undefined
       detail(`reason_${reason ?? (state === 'unconfirmed' ? 'unconfirmed' : 'other')}`)
+      // Only a name from the fixed list leaves here: a kind this build does not know is `other`.
+      if (reason === 'preparation_failed' && preparation !== undefined) {
+        detail(`preparation_${(RESUME_PREPARATION_KINDS as readonly unknown[]).includes(preparation) ? preparation : 'other'}`)
+      }
     }
     // A runtime we cannot verify is unknown; a harness changed during the request is cancelled.
     // Neither proves a launch failure. Older clients classified these two codes as failures.
@@ -156,11 +198,21 @@ export function productUsageRequest(type: string, emit: (metric: ProductUsageMet
       count('unknown'); detail(error === 'AGENT_CHANGED' ? 'cancelled' : 'unknown')
     } else if (error != null || state === 'failed' || ok === false) {
       count('failed'); detail('failed')
-      const kind = failureKind(error)
+      const store = action === 'store_install' || action === 'store_update'
+      const kind = (store && typeof error === 'string' ? storeFailures.get(error) : undefined) ?? failureKind(error)
       count(`error_${kind}`)
       // Which code an `other` refusal of a create or a resume had: 22 creates and 9 resumes were `other` on
       // 2026-10-16 (production counters), with nothing to say why. A fixed name from the list, or unlisted.
       if (kind === 'other' && (action === 'create' || action === 'resume')) count(`error_code_${launchErrorCode(error)}`)
+      // The 2026-10-21 setup spike (10 failed launches, 4 phone creates) named no prerequisite. These new
+      // families preserve the old `other`-by-code totals and keep the phone's creates apart from Desktop's.
+      if (kind === 'setup' && action === 'create') {
+        const code = launchErrorCode(error)
+        count(`error_setup_code_${code}`)
+        if (origin === 'phone') {
+          try { emit(`phone_create_error_setup_code_${code}` as ProductUsageMetric) } catch { /* Optional measurement. */ }
+        }
+      }
       // A delete's or a restart's, whatever its kind: the phone's 3 delete refusals were `other` and its 2 restart
       // refusals `setup` on 2026-10-19, a kind of nine codes, with nothing to say which.
       if (action === 'delete' || action === 'restart') {
@@ -170,7 +222,10 @@ export function productUsageRequest(type: string, emit: (metric: ProductUsageMet
           try { emit(`phone_${action}_error_code_${launchErrorCode(error)}` as ProductUsageMetric) } catch { /* Optional measurement. */ }
         }
       }
-      detail(`error_${failure ? failure : error === 'TIMEOUT' ? 'timeout' : typeof error === 'string' && ['AGENT_NOT_FOUND', 'SESSION_NOT_FOUND', 'NOT_FOUND'].includes(error) ? 'not_found' : typeof error === 'string' && ['DELETE_IN_PROGRESS', 'WORKTREE_BUSY', 'BUSY'].includes(error) ? 'conflict' : failureKind(error)}`)
+      // A Store install's or update's, whatever its kind: the 11 Windows installs of 2026-10-28 were `other`, and
+      // nothing said which refusal. Its family adds up to `store_install_failed` (or `store_update_failed`).
+      if (store) count(`error_code_${storeErrorCode(error)}`)
+      detail(`error_${failure ? failure : error === 'TIMEOUT' ? 'timeout' : typeof error === 'string' && ['AGENT_NOT_FOUND', 'SESSION_NOT_FOUND', 'NOT_FOUND', 'NOT_INSTALLED', 'NOT_INDEXED'].includes(error) ? 'not_found' : typeof error === 'string' && ['DELETE_IN_PROGRESS', 'WORKTREE_BUSY', 'BUSY', 'DSH_BUSY'].includes(error) ? 'conflict' : kind}`)
     } else if (state === 'pending' || state === 'preparing' || state === 'starting') { count('pending'); detail('pending') }
     else if (state === 'unconfirmed' || state === 'unavailable' || state === 'cancelled') { count('unknown'); detail(state === 'cancelled' ? 'cancelled' : 'unknown') }
     else if (!['create', 'resume', 'restart', 'fork'].includes(action) || hasAgent || state === 'created') { count('ok'); detail('ok') }

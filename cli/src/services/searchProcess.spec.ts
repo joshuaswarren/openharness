@@ -66,6 +66,19 @@ describe('search in its own process', () => {
     // Something it is told that it does not act on changes nothing.
     options.onEvent!({ kind: 'renamed', sessionId: SESSION })
     expect(JSON.stringify(await options.requests.session_search({ query: 'zebrafish' }, ASKER))).toContain(SESSION)
+    // A purge, held for search while it is down (harnessd/services.ts `hears`): every conversation it had goes.
+    options.onEvent!({ kind: 'agent', event: { kind: 'purged', agentId: 'a1', sessionIds: [SESSION] } })
+    expect(JSON.stringify(await options.requests.session_search({ query: 'zebrafish', limit: 5 }, ASKER))).not.toContain(SESSION)
+  })
+
+  // A core from before purges were followed (2026-11-15) says each conversation so. Delete on or after 2026-12-18.
+  it('forgets a conversation a core from before says was purged', async () => {
+    const { dataDir, options } = setup()
+    options.onConnected!(core([conversation(dataDir, 'a zebrafish named Ines')]))
+    options.onEvent!({ kind: 'touch', sessionId: SESSION })
+    await vi.waitFor(async () => {
+      expect(JSON.stringify(await options.requests.session_search({ query: 'zebrafish' }, ASKER))).toContain(SESSION)
+    }, { timeout: 15_000, interval: 250 })
     options.onEvent!({ kind: 'deleteHistory', sessionId: SESSION })
     expect(JSON.stringify(await options.requests.session_search({ query: 'zebrafish', limit: 5 }, ASKER))).not.toContain(SESSION)
   })
@@ -135,6 +148,7 @@ describe('search in its own process', () => {
     expect(await api.turns.asks('live')).toEqual([])
     api.questions.answer('live', 'q', {})
     await expect(api.questions.answerReviewed({} as never)).resolves.toBe(false)
+    await expect(api.questions.open('live')).resolves.toBeNull()
     expect(api.transcripts.databaseHistory({ engine: 'claude' } as never)).toBeUndefined()
     expect(await api.transcripts.lastTurn('s1')).toBeNull()
     await expect(api.account.mintGridName()).resolves.toBeNull()
@@ -144,7 +158,6 @@ describe('search in its own process', () => {
     api.clients.viewerChanged('live')
     expect(api.clients.viewerFrame('c1', 'viewer_data', {})).toBe(false)
     api.clients.gridNamed('grid')
-    api.clients.gridModelsChanged()
     api.clients.dshInstallStatus({ phase: 'clone' })
     api.clients.windows({ type: 'orchestrator_changed', payload: {} })
     expect(api.clients.observer('observer:x', 'observer_frame', {})).toBe(false)

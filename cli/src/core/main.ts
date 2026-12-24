@@ -1,17 +1,19 @@
 import { createGridAssignments } from './agents/gridAssignments.js'
+import { createShortTurnGuard } from './turns/shortTurnGuard.js'
 import { createQuestionControls } from './engines/questionControls.js'
 import { masterRunsEngineQuestionControl } from '../harnessd/services.js'
 import { createModelControls } from './engines/modelControls.js'
 import { masterRunsEngineModelControl } from '../harnessd/services.js'
 import { createScreens } from './engines/screens.js'
 import { createScreenTransport } from './engines/screenTransport.js'
-import { inProcessScreen, preloadEngine } from '../engines/inProcess.js'
+import { inProcessScreen, inProcessSubmission, preloadEngine } from '../engines/inProcess.js'
 import { opencodeMajorVersion } from '../engines/launchControl.js'
 import { inspectNativeLaunch, type NativeLaunch } from '../engines/nativeLaunch.js'
 import { nativeHookLocations } from '../engines/kit/nativeLocations.js'
 import { createNativeLaunchPreparer } from '../engines/prepareNativeLaunch.js'
 import { engineDownloading } from '../engines/kit/downloadMarker.js'
 import { createNativeInstallations } from '../engines/kit/nativeInstall.js'
+import { createWindowsInstallations } from '../engines/kit/windowsInstall.js'
 import { publishGridConfigDir } from '../lib/publishedGridConfig.js'
 import { masterRunsEngineScreen } from '../harnessd/services.js'
 import { createSubmissions } from './engines/submissions.js'
@@ -19,6 +21,15 @@ import { createNativeControls } from './engines/nativeControls.js'
 import { createEngineLinks } from './engines/engineLinks.js'
 import { engineLaunches } from '../engines/launches.js'
 import { masterRunsEngineNativeControl } from '../harnessd/services.js'
+import { masterRunsEngineBackgroundJob } from '../harnessd/services.js'
+import { createBackgroundJobs } from './engines/backgroundJobs.js'
+import { masterRunsEngineProviderMove } from '../harnessd/services.js'
+import { createProviderMoves } from './engines/providerMoves.js'
+import { createResumeRepairs } from './engines/resumeRepairs.js'
+import { createSnapshotTransport } from './engines/snapshotTransport.js'
+import { restartAnswer, RESTART_CAPABILITIES, RESTART_IN_FLIGHT, RESTART_QUEUED, RESTART_READ, RESTART_REPLY_BYTES,
+  RESTART_VERSION, RESTART_WAIT_MS } from '../engines/worker/restartProtocol.js'
+import { masterRunsEngineResumeRepair } from '../harnessd/services.js'
 import { submissionPolicy } from '../engines/submissionPolicies.js'
 import { createSubmissionTransport } from './engines/submissionTransport.js'
 import { masterRunsEngineSubmission } from '../harnessd/services.js'
@@ -33,55 +44,71 @@ import { masterRunsEngineSubmission } from '../harnessd/services.js'
  * or `start -f` with `HARNESS_NO_MASTER=1`), calls in here. `start -f` runs harnessd's master, which starts
  * the core with `__run`.
  */
-import { readFileSync, writeFileSync, openSync, existsSync, rmSync, statSync } from 'fs'
+import { readFileSync, openSync, existsSync, rmSync, statSync } from 'fs'
 import { readFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { join } from 'path'
 import { execFile, spawn } from 'child_process'
 import { createServer, type Server } from 'http'
-import { homedir, hostname } from 'os'
-import { env } from '../config/env.js'
+import { hostname } from 'os'
+import { backendName, env } from '../config/env.js'
 import { VERSION } from '../version.js'
 import { isLocalOnly, withoutUpdate } from '../lib/cardUpdate.js'
 import { elapsedSecondsOf } from '../lib/footerTimer.js'
 import { sqlitePreflightMessage } from '../lib/sqliteAvailability.js'
-import { warmLoginShellEnvironment } from '../lib/loginShellEnv.js'
+import { loginShellCaptureLine, warmLoginShellEnvironment } from '../lib/loginShellEnv.js'
 import { enableOffThreadExec } from '../lib/offThreadExec.js'
+import { enableOffThreadSqlite } from '../lib/sqliteThread.js'
 import type { AppSwarms } from '../cable/cableSession.js'
 import type { UnreadNotification } from '../lib/notificationRead.js'
+import { listedHomeOr, underHarnessProfiles } from '../lib/claudeHomes.js'
 import { registry, projectDisplayName, validTranscriptPath, type RegisteredSession } from '../lib/registry.js'
 import { engineSessionTitle } from '../lib/sessionTitle.js'
 import { machineNames } from '../lib/machineNames.js'
 import { engineHooks as engineHookFacets } from '../engines/hooks.js'
 import type { LiveFor } from '../engines/facets/live.js'
-import { DAEMON_LOG_FILE, PID_FILE, daemonPort, isAlive, readPid, LEGACY_LOG_FILE, MACHINE_NAME_FILE, tildify, computerId, thisDeviceLabel } from '../lib/daemonState.js'
+import { DAEMON_LOG_FILE, PID_FILE, daemonPort, isAlive, readPid, removePidFileIf, LEGACY_LOG_FILE, MACHINE_NAME_FILE, failForegroundStart, tildify, computerId, thisDeviceLabel, writePidFile } from '../lib/daemonState.js'
+import { atomicWriteFile } from '../lib/secureState.js'
 import { clearSafeModeMarker, safeModeDisposition, safeModeStatusBody, SafeModeRequest, writeSafeModeMarker } from '../lib/daemonSafeMode.js'
 import { awakeTimeout } from '../lib/sleepAware.js'
-import { removePidFileIf, onError } from '../lib/daemonLaunch.js'
-import { ensureTmuxOnPath } from '../lib/tmuxOnPath.js'
-import { harnessdEnv, holdHarnessdEnv, isHarnessdVariable } from '../lib/harnessdEnv.js'
-import { dropAgentSessionEnv, isAgentSessionVariable } from '../lib/agentSessionEnv.js'
-import { AUTH_DIR, AuthSessionManager, clearAuthSession, ensureSignInEpoch, readAuthSession, signInOf, type AuthSession } from '../lib/authSession.js'
+import { harnessdEnv, holdHarnessdEnv } from '../lib/harnessdEnv.js'
+import { dropAgentSessionEnv } from '../lib/agentSessionEnv.js'
+import { AUTH_DIR, AuthSessionError, ensureSignInEpoch, markSignedOut, readAuthSession, signInOf, type AuthSession } from '../lib/authSession.js'
 import { ENGINES, enginePathOverride } from '../lib/engineBin.js'
 import { isTerminalEngine, type AgentEngine } from '../engines/types.js'
+import { createObservedHook } from './observedHook.js'
+import { createDeviceHookCalls } from './deviceHookCalls.js'
 import { engineInstallRecipe } from '../lib/engineInstall.js'
-import { buildEngineLaunchArgv, supportsFirstPrompt } from '../lib/engineLaunch.js'
-import { workspaceMissing } from '../lib/workspaceCheck.js'
+import { buildEngineLaunchArgv, engineLaunchEnv, supportsFirstPrompt, typedFirstPrompt } from '../lib/engineLaunch.js'
+import { isWindowsHeldPane, windowsPaneLaunch } from '../lib/windows/engineStart.js'
+import { createGuestHostBackend } from '../lib/windows/guestHostBackend.js'
+import { checkFolder, folders } from '../lib/folderCheck.js'
 import { HERMES_SYSTEM_MANAGED_DIR, type GridLaunchMachine } from '../lib/gridLaunchWire.js'
 import { writeGridConfigDir } from '../lib/gridConfigDir.js'
-import { tmuxSupportsSessionEnv } from '../lib/tmuxVersion.js'
 import { clearDeleted, isRecentlyDeleted, markDeleted } from '../lib/deletedSessions.js'
 import { findLiveSession, findResumedTranscript } from '../lib/sessionRepair.js'
+import { openclawStateDir, openclawUserRowSince } from '../lib/openclawStore.js'
 import { processSessionOf } from '../engines/sessionStores.js'
 import { createHandoffDependencies } from './handoffDependencies.js'
 import { TmuxBackend } from '../lib/tmuxBackend.js'
+import { tmuxAvailableNow } from '../lib/tmuxOnPath.js'
+import { createTerminalBackendRecovery } from '../lib/terminalBackendRecovery.js'
+import { isDrainBackend, ptyHostBackends, ptyHostOnProbation, PtyHostDrain, rowInstancesOf, rowsOnInstance, untilHostAttached, withoutCreateHost } from '../lib/ptyHost/drain.js'
+import { removeUnusedPtyVersions, targetHost } from '../lib/ptyHost/launch.js'
 import { DEFAULT_HOST_THEME, loadHostTheme, saveHostTheme, type HostTheme } from '../lib/hostTheme.js'
-import { restoreAgents, tmuxSurvey, type RestoreAgentsDeps, type RestoreSummary } from '../lib/restoreAgents.js'
+import { restoreAgents, restoredFolders, type RestoreAgentsDeps, type RestoreSummary } from '../lib/restoreAgents.js'
+import { restoreTerminals } from '../lib/restoreTerminals.js'
+import { acquireAfterHold, MoveGate } from '../lib/hostMove/gate.js'
+import { HostMover, settleMovesForHandOver } from '../lib/hostMove/mover.js'
+import { moveHeldLine, removeOrphanMovePanes, type MoveOutcome } from '../lib/hostMove/moveAgent.js'
+import { QUIET_MS, QuietClock } from '../lib/hostMove/quiet.js'
+import { resumesConversation } from '../lib/resumeCapability.js'
 import { createRetainExitedSession } from '../lib/retainExitedSession.js'
 import { createKeepAbandonedConversation } from '../lib/keepAbandonedConversation.js'
 import { RESUME_READINESS_BUDGET_MS } from '../lib/resumeStoppedAgent.js'
 import { createConversationOwners } from './agents/conversationOwners.js'
+import { createQuietTitles } from './agents/quietTitles.js'
 import { OpenTabProtection } from '../lib/openTabProtection.js'
-import { createNativeTurnObservations, nativeTurnBinding } from '../lib/nativeTurnObservations.js'
 import { sessionCheckpoints } from '../lib/sessionCheckpoint.js'
 import { repairProjectCwds } from '../lib/cwdRepair.js'
 import { stoppedAgents } from '../lib/stoppedAgents.js'
@@ -89,7 +116,7 @@ import { externalSessionAnswer, externalUnavailable } from '../lib/externalSessi
 import { externalResumePending } from '../lib/externalResume.js'
 import { type LaunchOverridesDeps } from '../lib/launchOverrides.js'
 import { buildHarnessSessionLabel } from '../lib/harnessSessionLabel.js'
-import { adoptLegacyHarnessSessions, listTmuxPanes } from '../lib/tmuxAgentDiscovery.js'
+import { listTmuxPanes } from '../lib/tmuxAgentDiscovery.js'
 import { installedDsh, invalidateInstalledDsh } from '../dsh/installed.js'
 import { dshThrough } from './agents/dshThrough.js'
 import { ApiConnectionMetadata } from '../lib/apiConnectionMetadata.js'
@@ -98,16 +125,21 @@ import type { AgentDshContext } from '../lib/agentFrame.js'
 import type { AgentGridTarget, GridAnnotation } from '../lib/gridAnnotation.js'
 import { confirmHomes, sessionCodexHome } from '../lib/engineHomes.js'
 import { sessionStoreContracts } from '../engines/sessionStoreContracts.js'
-import { argvTokens, clearPaneRemainOnExit, lookupPaneEngineProcess, processRows, resolvePaneEngineProcess, tmuxPaneInfo, tmuxPaneState } from '../lib/tmux.js'
-import { ALL_TERMINAL_BACKENDS } from '../config/terminalConfig.js'
-import { TerminalBackendCoordinator } from '../lib/terminalBackendCoordinator.js'
+import { paneServers } from '../lib/paneServers.js'
+import type { TerminalRuntimeRef } from '../lib/terminalTypes.js'
+import { argvTokens, processRows } from '../lib/processTable.js'
+import { defaultTerminalBackends } from '../config/terminalConfig.js'
+import { prepareTerminalBackends, TerminalBackendCoordinator } from '../lib/terminalBackendCoordinator.js'
+import { canRestart, heldIn, noBackendCode, type TerminalBackend } from '../lib/terminalBackend.js'
+import { handoffAgentId } from '../lib/terminalHandoff.js'
 import { TerminalStreamManager } from '../lib/terminalStreamManager.js'
-import { terminalRouteKey, terminalRuntimeLabel } from '../lib/terminalRuntime.js'
+import { ownedPanesOf, primaryRuntime, terminalRouteKey, terminalRuntimeLabel } from '../lib/terminalRuntime.js'
 import { probeTerminalAgents } from '../lib/terminalAgentDiscovery.js'
 import { RECONCILE_PASS_DEADLINE_MS, TerminalAgentReconciler } from '../lib/terminalAgentReconciler.js'
 import { Watcher } from '../watcher/watcher.js'
 import { startHookServer } from '../hookServer.js'
 import { connectToMaster } from '../harnessd/coreLink.js'
+import { daemonStopRoute, leaveBeforeStartUp } from './daemonStopRoute.js'
 import { createTerminalOpener } from './terminals/open.js'
 import { createTerminalSessions } from './terminals/sessions.js'
 import { checkPidRuntime } from '../lib/deleteAgentFallback.js'
@@ -116,11 +148,12 @@ import { answerShellQuery } from './shellQueries.js'
 import { createTerminalControl } from './terminals/control.js'
 import { createTerminalRequests } from './terminals/requests.js'
 import { createBrowser } from './terminals/browser.js'
-import { loopbackGet } from '../lib/loopbackGet.js'
+import { loopbackAnswer } from '../lib/loopbackGet.js'
 import { writeBrowserShim } from '../lib/browserShim.js'
+import { backgroundCommands } from '../lib/backgroundCommands.js'
 import { createAgentEvents } from './agents/events.js'
 import { createSessionNormalizers } from './transcripts/normalizers.js'
-import { createInput } from './input.js'
+import { createCloudMessage, createInput, createKeyRequest } from './input.js'
 import { createQuestionResponse, createQuestions } from './questions.js'
 import { createCloudAgents, type CloudAgents } from './agents/cloud.js'
 import { createCloudLink } from './cloudLink.js'
@@ -129,22 +162,26 @@ import { createLastTurnReader } from './transcripts/lastTurn.js'
 import { createEngineReaders } from './engines/readers.js'
 import { createLiveTransport } from './engines/liveTransport.js'
 import { createLiveWatcher } from './engines/liveWatcher.js'
-import { readerEngine, READER_SERVICES } from '../engines/worker/protocol.js'
+import { readerEngine, READER_SERVICES, type ReaderEngine } from '../engines/worker/protocol.js'
 import { createRecaps } from './turns/recaps.js'
 import { summaryReader } from './turns/summaries.js'
 import { stopDeadline } from './stopDeadline.js'
+import { stopsForGood } from './stopReasons.js'
 import { createUpdateHandoff, handOverOnceReleased, probeStagedMaster, type TeardownStep } from './updateHandoff.js'
 import { needsUpdaterBeside, startUpdaterBeside } from './updaterBeside.js'
 import { createHeartbeats } from './turns/heartbeats.js'
 import { createEventFunnel } from './turns/funnel.js'
-import { createAgyBackstop } from './turns/agyBackstop.js'
+import { createWaitBackstop } from './turns/waitBackstop.js'
 import { createIngest } from './transcripts/ingest.js'
-import { createTurnHooks } from './turns/turnHooks.js'
+import { createTurnHooks, type TurnHooks } from './turns/turnHooks.js'
 import { createAttach } from './transcripts/attach.js'
 import { createHistory } from './transcripts/history.js'
 import { createRelaunchMarks, transcriptSize } from './transcripts/relaunch.js'
 import { createForgetSession } from './agents/forget.js'
 import { createBinding } from './agents/bind.js'
+import { createHermesTerminal } from './agents/hermesTerminal.js'
+import { hermesSessionKind, hermesStoreStamp, hermesTerminalNames, hermesTerminalStamp, readHermesTerminal } from '../engines/identities.js'
+import { hermesRecordSeen } from '../engines/nativeHooks.js'
 import { createDiscoveryHandlers } from './agents/discovery.js'
 import { createLaunchHelpers, gridLaunchThrough } from './agents/launch.js'
 import { createLaunchAuthority } from './agents/launchAuthority.js'
@@ -161,49 +198,59 @@ import { createAgentForker } from './agents/fork.js'
 import { createPaneSwap } from './agents/swap.js'
 import { createAgentRetargeter } from './agents/retarget.js'
 import { createAgentRestarter } from './agents/restart.js'
-import { createAgentLifecycle, createPurgeRequest, createStopRequest } from './agents/lifecycle.js'
-import { createAgentClosing, createCloseRequests } from './agents/close.js'
+import { createHomeRestart, defaultHome } from './agents/restartHome.js'
+import { createHostMove, moveWaitingArgv } from './agents/hostMove.js'
+import { createAgentLifecycle, createPurgeRequest, createSavedHomeRequest, createStopRequest } from './agents/lifecycle.js'
+import { createAgentLife } from './agentLife.js'
+import { createAgentClosing, createCloseRequests, showsBeforeConversation } from './agents/close.js'
 import { answerConversationQuery, conversationReads } from './conversationQueries.js'
 import { createLaunchRequests } from './agents/launches.js'
 import { createAgentList } from './agents/list.js'
 import { createAgentUpdate } from './agents/update.js'
 import { createEngineHooks, installEngineHooks, installOpencodePluginBeforeSpawn } from './engines/hooks.js'
 import { createCursorDiscovery } from './engines/cursorDiscovery.js'
-import { createCursorTaskHooks, loadPendingCursorTasks } from './engines/cursorTasks.js'
-import { databaseHistory, hermesDb } from './transcripts/databaseHistory.js'
-import { CLOUD_FALLBACKS, CLOUD_REQUESTS, type CloudCore, CONNECTORS_REQUESTS, SHARED_MACHINES_FALLBACKS, SHARED_MACHINES_OFF, SHARED_MACHINES_REQUESTS, MEMORY_REQUESTS, ROUTER_REQUESTS, createCoreApi, DEVICES_FALLBACKS, DEVICES_REQUESTS, emptyPorts, HANDOFF_REQUESTS, EXPERIMENTS, LONG_ANSWERS, MODELS_FALLBACKS, MODELS_OFF, MODELS_REQUESTS, MONITOR_FALLBACKS, MONITOR_OFF, MONITOR_REQUESTS, ORCHESTRATOR_FALLBACKS, OS_DEVICE_REQUESTS, ORCHESTRATOR_REQUESTS, SHARE_REQUESTS, SHARING_FALLBACKS, PROJECTS_REQUESTS, SEARCH_FALLBACKS, SEARCH_REQUESTS, STORE_FALLBACKS, STORE_OFF, STORE_REQUESTS, MESSAGES_FALLBACKS, MESSAGES_REQUESTS, TURN_DELIVERERS, USAGE_FALLBACKS, USAGE_REQUESTS, VIEWERS_FALLBACKS, WIFI_FALLBACKS, WINDOW_NAMES_REQUESTS, WORKSPACES_FALLBACKS, type GatewayAccount, type GatewayOps, type GatewayStatus, type RouteAnswer, type WindowFocus } from './api.js'
+import { createStoreOf } from './transcripts/stores.js'
+import { createOtherStreams } from './engines/otherStreams.js'
+import { paneReadIdentity, transcriptReadIdentity } from './transcripts/readIdentity.js'
+import { isOtherEngine, OTHER_ENGINE_STATES, OTHER_ENGINES_SERVICE } from '../engines/otherEngines.js'
+import { ACCOUNTS_REQUESTS, CLOUD_FALLBACKS, CLOUD_REQUESTS, type CloudCore, CONNECTORS_FALLBACKS, CONNECTORS_OFF, CONNECTORS_REQUESTS, SHARED_MACHINES_FALLBACKS, SHARED_MACHINES_OFF, SHARED_MACHINES_REQUESTS, MEMORY_REQUESTS, ROUTER_REQUESTS, createCoreApi, DEVICES_FALLBACKS, DEVICES_REQUESTS, emptyPorts, MACHINE_ADDON_REQUESTS, HANDOFF_REQUESTS, EXPERIMENTS, LONG_ANSWERS, MODELS_FALLBACKS, MODELS_OFF, MODELS_REQUESTS, MONITOR_FALLBACKS, MONITOR_OFF, MONITOR_REQUESTS, ORCHESTRATOR_FALLBACKS, OS_DEVICE_REQUESTS, ORCHESTRATOR_REQUESTS, SHARE_REQUESTS, SHARING_FALLBACKS, PROJECTS_REQUESTS, SEARCH_FALLBACKS, SEARCH_REQUESTS, STORE_FALLBACKS, STORE_OFF, STORE_REQUESTS, MESSAGES_FALLBACKS, MESSAGES_REQUESTS, TURN_DELIVERERS, USAGE_FALLBACKS, USAGE_REQUESTS, VIEWERS_FALLBACKS, WIFI_FALLBACKS, WINDOW_NAMES_REQUESTS, ENGINE_PROBE_REQUESTS, WORKSPACES_FALLBACKS, WORKSPACES_REQUESTS, type GatewayAccount, type GatewayOps, type GatewayStatus, type RouteAnswer, type WindowFocus } from './api.js'
+import { createFrameParts } from './frameParts.js'
 import { createServiceHost, testFaults } from './serviceHost.js'
-import { SUPER_TAB_REQUESTS, SUPER_TAB_FALLBACKS } from './api.js'
 import { startStalls } from './stall.js'
-import { createServiceLinks, type ServiceLinks } from './serviceLinks.js'
+import { createServiceLinks, READER_START_MS, type ServiceLinks } from './serviceLinks.js'
 import { createViewerStreams } from './viewerStreams.js'
 import { createViewersLink } from './viewersLink.js'
 import { createWorkspacesLink } from './workspacesLink.js'
 import { createMonitorLink } from './monitorLink.js'
+import { createConnectorsLink } from './connectorsLink.js'
 import { createSharedMachinesLink } from './sharedMachinesLink.js'
 import { createGuestCreate } from './agents/guestCreate.js'
 import { createStoreLink } from './storeLink.js'
 import { createModelsLink } from './modelsLink.js'
 import { createRecapsLink } from './recapsLink.js'
+import { createAgentBrowserLink, wakeAgentBrowser } from './agentBrowserLink.js'
+import { createBrowserStreams, type BrowserStreams } from './browserStreams.js'
 import { createAgentCleanupLink } from './agentCleanupLink.js'
-import { AGENT_CLEANUP_FALLBACKS, RECAPS_FALLBACKS, TERMINALS_OFF } from './api.js'
+import { agentView, AGENT_BROWSER_FALLBACKS, AGENT_BROWSER_REQUESTS, AGENT_CLEANUP_FALLBACKS, RECAPS_FALLBACKS, TERMINALS_OFF } from './api.js'
 import { answerAgentQuery } from './agentQueries.js'
 import { createDeliveries } from './deliveries.js'
 import { createTerminalWatch } from './terminalWatch.js'
 import { createSharingLink } from './sharingLink.js'
 import { createAgentSettingsSync, createExperimentHooks, wakeExperiments } from './experiments.js'
-import { answerExperimentQuery, createForExperiment, creationForExperiment } from './experimentQueries.js'
+import { answerExperimentQuery, answerDaemonQuery, createForExperiment } from './experimentQueries.js'
 import { answerConnectorsQuery } from './connectorsQueries.js'
 import { answerSharedMachinesQuery } from './sharedMachinesQueries.js'
 import { inlineSharedMachinesPort } from '../lib/sharedMachinesPort.js'
 import { createOrchestratorLink } from './orchestratorLink.js'
 import { daemonCommand } from '../lib/daemonCommand.js'
-import { KNOWN_SERVICES, masterRunsEngineRuntime, masterRunsLiveEngines, servicesTheMasterRuns } from '../harnessd/services.js'
+import { heldAgentLife, KNOWN_SERVICES, masterRunsEngineRuntime, masterRunsLiveEngines, otherEnginesVersion, servicesTheMasterRuns } from '../harnessd/services.js'
 import { askForMessages, createMessagesLink } from './messagesLink.js'
 import { createDevicesLink } from './devicesLink.js'
 import { CORE_EXIT_STOP, CORE_EXIT_UPDATE, PROBE_COMMAND } from '../harnessd/protocol.js'
-import { localSocketPath, refuseServedDataFolder, type LocalSocketServer } from '../lib/localSocket.js'
-import { saveDaemonPort } from '../lib/daemonEndpoint.js'
+import { localSocketListenPath, localSocketPath, refuseServedDataFolder, servedFolderDeps, type LocalSocketServer } from '../lib/localSocket.js'
+import { ensureDaemonToken } from '../lib/windows/pipeAuth.js'
+import { claimDataFolder } from '../lib/windows/dataFolderClaim.js'
+import { writeDaemonRecord } from '../lib/daemonRecord.js'
 import { publishHookRoute } from '../lib/hookRoutes.js'
 import { BackendSocket, isLocalClientId } from '../backendSocket.js'
 import { createGatewayLink, laneOf, tabKeyOf, tabRelayOf } from './gatewayLink.js'
@@ -213,21 +260,24 @@ import { wakeModels } from './modelsWake.js'
 import { wakeGateway } from './gatewayWake.js'
 import { createViewersWake, VIEWERS_ON_DEMAND, wakeViewers } from './viewersWake.js'
 import { createWifiLink } from './wifiLink.js'
-import { wifiDoors } from './wifiAgents.js'
-import { autonomousDeviceLocalRequest } from '../lib/deviceManagementHttp.js'
+import { checkListedFolders, wifiDoors } from './wifiAgents.js'
+import { createServiceRoutes } from './serviceRoutes.js'
+import { GATEWAY_REQUESTS, SERVICE_HTTP_ROUTES, SERVICE_WS_FRAMES, WIFI_REQUESTS } from './api.js'
 import { loadOrCreateHookCredential } from '../lib/hookAuth.js'
 import { attachLocalWsServer, LOCAL_WS_PATH, LOCAL_WS_PROTOCOL_VERSION } from '../localWsServer.js'
 import { TERMINAL_BINARY_VERSION } from '../lib/terminalBinary.js'
 import { isLoopbackRequest, loopbackHosts } from '../lib/loopbackRequest.js'
 import { isInstalledCopy } from '../lib/installedCopy.js'
 import { managedNodePath } from '../lib/nodeRuntime.js'
+import { settleNodeMigration } from '../lib/nodeMigration.js'
+import { nodeStatus } from '../lib/nodeStatus.js'
 import { type ActivityFrame } from '../lib/turnActivity.js'
 import { cursorDataDir } from '../engines/cursor/contract.js'
 import { TranscriptPager } from '../lib/transcriptPages.js'
 import { AgentCreationReceipts } from '../lib/agentCreationReceipt.js'
-import { agentFrame, lastActivityAt, type AgentFrame } from '../lib/agentFrame.js'
+import { agentFrame, agentStarting, lastActivityAt, type AgentFrame } from '../lib/agentFrame.js'
+import { reconcilePass } from '../lib/sessionSync.js'
 import { transcriptActivityAt } from '../lib/transcriptActivity.js'
-import { forgetAgentProject } from '../lib/agentProject.js'
 import { createUsageLink } from './usageLink.js'
 import type { UsageSnapshots } from './usageLink.js'
 import { usageTarget, validUsage, validUsageTarget, type AgentUsageTarget } from '../lib/agentUsageWire.js'
@@ -235,8 +285,9 @@ import { RuntimeProfileState, type RuntimeModelOption } from '../lib/runtimeProf
 import { createRuntimeProfiles } from './engines/runtimeProfiles.js'
 import { createRuntimeTransport } from './engines/runtimeTransport.js'
 import { RuntimeProfileController } from '../lib/runtimeControl.js'
-import { installTimestampedConsole, sid, prepareLogFile, trimLogFile, LOG_CHECK_INTERVAL_MS } from '../lib/log.js'
-import { backendHttpBase } from '../lib/controlPlane.js'
+import { installTimestampedConsole, sid, errorKind, prepareLogFile, trimLogFile, LOG_CHECK_INTERVAL_MS, ts } from '../lib/log.js'
+import { enterHome } from '../lib/workingFolder.js'
+import { accountHome } from '../lib/accountHome.js'
 
 // Daemon stdout/stderr. Capped at LOG_MAX_BYTES — see prepareLogFile/trimLogFile in lib/log.ts.
 const LOG_FILE = DAEMON_LOG_FILE
@@ -287,6 +338,8 @@ const OPENCODE_DB = join(env.OPENCODE_DATA_DIR, 'opencode.db')
 // Kilo's SQLite store — same shape, its own file and its own reader (see engines/kilo/).
 const KILO_DB = join(env.KILO_DATA_DIR, 'kilo.db')
 
+// OpenClaw keeps a store per agent under the state folder its TUI holds open (lib/openclawStore.ts): found per session.
+
 // Hermes keeps every surface's history in one SQLite store PER HOME — polled per session by
 // HermesReader, against the home that session lives in (`hermesDbForSession`; `hermes -p <name>` has
 // its own). Reading one fixed store is what left profile agents' activity empty (openharness#191).
@@ -316,16 +369,17 @@ function startMasterHere(): void {
   let log: number | 'ignore' = 'ignore'
   try {
     prepareLogFile(LOG_FILE, LEGACY_LOG_FILE)
+    // not a state file: the daemon's log, appended
     log = openSync(LOG_FILE, 'a')
-  } catch (e) { console.error('[update] the master starts without the log:', e instanceof Error ? e.message : e) }
+  } catch (e) { console.error(`[update] the master starts without the log: ${errorKind(e)}`) }
   const { ADAPTER_UPDATED_TO: _handedOver, HARNESSD_SAFE_MODE: _safeMode, ...inherited } = harnessdEnv()
   const master = spawn(managedNodePath(), [SCRIPT_PATH, '__harnessd'], { detached: true, env: inherited, stdio: ['ignore', log, log] })
   // A spawn failure (e.g. EMFILE) emits 'error' on the child; with no listener that is an
   // uncaughtException. This core is leaving either way, and the next `harness start` starts the daemon.
-  master.on('error', (e) => console.error('[update] master spawn error:', e instanceof Error ? e.message : e))
+  master.on('error', (e) => console.error(`[update] master spawn error: ${errorKind(e)}`))
   master.unref()
   try {
-    if (master.pid) writeFileSync(PID_FILE, `${master.pid}\n`)
+    if (master.pid) writePidFile(master.pid)
     else removePidFileIf(process.pid)
   } catch { /* the master claims it itself once its core has bound */ }
   console.log(`[update] harnessd's master started (pid ${master.pid ?? '?'})`)
@@ -364,7 +418,16 @@ const daemonBoot: {
   applyStagedUpdate: (version: string) => void | Promise<void>
   /** Opens the request gate of a start-up that did not finish, so its clients are answered (safe mode). */
   openRequests: (() => void) | null
-} = { updaterBeside: null, hookServer: null, localSocket: null, markNotReady: null, safeMode: null, handingOff: false, applyStagedUpdate: bootHandoff, openRequests: null }
+  /**
+   * This core's own stop, for `harness stop` on Windows when no master runs it (core/daemonStopRoute.ts). The route
+   * is served from the moment the hook server is bound, so it is held here: until `runForeground` has built its
+   * `shutdown` it leaves at once, then it is `shutdown`, and in safe mode, safe mode's `leave`.
+   */
+  stopHere: (why: string) => void
+} = {
+  updaterBeside: null, hookServer: null, localSocket: null, markNotReady: null, safeMode: null, handingOff: false, applyStagedUpdate: bootHandoff, openRequests: null,
+  stopHere: leaveBeforeStartUp({ removePidFile: () => { removePidFileIf(process.pid) }, log: (line) => console.log(line), exit: (code) => process.exit(code) }),
+}
 
 /**
  * Hand the machine to a newer build without finishing start-up: the master asked (its updater staged one),
@@ -386,8 +449,12 @@ function bootHandoff(version: string): void {
 
 /** Set by runForeground once the DSH companions exist; a frame projected before that carries none. */
 let activityFrameContextRef: ((s: RegisteredSession) => ActivityFrame | null) | null = null
+/** Set by runForeground once the input is built: what a message to an agent waits for (core/input.ts), for every frame. */
+let waitingForRef: ((s: RegisteredSession) => 'engine' | null) | null = null
+/** Set by runForeground once the input is built: whether an agent has yet to take its first task, for every frame. */
+let startingRef: ((s: RegisteredSession) => boolean) | null = null
 
-let dshFrameContextRef: ((s: RegisteredSession) => AgentDshContext | null) | null = null
+let framePartsRef: ((s: RegisteredSession) => () => Readonly<Record<string, unknown>>) | null = null
 
 /** Aggregate snapshots only; populated after the optional usage port is composed. */
 let usagePortRef: UsageSnapshots | null = null
@@ -395,13 +462,16 @@ let usagePortRef: UsageSnapshots | null = null
 /** Set by runForeground once models can be asked: what an agent's frame says of its grid. */
 let gridAnnotationRef: ((grid: AgentGridTarget) => GridAnnotation | null) | null = null
 
-function projectFrame(s: RegisteredSession, selectedModel: string | null): Promise<AgentFrame> {
+function projectFrame(s: RegisteredSession, selectedModel: string | null, workspace: string | null): Promise<AgentFrame> {
   return agentFrame(s, {
     tokenUsage: usagePortRef?.get(s) ?? null,
     selectedModel,
+    workspace,
     terminalAvailable: registry.terminalAvailable(s.agentId),
-    dsh: dshFrameContextRef?.(s) ?? null,
+    parts: framePartsRef?.(s),
     activity: () => activityFrameContextRef?.(s) ?? null,
+    waitingFor: () => waitingForRef?.(s) ?? null,
+    starting: () => startingRef?.(s) ?? false,
     gridAnnotation: (grid) => gridAnnotationRef?.(grid) ?? null,
   })
 }
@@ -431,12 +501,13 @@ async function runForeground(session: AuthSession | null): Promise<void> {
 
   // Last-resort net: a stray throw in ANY long-lived callback (a malformed JSONL line, a hostile backend
   // frame, a timer) must NEVER take the daemon down — there is no supervisor. Log it and keep running.
-  // (Startup errors still fail loudly: they reject the runForeground promise → onError → exit, not these.)
+  // (Startup errors still fail loudly: they reject the runForeground promise → `enterSafeMode`, or under
+  // `runCoreInForeground` its own catch, not these.)
   process.on('unhandledRejection', (reason) => {
-    console.error('[fatal-guard] unhandledRejection:', reason instanceof Error ? (reason.stack ?? reason.message) : reason)
+    console.error(`[fatal-guard] unhandledRejection: ${errorKind(reason)}`)
   })
   process.on('uncaughtException', (err) => {
-    console.error('[fatal-guard] uncaughtException:', err instanceof Error ? (err.stack ?? err.message) : err)
+    console.error(`[fatal-guard] uncaughtException: ${errorKind(err)}`)
   })
 
   // ── THE MASTER'S UPDATE IS HEARD FIRST. Everything below this point can throw, hang, or wait on a vendor
@@ -451,6 +522,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   coreLink.onUpdate((version) => { void daemonBoot.applyStagedUpdate(version) })
   // The core's probes spawn from a worker, so a terminal's keystrokes never wait behind one (lib/offThreadExec.ts).
   enableOffThreadExec()
+  // Its SQLite reads run on read threads, so a slow store never holds it past the master's heartbeats (lib/sqliteThread.ts).
+  enableOffThreadSqlite()
   // What the master told this core, read from here: runCore took it out of process.env before anything
   // could hand it to a child (lib/harnessdEnv.ts).
   const harnessd = harnessdEnv()
@@ -458,7 +531,27 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // (core/agents/heldLaunches.ts): the boot's restore of only those agents, set where tmux is there to restore into.
   const restorePanes = createPaneOperations()
   const restartJobs = new AgentRestartCoordinator()
-  const forgetRestartRevision = (agentId: string): void => restartJobs.forget(agentId)
+  const runtimeChanging = (id: string) => restorePanes.busy(id) || restartJobs.busy(id)
+  // Moving agents off a drained pty host (lib/hostMove/): how long each has been idle and untouched, the one gate an
+  // agent's input waits in while it changes host, and the agents a move a dead daemon left may still run beside
+  // (`removeOrphanMovePanes` below), held this start: neither restored, nor discovered, nor moved.
+  const hostQuiet = new QuietClock({ now: Date.now })
+  const moveHeld = new Set<string>()
+  /** The conversations of the agents in [moveHeld]: an adoption of one would start a second engine on it too. */
+  const moveHeldConversations = new Map<string, string>()
+  const moveGate = new MoveGate(id => moveHeld.has(id), id => {
+    moveHeld.add(id)
+    const conversation = registry.byAgent(id)?.sessionId
+    if (conversation) moveHeldConversations.set(conversation, id)
+    restartJobs.cancel(id)
+    invalidateTerminalControl(id)
+    input.refuse(id)
+    console.warn(moveHeldLine(id))
+  })
+  let hostMover: HostMover | null = null
+  let homeRestart: ReturnType<typeof createHomeRestart> | undefined
+  // Every removal of a row goes through here: its clocks go with it.
+  const forgetRestartRevision = (agentId: string): void => { restartJobs.forget(agentId); hostQuiet.forget(agentId) }
   const restoreRevision = (agentId: string): number => restartJobs.revision(agentId)
   let externalResumes: ReturnType<typeof createExternalResumes> | null = null
   let searchGeneration = 0
@@ -468,7 +561,10 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const heldLaunches = createHeldLaunches({
     registry,
     restore: (only, current) => restoreOnly?.(only, current) ?? Promise.resolve({ restored: [], skipped: [], failed: [], held: [], unsurveyed: [] }),
+    // announceSession is defined below; no pass runs before it is.
+    announce: (session) => announceSession(session),
     log: (line) => console.log(line),
+    folderAgain: (path) => folders.again(path),
   })
   wakeGateway({ outOfProcess: servicesTheMasterRuns(harnessd, KNOWN_SERVICES), signedIn: !!session, dataDir: env.ADAPTER_DATA_DIR, want: (service) => coreLink.want(service) })
   // …or, under a master too old to run the updater, from the updater this core runs beside itself
@@ -480,7 +576,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
         const updater = spawn(managedNodePath(), [SCRIPT_PATH, '__service', 'updater'], {
           env: { ...harnessdEnv(), HARNESSD_SERVICE: 'updater', HARNESSD_UPDATER_BESIDE_CORE: '1' }, stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
         })
-        updater.on('error', (e) => console.error('[update] the updater could not start:', e instanceof Error ? e.message : e))
+        updater.on('error', (e) => console.error(`[update] the updater could not start: ${errorKind(e)}`))
         return { onMessage: (listener) => { updater.on('message', listener) }, onExit: (listener) => { updater.on('exit', listener) }, kill: () => { updater.kill() } }
       },
       staged: (version) => { void daemonBoot.applyStagedUpdate(version) },
@@ -496,12 +592,22 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     probeMaster: () => probeStagedMaster((done) => execFile(managedNodePath(), [SCRIPT_PATH, PROBE_COMMAND], { encoding: 'utf8', env: harnessdEnv() }, (error, stdout) => done(error, stdout))),
     handOff: () => { startMasterHere(); process.exit(0) },
     log: (line) => console.log(line), error: (line) => console.error(line),
+    // A move to another pty host, or a restart into another home, that holds input: waited for, or its input written out,
+    // before the teardown closes the pty host connection the held keystrokes would be written through (lib/hostMove/mover.ts).
+    beforeTeardown: () => settleMovesForHandOver({ mover: hostMover, restarts: homeRestart, gate: moveGate, log: (line) => console.log(line) }),
   })
 
   // Another daemon serves this data folder: leave before reading or writing anything of its — its
   // registry, its viewers, its panes. Just after the update is listened for, never before it
   // (startupOrder.spec.ts).
-  await refuseServedDataFolder(localSocketPath(env.ADAPTER_DATA_DIR, env.PORT))
+  await refuseServedDataFolder(localSocketPath(env.ADAPTER_DATA_DIR, env.PORT), 1_000, servedFolderDeps(env.ADAPTER_DATA_DIR, env.PORT))
+  // Windows: each start listens on a pipe of a new name, which never meets a second core on this folder as the
+  // fixed Unix socket does, and the ask above cannot see two starts at once. The fixed claim, held while this core
+  // runs, refuses the second the same way (lib/windows/dataFolderClaim.ts). It proves the daemon's token to a start
+  // that finds its name taken, so a name another account took does not keep this daemon down.
+  const dataFolderClaim = process.platform === 'win32'
+    ? await claimDataFolder(env.ADAPTER_DATA_DIR, ensureDaemonToken(env.ADAPTER_DATA_DIR), { holder: { pid: coreLink.masterPid ?? process.pid, corePid: process.pid } })
+    : null
 
   // harnessd's master saw this core crash again and again: start nothing that could do it again. The
   // master's updater runs on, and a published fix still lands (`enterSafeMode`).
@@ -512,83 +618,107 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const prepareApiTools = (cwd: string | null | undefined, engine: string): void => {
     if (!cwd) return
     try { prepareApiInstructions(savedApis, cwd, engine) }
-    catch { console.warn('[apis] Tool instructions could not be added. Saved connections remain available through harness api.') }
+    catch (error) { console.warn(`[apis] Tool instructions could not be added. Saved connections remain available through harness api. · ${errorKind(error)}`) }
   }
 
   // What a session of another engine reads starts loading as the session enters, from disk or later
   // (engines/inProcess.ts).
   registry.onEnter = preloadEngine
   registry.load()
-  // Bindings can finish before full teardown exists, or during its awaits. Cover every owned exit,
-  // including a staged update received during startup, without touching a different daemon's table.
-  process.on('exit', () => registry.flush({ exiting: true }))
   // Persisted locators are hints until this process has observed their terminal root and PID/start marker.
   // Mark them dormant before the backend socket can publish anything; the first authoritative reconcile
   // reactivates matching process agents without changing their public identity or session binding.
   await registry.transaction(() => {
     for (const session of registry.list()) registry.setActive(session.agentId, false)
   })
-  // Unset means AUTO: watch every backend usable on this machine, which is tmux and only tmux (see
+  // Unset means AUTO: watch this platform's default backend, ptyhost on Windows and tmux elsewhere (see
   // config/terminalConfig.ts). `parseTerminalBackends` drops a retired `herdr` still named in someone's
   // environment rather than refusing to boot on it.
   const backendsExplicit = env.TERMINAL_BACKENDS !== undefined
   const terminalConfig = {
-    backends: env.TERMINAL_BACKENDS ?? ALL_TERMINAL_BACKENDS,
-  }
-  // Before ANY tmux call: a daemon that came up outside a terminal (the usual shape after a reboot)
-  // has a minimal PATH, and every `execFile('tmux', …)` below would ENOENT. Ask the user's own login
-  // shell where tmux is and adopt that directory, the same way the engine launch already consults it.
-  // Both of these are independent login-shell spawns with nothing dependent on the other's
-  // result — started together here so their wall-clock cost overlaps instead of adding up.
-  // `loginShellEnvPromise` is awaited later, near the existing `[env]` log line.
-  const tmuxPathPromise = terminalConfig.backends.includes('tmux') ? ensureTmuxOnPath() : null
-  const loginShellEnvPromise = warmLoginShellEnvironment()
-  // Missing tmux is a STATE, not a reason to refuse to start. The daemon already models a machine
-  // without it — `tmuxBackend` is null whenever the config omits tmux, every caller tests it, and the
-  // create/restart/resume paths answer `TMUX_UNAVAILABLE` — so it can still serve its status, the
-  // local socket and the backend link, leave for an update, and say what is missing. Refusing instead left a
-  // machine whose PATH lost tmux with a daemon that could not start and therefore could not be fixed.
-  let tmuxUnavailable: string | null = null
-  if (tmuxPathPromise) {
-    const tmuxPath = await tmuxPathPromise
-    if (tmuxPath.state === 'absent') {
-      tmuxUnavailable = tmuxPath.reason
-      console.error(`[tmux] unavailable: ${tmuxPath.reason} · install tmux and verify \`tmux -V\`,`
-        + ' then restart — agents cannot be created or restored until then')
-    } else if (tmuxPath.state === 'adopted') {
-      console.log(`[tmux] not on the daemon PATH · adopted ${tmuxPath.path} · ${tmuxPath.from}`)
-    }
+    backends: env.TERMINAL_BACKENDS ?? defaultTerminalBackends(process.platform),
   }
   // The desktop's pane colours, for tmux's `window-style` (lib/hostTheme.ts): the last ones the app
   // sent, or its stock dark palette until it says otherwise. Read through a closure so a change
   // reaches sessions created after it without rebuilding the backend.
   let hostTheme: HostTheme = loadHostTheme() ?? DEFAULT_HOST_THEME
-  const tmuxBackend = terminalConfig.backends.includes('tmux') && !tmuxUnavailable ? new TmuxBackend(() => hostTheme) : null
-  const terminalBackends = tmuxBackend ? [tmuxBackend] : []
+  // Each configured backend readies itself (`TerminalBackend.prepare`: tmux finds its binary, renames
+  // legacy sessions, forgets harnessd's variables and logs its first inventory). One that cannot is a
+  // STATE the daemon runs on without, never a reason to refuse to start: it still serves its status, the
+  // local socket and the backend link, leaves for an update, and says what is missing.
+  const candidates: TerminalBackend[] = []
+  const configuredTmux = terminalConfig.backends.includes('tmux') ? new TmuxBackend(() => hostTheme) : null
+  if (configuredTmux) candidates.push(configuredTmux)
+  // The Harness PTY host (pty/): reached, or started detached so its panes outlive this daemon. New panes go to the
+  // target's host, the build this daemon would start; any other host, still running from before an update, is a
+  // drain backend beside it (lib/ptyHost/drain.ts). The target is read here once, for this core's life: it runs the
+  // binary (`harness-pty version`, up to 5 s), and an update that moves it starts a new core.
+  const ptyTarget = terminalConfig.backends.includes('ptyhost') ? await targetHost() : null
+  if (terminalConfig.backends.includes('ptyhost')) {
+    console.log(ptyTarget ? `[terminal] ptyhost: target ${ptyTarget.instance}` : '[terminal] ptyhost: target unknown')
+  }
+  const ptyHosts = terminalConfig.backends.includes('ptyhost')
+    ? ptyHostBackends(env.HARNESS_PTY_DIR, { target: ptyTarget, rowInstances: () => rowInstancesOf(registry.list()) })
+    : null
+  const ptyHostBackend = ptyHosts?.create ?? null
+  if (ptyHosts) candidates.push(ptyHosts.create, ...ptyHosts.drain)
+  // Each is handed the registry's panes on it, and only those, for adopting what an older build left
+  // (tmux's legacy session names): pane ids are per backend. One whose prepare throws is unavailable.
+  const preparing = prepareTerminalBackends(candidates, (backend) => ownedPanesOf(registry.list(), backend.name))
+  // Started while the backends prepare, which ask a login shell too (tmux: where it is installed): two
+  // independent login-shell spawns whose wall-clock cost overlaps instead of adding up.
+  // `loginShellEnvPromise` is awaited later, near the existing `[env]` log line.
+  const loginShellEnvPromise = warmLoginShellEnvironment()
+  console.log(`[terminal] enabled backends: ${terminalConfig.backends.join(', ')}`)
+  const prepared = await preparing
+  const readyBackends = prepared.filter((p) => p.result.state === 'ready').map((p) => p.backend)
+  // With no target, the create backend took whichever host answered, which a drain backend may be on too.
+  const terminalBackends = ptyHosts ? withoutCreateHost(readyBackends, ptyHosts.create) : readyBackends
+  // The first backend that could not be readied, and why, for the status's `discoveryError`.
+  let terminalUnavailable: { backend: TerminalBackend['name']; reason: string; code: string } | null = prepared.flatMap(({ backend, result }) => result.state === 'unavailable'
+    ? [{ backend: backend.name, reason: result.reason, code: result.code }] : [])[0] ?? null
+  // The backend new panes are made on. Every other pane operation reaches the pane's own backend
+  // through the coordinator (`terminals.backendFor`).
+  let createBackend: TerminalBackend | null = terminalBackends.find((backend) => !isDrainBackend(backend)) ?? null
+  // What a create, fork or resume answers while there is none: the configured backend's code, not always tmux's.
+  const createUnavailable = noBackendCode(terminalConfig.backends)
+  // A hook's tmux runtime hint is taken only while tmux is the backend new panes are made on
+  // (core/engines/hooks.ts). Restart, retarget, restore and adoption reach each pane's own backend
+  // through the coordinator, gated on what it can do (`canRestart`, `isHeld`, `killHeld`).
+  let tmuxBackend = createBackend instanceof TmuxBackend ? createBackend : null
+  // What can start or stop an engine in a pane (typing, its output, Harness's own writes, a pty host notice) asks
+  // discovery for a pass within 5 s (#5674). Bound to the reconciler once it exists, below: until then none runs.
+  let discoveryActivity = (): void => {}
   const terminals = new TerminalBackendCoordinator(
     terminalBackends,
     terminalConfig.backends,
+    { onWrite: () => discoveryActivity(), look: (): Promise<unknown> => agentReconciler.look() },
   )
-  console.log(`[terminal] enabled backends: ${terminalConfig.backends.join(', ')}`)
-  if (tmuxBackend) {
-    // Before the first inventory: sessions a pre-prefix build named `<engine>-<ts>` are renamed to
-    // `harness-<engine>-<ts>` so discovery's whitelist sees the registry's own panes again.
-    const ownedPanes = new Map(registry.list().flatMap((session) => session.runtimes
-      .filter((runtime) => runtime.backend === 'tmux')
-      .map((runtime) => [runtime.paneId, session.engine] as const)))
-    for (const adopted of await adoptLegacyHarnessSessions(ownedPanes)) {
-      console.log(`[terminal] renamed tmux session ${adopted.from} → ${adopted.to} (pane ${adopted.paneId}) · named by a build before the harness- prefix`)
-    }
-    // Before the first pane this boot makes or restarts: a server an earlier core started still has that
-    // core's HARNESSD_* (the service token among them) in the environment it gives every new pane, and one
-    // started from an agent's shell that agent's session (lib/agentSessionEnv.ts).
-    const forgotten = await tmuxBackend.unsetServerEnvironment((name) => isHarnessdVariable(name) || isAgentSessionVariable(name))
-    if (forgotten.length) console.log(`[terminal] tmux: removed ${forgotten.join(', ')} from the environment new panes start with`)
-    const tmuxStartup = await tmuxBackend.inventory()
-    console.log(tmuxStartup.state === 'available'
-      ? '[terminal] tmux: available'
-      : `[terminal] tmux: ${tmuxStartup.state} (${tmuxStartup.reason})`)
-  }
+  const recoverBackend = createTerminalBackendRecovery({
+    backend: configuredTmux,
+    available: tmuxAvailableNow,
+    ownedPanes: () => ownedPanesOf(registry.list(), 'tmux'),
+    recovered: (backend) => {
+      terminalBackends.push(backend)
+      terminals.replaceBackends(terminalBackends)
+      createBackend = tmuxBackend = backend
+      if (terminalUnavailable?.backend === 'tmux') terminalUnavailable = null
+      console.log('[terminal] tmux recovered')
+    },
+  })
+  // Shut down a drained host once it has no pane, and take its backend out of `terminalBackends` (stepped after
+  // each reconcile pass, below).
+  const ptyDrain = ptyHosts?.drain.length
+    ? new PtyHostDrain({
+      drain: ptyHosts.drain.filter((backend) => terminalBackends.includes(backend)),
+      backends: terminalBackends,
+      coordinator: terminals,
+      inUse: (instanceId) => rowsOnInstance(registry.list(), instanceId),
+      cleanup: () => { removeUnusedPtyVersions(env.HARNESS_PTY_DIR) },
+      // An old host is not shut down while new panes have no host to go to: it may be the only one that serves.
+      createAvailable: () => createBackend === ptyHosts.create && ptyHosts.create.attached,
+    })
+    : null
   const sqliteWarning = sqlitePreflightMessage()
   if (sqliteWarning) console.warn(sqliteWarning)
   // The user's shell environment is captured at startup, not on the first recap — a slow profile
@@ -601,17 +731,15 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   {
     const t0 = Date.now()
     void loginShellEnvPromise.then((captured) => {
-      const count = Object.keys(captured).length
-      console.log(count
-        ? `[env] read ${count} variables from the login shell in ${Date.now() - t0}ms (engine one-shots only)`
-        : '[env] could not read a login shell environment — engine one-shots use the daemon environment only')
+      const line = loginShellCaptureLine(Object.keys(captured).length, Date.now() - t0)
+      if (line) console.log(line)
     })
   }
 
   // Reading and writing panes through control leases (core/terminals/control.ts).
-  const terminalControl = createTerminalControl({ resolve: (target) => registry.resolve(target), terminals })
+  const terminalControl = createTerminalControl({ resolve: (target) => registry.resolve(target), terminals, refused: id => moveGate.refused(id) })
   const pinnedControls = terminalControl.pinnedControls
-  restoreCancelled = (agentId) => pinnedControls.has(agentId)
+  restoreCancelled = (agentId) => pinnedControls.has(agentId) || moveHeld.has(agentId)
   const invalidateTerminalControl = terminalControl.invalidateTerminalControl
   const captureTerminal = terminalControl.captureTerminal
   const submitTerminal = terminalControl.submitTerminal
@@ -627,7 +755,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const syncRecapPool = (): void => {
     ports.devices?.engines(registry.active().map((session) => session.engine))
   }
-  const outOfProcess = servicesTheMasterRuns(harnessd, KNOWN_SERVICES)
+  const knownServices = [...KNOWN_SERVICES]
+  const outOfProcess = servicesTheMasterRuns(harnessd, knownServices)
   // The viewers' process (the viewers and the Store) runs once something needs it (core/viewersWake.ts).
   const viewersWake = createViewersWake({ want: (service) => coreLink.want(service), outOfProcess })
   const liveHosted = masterRunsLiveEngines(harnessd, process.ppid)
@@ -644,9 +773,19 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const submissionHosted = masterRunsEngineSubmission(harnessd, process.ppid)
   const nativeControlHosted = masterRunsEngineNativeControl(harnessd, process.ppid)
   const isolatedNativeControl = (engine: string): boolean => nativeControlHosted && isolatedLive(engine)
+  const backgroundJobHosted = masterRunsEngineBackgroundJob(harnessd, process.ppid)
+  const isolatedBackgroundJob = (engine: string): boolean => backgroundJobHosted && isolatedLive(engine)
+  const providerMoveHosted = masterRunsEngineProviderMove(harnessd, process.ppid)
+  const isolatedProviderMove = (engine: string): boolean => providerMoveHosted && isolatedLive(engine)
+  const resumeRepairHosted = masterRunsEngineResumeRepair(harnessd, process.ppid)
+  const isolatedResumeRepair = (engine: string): boolean => resumeRepairHosted && isolatedLive(engine)
   const isolatedSubmission = (engine: string): boolean => submissionHosted && isolatedLive(engine)
   const isolatedRuntime = (engine: string): boolean => runtimeHosted && isolatedLive(engine)
-  const inline = KNOWN_SERVICES.some((name) => !outOfProcess.has(name)) || !runtimeHosted || !screenHosted || !modelControlHosted || !questionControlHosted || !submissionHosted || !nativeControlHosted
+  // The other engines' worker reads their history and last turns (engines/others/), under a master that runs it; from
+  // its version 2 it follows their live conversations too, and under an older master their streams run in this process.
+  const othersHosted = outOfProcess.has(OTHER_ENGINES_SERVICE) && otherEnginesVersion(harnessd, process.ppid) >= 1
+  const othersLive = othersHosted && otherEnginesVersion(harnessd, process.ppid) >= 2
+  const inline = knownServices.some((name) => !outOfProcess.has(name)) || !othersLive || !runtimeHosted || !screenHosted || !modelControlHosted || !questionControlHosted || !submissionHosted || !nativeControlHosted || !backgroundJobHosted || !providerMoveHosted || !resumeRepairHosted
     ? await import('../services/inline.js') : null
   let serviceLinksRef: ServiceLinks | null = null
   const runtimeTransport = createRuntimeTransport({
@@ -656,12 +795,16 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
   })
   const screens = createScreens({ handles: isolatedScreen, transport: screenTransport, resolve: id => registry.resolve(id),
-    inline: (engine, capture) => readerEngine(engine) ? capture === null ? undefined : inline?.screenFor(engine).inspect(capture) : inProcessScreen(engine, capture) })
+    inline: (engine, capture, waiting) => readerEngine(engine) ? capture === null ? undefined : inline?.screenFor(engine).inspect(capture) : inProcessScreen(engine, capture, waiting),
+    waiting: async (session) => {
+      const runtime = primaryRuntime(session)
+      return otherStreams.waiting(session.sessionId, (await terminals.backendFor(runtime)?.paneInfo(runtime))?.rows ?? null)
+    } })
   const submissionTransport = createSubmissionTransport({
     call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
   })
   const submissions = createSubmissions({ policy: submissionPolicy, handles: isolatedSubmission, transport: submissionTransport, resolve: id => registry.resolve(id),
-    inline: engine => inline?.submissionFor(engine) })
+    inline: engine => readerEngine(engine) ? inline?.submissionFor(engine) : inProcessSubmission(engine) })
   // Codex's shared app-server, spoken to from its worker: core identifies the conversation and decides.
   const nativeControls = createNativeControls({
     call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
@@ -669,12 +812,33 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     handles: isolatedNativeControl, inline: engine => isolatedNativeControl(engine) ? undefined : inline?.nativeControlFor(engine),
     rows: processRows, home: session => sessionCodexHome(session), argv: argvTokens, readFile: path => readFile(path, 'utf8'),
   })
+  // A `claude --bg` job holding a session is stopped before its resume, in Claude Code's worker (#4146).
+  const backgroundJobs = createBackgroundJobs({
+    call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
+    handles: isolatedBackgroundJob, inline: engine => isolatedBackgroundJob(engine) ? undefined : inline?.backgroundJobFor(engine),
+  })
+  // A retarget between a grid and the own login forks a Codex conversation in Codex's worker (#4145).
+  const providerMoves = createProviderMoves({
+    call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
+    handles: isolatedProviderMove, inline: engine => isolatedProviderMove(engine) ? undefined : inline?.providerMoveFor(engine),
+  })
+  const resumeRepairs = createResumeRepairs({
+    call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
+    handles: isolatedResumeRepair, inline: inline?.prepareResume,
+    hold: (sessionId, file, timeoutMs) => watcher.hold(sessionId, file, timeoutMs),
+    setTail: (sessionId, offset) => watcher.setTail(sessionId, offset),
+  })
+  // A restart asks the engine's worker what the conversation runs now, once its old engine has stopped (#6038).
+  const restartReads = createSnapshotTransport({
+    call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
+  }, { version: RESTART_VERSION, capabilities: RESTART_CAPABILITIES, capability: 'restart', inFlight: RESTART_IN_FLIGHT,
+    queued: RESTART_QUEUED, waitMs: RESTART_WAIT_MS, replyBytes: RESTART_REPLY_BYTES })
   // Which engine workers are linked now: a close's read refused by a restart waits here for the new link.
   const engineLinks = createEngineLinks()
   const runtimeProfiles = createRuntimeProfiles({
     local: new RuntimeProfileState(engine => isolatedRuntime(engine) ? undefined : inline?.runtimeFor(engine), id => registry.resolve(id)),
     handles: isolatedRuntime,
-    resolve: id => registry.resolve(id), transport: runtimeTransport })
+    resolve: id => registry.resolve(id), transport: runtimeTransport, saveVersion: () => registry.saveVersion() })
   const questionControls = createQuestionControls({
     handles: isolatedQuestionControl, inline: engine => inline?.questionControlFor(engine), resolve: id => registry.resolve(id),
     call: (service, method, payload, waitMs) => serviceLinksRef?.call(service, method, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
@@ -700,12 +864,14 @@ async function runForeground(session: AuthSession | null): Promise<void> {
 
   // Telling the app and the dial about agents (core/agents/events.ts). The socket is read when each
   // frame goes out: until it exists, frames are dropped, and start-up announces every agent again.
+  const projectSession = (s: RegisteredSession): Promise<AgentFrame> =>
+    projectFrame(s, runtimeProfiles.selectedModel(s), runtimeProfiles.workspace(s))
   const agentEvents = createAgentEvents({
     sink: () => backendRef,
     terminalAvailable: (agentId) => registry.terminalAvailable(agentId),
     resolve: (target) => registry.resolve(target),
     stopped: (agentId) => stoppedAgents.get(agentId),
-    project: (s) => projectFrame(s, runtimeProfiles.selectedModel(s)),
+    project: projectSession,
   })
   const syncSession = agentEvents.syncSession
   const announceRename = agentEvents.announceRename
@@ -715,9 +881,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // Cmd-P can find them and open one here; and which sessions a process has open right now. Harness's
   // own byproducts (recaps run in its data folder) are never among them.
 
-  // The core's one session manager: the backend link, the gateway's dials, the fleet's lane and the dial's
-  // transcriber all take their tokens from it, so a refresh in flight is shared rather than raced.
-  const auth = new AuthSessionManager(backendHttpBase())
+  // The account's tokens are the gateway's to renew (lib/authRefresh.ts), which the core asks for one: the core calls
+  // no other host (the core audit of 2026-11-12, decision 4). Made below, with the gateway.
+  let gatewayOpsRef: GatewayOps | undefined
   /** Whether a dial on this computer is watching it, as the devices last said (`clients.dialWatching`). */
   let dialWatching = false
   /** The last `dial_status` the devices sent the windows: a window that connects afterwards is told it. */
@@ -728,16 +894,32 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // Delivered turns (core/deliveries.ts): text a feature writes into an agent under a delivery id of its
   // own, and what becomes of each, told back to whoever made it, in this process or in its own.
   // A read-only view of agents' terminals for an experiment's viewers, told to its process (core/terminalWatch.ts).
-  const terminalWatch = createTerminalWatch({ terminals, resolve: (id) => registry.resolve(id), watchers: new Set(Object.keys(EXPERIMENTS)),
+  const terminalWatch = createTerminalWatch({ terminals, resolve: (id) => registry.resolve(id), watchers: new Set(Object.keys(EXPERIMENTS)), moveGate,
+    onPaneOutput: () => discoveryActivity(),
     tell: (service, viewer, output) => serviceLinksRef?.notify(service, { type: 'service_event', payload: { kind: 'watch', viewer, output } }) ?? false })
+  let quietTurnRef: ((agentId: string) => void) | null = null
+  // A title an engine gives from a line typed for its agent alone never names it (core/agents/quietTitles.ts). Each discovery
+  // pass reads the titles (`syncTerminalTitles`): a quiet stretch's edge waits for a pass that begins after it, of the
+  // reconciler built further down.
+  const quietTitles = createQuietTitles({ read: async () => { await agentReconciler.trigger() }, log: (line) => console.error(line) })
   const deliveries = createDeliveries({
     submit: (agentId, text, deliveryId) => backendRef?.onMessage?.(agentId, text, deliveryId),
     cancel: (deliveryId) => backendRef?.onCancelOrchestratorMessage?.(deliveryId) ?? false,
     tell: (service, event) => { serviceLinksRef?.notify(service, { type: 'service_event', payload: { kind: 'delivery', event } }, { untilDelivered: true }) },
     // The experiments' turns (the orchestrator's first), and Agent Messages' typed messages (core/api.ts).
     deliverers: new Set(TURN_DELIVERERS),
+    // The recaps, built further down: a quiet delivery's turn ends with no recap and no notification, and no title from it names its agent.
+    quietStarted: (agentId) => { quietTurnRef?.(agentId); quietTitles.started(agentId) },
   })
   const ports = emptyPorts()
+  // What happens to agents, for the services that follow it (core/agentLife.ts): each look at a live agent, its end, a
+  // stop, a purge and a pane's new agent. Made before the core API, which lends it (`CoreApi.agents.follow`); what a
+  // service in its own process must not miss while down is held for it (harnessd/services.ts `hears`).
+  const agentLife = createAgentLife({
+    live: () => registry.list(),
+    notify: (service, frame, opts) => serviceLinksRef?.notify(service, frame, opts) ?? false,
+    hears: heldAgentLife(outOfProcess),
+  })
   // The Wi-Fi device's service runs with the dials (services/wifi.ts); what the core reads in line of it
   // (who is watching, which transcripts and streams it follows, the focus revision) and the check on every
   // answer it sends a device are here (core/wifi.ts). Its doors are the calls it made when it ran here.
@@ -775,13 +957,14 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const tabRelay = tabRelayOf(() => gatewayOps.tabRelay)
   // The prompt of each agent's last turn start: what the one-line summary of a working agent says (turns/summaries.ts).
   const turnPrompts = new Map<string, string>()
-  const nativeTurns = createNativeTurnObservations({ resolve: id => nativeTurnBinding(registry.byAgent(id)) })
+  // A conversation kept in a database, read whole, for a service in this process: the services' own code, which each
+  // service's process reads as it is (lib/databaseHistory.ts). The core reads no store of its own for one.
+  const databaseHistory = inline?.databaseHistory ?? ((): undefined => undefined)
   const coreApi = createCoreApi({
-    nativeTurns: async (agentId, cursor) => nativeTurns.read(agentId, cursor),
     cloud: cloudDoors,
     cloudRows: () => (cloudAgents?.dialRows() ?? []) as unknown as RegisteredSession[],
     // Agents' terminals: a literal-argv launch, and a read-only view for Share's observers (core/terminalWatch.ts).
-    terminals: { ...TERMINALS_OFF, ...createTerminalOpener({ tmuxBackend, registry, announceSession, blocksFolder: (cwd) => !!backendRef?.purgeAgentService?.blocksFolder(cwd) }), watch: terminalWatch.watch },
+    terminals: { ...TERMINALS_OFF, ...createTerminalOpener({ createBackend, recoverBackend, registry, announceSession, blocksFolder: (cwd) => !!backendRef?.purgeAgentService?.blocksFolder(cwd), noBackendCode: createUnavailable }), watch: terminalWatch.watch },
     dataDir: env.ADAPTER_DATA_DIR,
     registry,
     stoppedAgents,
@@ -790,8 +973,10 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     runtimeModels,
     viewerChanged: () => {}, // nothing in the core forwards to a viewer: the viewers follow their own (services/viewers.ts)
     viewerFrame: (connId, type, payload) => backendRef?.sendViewerFrame(connId, type, payload) ?? false,
+    // A browser stream's answers and bytes, from its service to the connection that opened it (core/browserStreams.ts).
+    browserFrame: (connId, type, payload) => browserStreamsRef?.frame(connId, type, payload) ?? false,
+    browserBytes: (frame) => browserStreamsRef?.bytes(frame) ?? false,
     gridNamed: (name) => backendRef?.setHarnessGridName(name),
-    gridModelsChanged: () => { void backendRef?.pushGridModels() },
     privateGridName: async () => backendRef?.gridName() ?? null,
     machineName: () => backendRef?.machineName() ?? null,
     // An experiment's account-wide settings, and Agent Messages' tabs, signed in by this core.
@@ -800,11 +985,13 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     dshInstallStatus: (status) => backendRef?.send({ type: 'dsh_install_status', payload: status }),
     // The recaps' cards and recaps (services/recaps.ts) down the doors they took from here, and a turn's final answer.
     turnCard: (frame) => backendRef?.sendCommander(frame), turnSummary: (frame) => backendRef?.send(frame), lastTurn: (sessionId) => readLastTurn(sessionId),
+    // A service's product counters (lib/serviceMetrics.ts), to the gateway's report, as the socket's own are.
+    count: (metric) => backendRef?.countUsage(metric),
     // The backend mints and remembers the account's grid name; this CLI holds neither the account's
     // email nor its id. An older backend (no route) answers nothing, which the grid reconcile treats as
     // "no grid yet". Bounded so a stalled control-plane connection cannot hold the attempt open.
     mintGridName: () => gatewayOps.mintGridName(),
-    accessToken: (options) => auth.accessToken(options),
+    accessToken: (options) => gatewayOpsRef?.accessToken(options) ?? Promise.reject(new AuthSessionError('Harness is still starting: try again.', 'UNAVAILABLE')),
     // The fleet's lane's sessions are the gateway's, which holds this machine's E2EE identity; it starts
     // below, before the devices whose fleet seals through it.
     lane: laneOf(() => gatewayOps.lane),
@@ -863,11 +1050,14 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       dialWatching = watching
       // A dial attaching is shown what is still being asked and what is still working, as a device joining
       // through the backend is (onCommanderJoin): one whose devices' process restarted comes back to tiles
-      // mid-turn, and to a question nobody has answered yet.
+      // mid-turn, and to a question nobody has answered yet. The devices were told each question as they connected, but
+      // keep none for a dial that comes later; a dial that had it already is not asked it twice (cableSession.ts).
       // The working tiles are the recaps' to say: asked, and sent to the dial when they answer.
-      if (attached) for (const frame of openQuestions.values()) ports.devices?.card(frame)
+      if (attached) for (const frame of asking.openQuestionFrames()) ports.devices?.card(frame)
       if (attached) void mirror.liveCards().then((cards) => { for (const frame of cards) ports.devices?.card(frame) })
       if (attached) for (const frame of cloudAgents?.liveCards() ?? []) ports.devices?.card(frame)
+      // The mods' polls held while no dial watched end now, so each mod's next poll reaches the devices.
+      if (attached) deviceHookCalls.watching()
     },
     // What a device or another machine asks of an agent here: the SAME handlers the backend socket
     // drives, called directly — the slash-command adaptation and the turn and question plumbing live there.
@@ -879,12 +1069,22 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     },
     // The window's `agent_create` for an experiment's agents (core/experimentQueries.ts).
     create: (request) => createForExperiment(backendRef?.onCreateAgent ?? null, request),
-    creationStatus: creationId => creationForExperiment(backendRef?.createStatusProvider ?? null, creationId),
     // The window's `agent_close`, for the agent cleanup (services/agentCleanup.ts): createCoreApi lets it close only
     // a harness another agent started. Read when it closes one, never now: the close service is built further down.
     closeAgent: (request) => backendRef?.closeAgentService?.request(request) ?? Promise.resolve({ error: 'UNSUPPORTED' }),
     activityAt: (session) => transcriptActivityAt(session.transcriptPath, session.engine),
-    dsh: (session) => backendRef?.dshFrameProvider?.(session) ?? null,
+    // What happens to agents, for the services in this process that follow it (core/agentLife.ts).
+    follow: agentLife.follow,
+    // The process a pane runs, as `terminal_info` reads it: `harness browser`'s parents are held to it (`agents.ofPane`).
+    panePid: (session) => {
+      const runtime = primaryRuntime(session)
+      return terminals.backendFor(runtime)?.paneInfo(runtime).then(info => info?.pid ?? null) ?? Promise.resolve(null)
+    },
+    dsh: (session) => {
+      const part = frameParts.read(session.agentId)
+      return session.dsh && typeof part.dsh === 'string' ? { id: part.dsh, name: part.dshName, viewerUrl: part.viewerUrl,
+        viewerName: part.viewerName, verdict: part.verdict } as AgentDshContext : null
+    },
     windows: (frame) => backendRef?.sendLocal(frame),
     daemon: { command: daemonCommand(), port: env.PORT, machineId: () => backendRef?.machineId ?? '', autonomousEnv: session?.autonomousEnv ?? env.AUTONOMOUS_ENV },
     // Share: its observers' frames to the relay, and its welcomes signed by the gateway, which holds the identity.
@@ -915,46 +1115,60 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       answer: (agentId, requestId, answers) => { void (cloudAgents?.answer({ requestId, answers }) ?? asking.answer({ agentId, requestId, answers })) },
       answerReviewed: async (answer) => (await (cloudAgents?.answer({ requestId: answer.requestId, answers: answer.answers }) ?? questions.answer({ agentId: answer.agentId, requestId: answer.requestId,
         answers: answer.answers, expectedQuestions: answer.questions, selectedLabels: answer.selections, freeTextKeys: answer.freeTextKeys }))).ok,
+      open: async (agentId) => asking.openRequestId(agentId),
     },
   })
   // Each service starts and is called through the host, so one that fails is logged and left off and
   // the core carries on without it (core/serviceHost.ts).
   const serviceHost = createServiceHost(ports, { faults: testFaults(harnessd.HARNESSD_TEST_FAULTS) })
-  // The DSH companions: each harness agent's viewer and verdict watch (services/viewers.ts), started below.
-  dshFrameContextRef = (s) => ports.viewers?.frameContext(s) ?? null
+  // Services publish bounded display fields without putting their state or interpretation in the core.
+  const frameParts = createFrameParts({ core: coreApi, epoch: agentLife.frameEpoch, available: service => !serviceHost.isOff(service) })
+  framePartsRef = frameParts.forFrame
+  for (const service of frameParts.services) serviceHost.onOff(service, () => frameParts.disabled(service))
   // Models (services/models.ts), started below: what an agent's frame says of its grid, from memory.
   gridAnnotationRef = (grid) => (ports.models ?? MODELS_OFF).annotation(grid)
-  const attachDsh = (s: RegisteredSession): void => ports.viewers?.attach(s)
-  const detachDsh = (agentId: string): void => ports.viewers?.detach(agentId)
+  // A look at a live agent, for the services that follow agents (core/agentLife.ts): a create, a fork, a resume, a
+  // start's restore, every scan. One not bound yet has its pane read from its launch (#5650).
+  const agentHere = (s: RegisteredSession): void => { agentLife.running(s); questionWatcher.readLaunch(s) }
+  // Every way an agent stops running here passes through this: a stop or other forget, and an engine's own exit. Its
+  // launch read's record goes with it (#5650).
+  const agentEnded = (agentId: string): void => { agentLife.ended(agentId); quietTitles.ended(agentId); questionWatcher.agentGone(agentId) }
 
-  // The folders agents work in: branch names and unused worktrees (services/workspaces.ts), started below.
-  const syncTerminalTitles = async (): Promise<void> => {
-    ports.workspaces?.nameBranches()
-    const titles = await terminals.titles()
+  // The titles each discovery pass read from its own pane listing (lib/terminalAgentReconciler.ts `onTitles`). A title is
+  // worked out only for an agent on a pane whose title or row changed, and for every Codex and omp agent, whose titles
+  // live in files (Codex's thread name, omp's session file) that no pane's title tells of (#5674).
+  const syncTerminalTitles = (titles: ReadonlyMap<string, string>, changed: ReadonlySet<string>): void => {
     // The machine's name now, beside every name it has had: a title that is one of them is refused.
     machineNames.observe()
-    if (titles.size === 0) return
     for (const session of registry.list()) {
+      if (session.engine !== 'codex' && session.engine !== 'omp'
+        && !session.runtimes.some((runtime) => changed.has(terminalRouteKey(runtime)))) continue
       // Codex's own thread name when it has one; otherwise what the engine put on its terminal.
       const title = engineSessionTitle(session, terminals.titleFor(session, titles))
       if (!title) continue
-      const before = projectDisplayName(session)
+      const before = projectDisplayName(session), titled = session.title
       // Fall back to the agent id: a terminal that became an engine harness (e.g. opencode typed
       // into a New Terminal) has no engine session id — nothing fired a session-start hook — but its
       // pane title is still readable and should still rename the harness.
-      const updated = registry.updateTitle(session.sessionId || session.agentId, title)
+      const updated = registry.updateTitle(session.sessionId || session.agentId, title, quietTitles.quiet(session.agentId))
       if (!updated) continue
+      // This pass looked at the agent before its title was read: the services that follow agents hear the title now.
+      if (updated.active && updated.title !== titled) agentLife.running(updated)
       const after = projectDisplayName(updated)
       if (after !== before) {
         syncSession(updated)
         announceRename(updated)
       }
     }
+    // The made-up branches of the folders agents work in, named after the titles just read (services/workspaces.ts,
+    // started below): a pass later is 30 s later, and a branch pushed meanwhile keeps the made-up name.
+    ports.workspaces?.nameBranches()
   }
-  let devicePartsBuilt = false
   let appFormWindow: { machineId: string; connId: string } | undefined
   let appVoiceFocus: { machineId: string; agentId: string; connId: string } | undefined
   let backendRef: BackendSocket | undefined
+  // Where a browser stream's answers go: made below, once the socket is.
+  let browserStreamsRef: BrowserStreams | undefined
   /** Assigned below, once the grid reconcile exists. A backend (re)connect is the signal that the
    *  control plane is reachable again, which is precisely what an earlier attempt may have lacked. */
   let fullReconcile: (announceDevice?: boolean) => Promise<void> = async () => {}
@@ -969,7 +1183,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     const sessions = registry.advertised()
     console.log(`[cli] connected · ${sessions.length} agent(s) registered`)
     void fullReconcile(true).catch((err) => {
-      console.error('[runtime-profile] connect reconcile failed:', err instanceof Error ? err.message : err)
+      console.error(`[runtime-profile] connect reconcile failed: ${errorKind(err)}`)
     })
   })
   backendRef = backend
@@ -983,9 +1197,11 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // The relay and its E2EE (gateway/): the backend link, the sessions and the keys, which every remote
   // client's frames go through, held at the same gate. In its own process by default (core/gatewayLink.ts),
   // or here (gateway/start.ts); the socket hears it through `fromGateway` and speaks to it in the clear.
-  Object.assign(coreApi.terminals, createTerminalSessions({ agents: coreApi.agents, paneState: tmuxPaneState, processState: checkPidRuntime }))
+  Object.assign(coreApi.terminals, createTerminalSessions({ agents: coreApi.agents,
+    paneState: (runtime) => terminals.backendFor(runtime)?.paneState(runtime) ?? Promise.resolve('unknown'),
+    processState: checkPidRuntime }))
   const account = (s = readAuthSession()): GatewayAccount => ({ machineId: s?.machineId ?? null, signIn: signInOf(s?.signInEpoch, s?.signInAcct), autonomousEnv: s?.autonomousEnv ?? env.AUTONOMOUS_ENV })
-  const engineReaders = createEngineReaders({ isolated: outOfProcess, inline: inline?.engineTranscriptFor,
+  const engineReaders = createEngineReaders({ isolated: othersHosted ? outOfProcess : new Set([...outOfProcess].filter(name => name !== OTHER_ENGINES_SERVICE)), inline: inline?.engineTranscriptFor,
     call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }) })
   const liveTransport = createLiveTransport({
     call: (service, type, payload, waitMs) => serviceLinksRef?.call(service, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
@@ -997,17 +1213,23 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     buffered: () => serviceLinksRef?.buffered('gateway') ?? 0,
     call: (type, payload, waitMs) => serviceLinksRef?.call('gateway', type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
     start: () => ({ machineId: backend.machineId, computerId: computerId(), autonomousEnv, signedIn: !!session?.machineId, account: account(), machineName: terminalHintMachineName(), hostname: hostname() }),
-    tokens: auth, backend: (method, path) => proxyBackend(method, path), want: () => coreLink.want('gateway'),
+    backend: (method, path) => proxyBackend(method, path), want: () => coreLink.want('gateway'),
     machines: ({ body }) => ports.models?.machines(body, computerId()),
+    wifiServing: () => wifiCore.serving(WIFI_START_MS),
   }) : null
-  const gateway = gatewayLink ?? inline!.startGateway({
+  const inlineGateway = gatewayLink ? null : inline!.startGateway({
     events: backend.fromGateway, machineId: backend.machineId, computerId: computerId(), autonomousEnv,
-    signedIn: !!session?.machineId, tokens: auth, account: account(), machineName: terminalHintMachineName(), hostname: hostname(),
+    signedIn: !!session?.machineId, account: account(), machineName: terminalHintMachineName(), hostname: hostname(),
     machines: ({ body }) => ports.models?.machines(body, computerId()),
+    wifiServing: () => wifiCore.serving(WIFI_START_MS),
   })
+  const gateway = gatewayLink ?? inlineGateway!
+  // Its routes of the door, in this process; in its own, its link takes them (core/serviceRoutes.ts).
+  if (inlineGateway) serviceHost.serve('gateway', () => inlineGateway.requests, coreApi, GATEWAY_REQUESTS)
   backend.useGateway(gateway.port)
   backend.useWifi(wifiCore.fromGateway)
   const gatewayOps = gateway.ops
+  gatewayOpsRef = gatewayOps
   daemonBoot.openRequests = () => backend.openRequests()
   // This machine's viewers, served to a client over its connection by the viewers (core/viewerStreams.ts).
   backend.viewerStreams = createViewerStreams(() => ports.viewers, (connId, type, payload) => backend.sendViewerFrame(connId, type, payload))
@@ -1041,8 +1263,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const cableWatchingLocal = (): boolean => dialWatching
 
   const deviceIsWatching = (): boolean => backend.hasCommander() || cableWatchingLocal() || wifiCore.connected()
-  /** Anyone who can DRAW a question: a device, a cabled dial, or a desktop window on this computer. */
-  const someoneCanAnswer = (): boolean => deviceIsWatching() || backend.hasLocalClient()
+  /** Anyone who can DRAW a question: a device, a cabled dial, a desktop window on this computer, or an app away
+   *  from this desk (the phone), which is sent it over the relay (core/questions.ts). */
+  const someoneCanAnswer = (): boolean => deviceIsWatching() || backend.hasLocalClient() || backend.hasRemoteApp()
   // A page a program in a harness's pane opens (Claude Code's `/login`) goes to the phone typing there, and the
   // sign-in the phone catches comes back to the program (core/terminals/browser.ts, lib/browserShim.ts).
   const browser = createBrowser({
@@ -1050,13 +1273,15 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     sendTo: (connId, type, payload) => backend.sendViewerFrame(connId, type, payload),
     isLocal: isLocalClientId,
     who: (connId) => backend.remoteClient(connId)?.identity ?? connId,
-    replay: (url) => loopbackGet(url),
+    replay: (url) => loopbackAnswer(url),
     now: Date.now,
     log: (line) => console.log(line),
   })
   backend.browserProvider = { open: browser.open, callback: browser.callback }
   // The script every pane's BROWSER names asks this daemon first; rewritten as it starts (the CLI may have moved).
   writeBrowserShim(daemonCommand())
+  // What the person types into a terminal ends the late Stop of its agent's input (lib/sessionInput.ts), made further down.
+  let personTyped: ((agentId: string) => void) | undefined
   const terminalStreams = new TerminalStreamManager({
     terminals,
     resolveAgent: (agentId) => registry.resolve(agentId),
@@ -1073,43 +1298,88 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       if (!label || GENERIC_PAIR_LABELS.has(label)) return null
       return { kind: client.role === 'device' ? 'device' : 'web', name: label }
     },
-    streamingAvailable: tmuxBackend != null,
+    streamingAvailable: terminalBackends.some((backend) => !!backend.openStream),
     diagnostic: (event, fields) => console.log(`[terminal-stream] ${event}`, fields),
+    typingTrace: env.TYPING_TRACE ? (line) => console.log(`[typing] ${line}`) : undefined,
     // The keystroke prewarm (grid-reads-without-waking issue 03): typing into a pane whose agent runs on
     // a sleeping grid starts that grid while the person types. Here, in the daemon's own input path, so
     // an older desktop and typing from a phone get it too; an agent on its own login has no `grid`.
     onInput: (agentId, typed, from) => {
+      discoveryActivity()
+      // What the person typed restarts the agent's quiet period: one in use is not moved to another host.
+      if (typed) hostQuiet.noteInput(agentId)
       if (typed) browser.typed(agentId, from)
-      if (typed) nativeTurns.typed(agentId, from.inputContext, from.submitted === true)
+      if (typed) personTyped?.(agentId)
       const grid = registry.resolve(agentId)?.grid
       if (grid) ports.models?.prewarm(grid)
       // The person typing into a harness another agent started makes it theirs (services/agentCleanup.ts).
       if (typed) ports.agentCleanup?.typed(agentId)
     },
+    onOutput: () => discoveryActivity(),
+    moveGate,
   })
   backend.setTerminalStreamManager(terminalStreams)
+  /** An agent's open windows, opened again on [runtime] or ended. */
+  const retargetWindows = async (agentId: string, runtime: TerminalRuntimeRef): Promise<void> => {
+    await Promise.all([terminalStreams.retarget(agentId, runtime), terminalWatch.retarget(agentId, runtime)])
+  }
+  paneServers.onMoved = (agentId, runtime) => { void retargetWindows(agentId, runtime) }
+  // An agent browser's screen, to the panels open on it, on the terminals' transport. The stream is the agent browser's
+  // (services/agentBrowser/streams.ts): the core passes its frames on, decides who may open one, and holds each to the
+  // connection that opened it (core/browserStreams.ts).
+  const browserStreams = createBrowserStreams({
+    port: () => ports.agentBrowser, frame: frameParts.read,
+    asker: (connId) => backend.askerFor(connId),
+    send: (connId, type, payload) => backend.sendTerminalTo(connId, type, payload),
+    sendBinary: (connId, frame) => backend.sendTerminalLocalFrameTo(connId, frame),
+  })
+  browserStreamsRef = browserStreams
+  backend.setBrowserStreams(browserStreams)
   // What a harness's pane runs and where, and the desktop's pane colours (core/terminals/requests.ts). A
   // theme is applied only for a frame, well after `agentReconciler` below exists (connect() comes last).
   const terminalRequests = createTerminalRequests({
     resolve: (id) => registry.resolve(id),
-    paneInfo: (pane) => tmuxPaneInfo(pane),
+    paneInfo: (runtime) => terminals.backendFor(runtime)?.paneInfo(runtime) ?? Promise.resolve(null),
     applyTheme: (theme) => {
       if (theme.background === hostTheme.background && theme.foreground === hostTheme.foreground) return
       hostTheme = theme
       saveHostTheme(theme)
       console.log(`[theme] panes now bg=${theme.background} fg=${theme.foreground}`)
       // Existing sessions pick it up on the next scan (TmuxBackend.inventory restyles); nudge one now.
-      void agentReconciler.trigger()
+      agentReconciler.nudge()
     },
   })
   backend.terminalInfoProvider = terminalRequests.terminalInfo
   backend.themeProvider = terminalRequests.themeSet
 
+  // The other fourteen engines' live conversations, followed in their worker (core/engines/otherStreams.ts), or by its
+  // code in this process under a master too old to run it (services/inline.ts).
+  const inlineOthers = othersLive ? null : inline!.otherEngineRequests()
+  let stoppingReaderSession: (session: RegisteredSession) => Promise<void> | undefined = () => undefined
+  const otherStreams = createOtherStreams({
+    call: (type, payload, waitMs) => inlineOthers ? inlineOthers.call(type, payload, waitMs)
+      : serviceLinksRef?.call(OTHER_ENGINES_SERVICE, type, payload, waitMs) ?? Promise.resolve({ error: 'SERVICE_UNAVAILABLE' }),
+    bySession: (id) => registry.bySession(id),
+    stopping: (session) => stoppingReaderSession(session),
+    held: (session, held, rewritten) => {
+      const reasons: readonly string[] = Object.values(OTHER_ENGINE_STATES)
+      const reason = rewritten === 'lost' ? OTHER_ENGINE_STATES.lost : rewritten ? OTHER_ENGINE_STATES.rewritten : OTHER_ENGINE_STATES.unavailable
+      const latest = registry.byAgent(session.agentId)
+      if (!latest || latest.sessionId !== session.sessionId || (latest.identityHold && !reasons.includes(latest.identityHold))) return
+      if (registry.setIdentityHold(session.agentId, held ? reason : undefined)) announceSession(registry.byAgent(session.agentId)!)
+    },
+    // Built further down: read when a frame comes, never now.
+    frame: (session, frame) => ingest.acceptStreamFrame(session, frame),
+    refused: (session) => ingest.holdTranscript(session),
+    reattach: (session) => { void attachSession(session, true).catch((error) => console.error(`[engine-others] LIVE_REATTACH_FAILED · ${errorKind(error)}`)) },
+  })
+  // What the engines' hooks say of each session's turn (core/turns/turnHooks.ts), built further down.
+  let turnHooksRef: TurnHooks | undefined
+  // The wait watch, made below: a Stop that said the engine still waits is work going on (core/turns/waitBackstop.ts).
+  let waitBackstopRef: { waits: (sessionId: string) => boolean } | undefined
   // Each session's engine state, in one table (core/transcripts/normalizers.ts).
-  const normalizers = createSessionNormalizers()
-  const cursorNormalizers = normalizers.cursorNormalizers
-  const agyNormalizers = normalizers.agyNormalizers
-  const commandcodeNormalizers = normalizers.commandcodeNormalizers
+  const normalizers = createSessionNormalizers(otherStreams, { open: id => turnHooksRef?.open(id) ?? false,
+    closed: id => turnHooksRef?.closed(id), forget: id => turnHooksRef?.forget(id) })
   const sessionTurnState = normalizers.sessionTurnState
   const sessionTurnOpen = normalizers.sessionTurnOpen
   const { watcher, live: engineLive } = createLiveWatcher(new Watcher(), {
@@ -1120,7 +1390,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     frame: (session, frame) => ingest.acceptFrame(session.sessionId, session.engine, frame, runtimeProfiles.handles(session.engine)),
     reattach: (session) => attachSession(session, true),
     hold: (session, reason) => attach.holdInterpretation(session, reason),
-  })
+    refused: (session) => ingest.holdTranscript(session),
+  }, otherStreams)
   // Whether a turn is really working, beyond its transcript (core/turns/activity.ts).
   const activity = createTurnActivity({
     readScreen: screens.read,
@@ -1129,6 +1400,10 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     sessionTurnOpen,
     drain: (sessionId) => watcher.pollSession(sessionId),
     nativeActivity: (session) => nativeControls.activity(session),
+    withheld: (sessionId) => turnHooksRef?.withheld(sessionId) ?? false,
+    atWork: (sessionId) => (turnHooksRef?.atWork(sessionId) ?? false) || (waitBackstopRef?.waits(sessionId) ?? false),
+    // Declared further down: read when a claim starts, never now.
+    claimed: (sessionId) => turnBeats.watchClaim(sessionId),
   })
   const runtimeActivity = activity.runtimeActivity
   const turnActivity = activity.turnActivity
@@ -1144,10 +1419,11 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   })
   const emitSessionEvents = funnel.emit
   const announceTurnAborted = funnel.announceTurnAborted
-  const cursorDiscovery = createCursorDiscovery(cursorDataDir(), (sessionId, transcriptPath) => {
+  const cursorDiscovery = createCursorDiscovery(cursorDataDir(), async (sessionId, transcriptPath) => {
     const existing = registry.bySession(sessionId)
     if (!existing || existing.engine !== 'cursor' || existing.transcriptPath === transcriptPath) return
-    const result = registry.register({
+    const authority = paneReadIdentity(existing)
+    const result = await registry.register({
       engine: 'cursor',
       sessionId,
       transcriptPath,
@@ -1160,13 +1436,16 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       cliVersion: existing.cliVersion ?? undefined,
       processIdentity: existing.processIdentity ?? undefined,
       hookEvent: 'TranscriptDiscovered',
+    }, { current: () => paneReadIdentity(registry.byAgent(existing.agentId)) === authority }).catch((error) => {
+      console.error(`[cursor-discovery] binding held: registration could not be committed · ${errorKind(error)}`)
+      return null
     })
     if (!result) return
     // The file is authoritative now. Publishing its binding must not wait for an optional reader.
     syncRecapPool()
     syncSession(result.entry)
     void attachSession(result.entry, false, true).catch((err) => {
-      console.error('[cursor-discovery] attach failed:', err instanceof Error ? err.message : err)
+      console.error(`[cursor-discovery] attach failed: ${errorKind(err)}`)
     })
   })
 
@@ -1175,6 +1454,17 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const relaunchMarks = createRelaunchMarks()
   // Following a session: its history read into its engine's normalizer, then its tail
   // (core/transcripts/attach.ts).
+  // Where a conversation kept in a database is: the core names the store its engine's reader reads (core/transcripts/stores.ts).
+  const storeOf = createStoreOf({ opencode: OPENCODE_DB, kilo: KILO_DB, devin: DEVIN_DB,
+    openclaw: async (sessionId, pane) => (await otherStreams.locateStore({ engine: 'openclaw', sessionId,
+      processIdentity: { pid: pane.pid } as RegisteredSession['processIdentity'], openclawStateDir: pane.stateDir })).store,
+  }, async session => {
+    const identity = transcriptReadIdentity(session)
+    const location = await otherStreams.locateStore(session)
+    if (!location.store) throw new Error('ENGINE_UNAVAILABLE')
+    if (location.home && transcriptReadIdentity(registry.byAgent(session.agentId)) === identity) registry.setHermesHome(session.agentId, location.home)
+    return location.store
+  })
   const attach = createAttach({
     setInterpretationHold: registry.setInterpretationHold.bind(registry),
     announceSession,
@@ -1183,23 +1473,26 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     remoteLive: engineLive,
     terminalGone: terminalControl.terminalGone,
     normalizers,
+    others: otherStreams,
+    refused: (session) => ingest.holdTranscript(session),
     watcher,
     cursorDiscovery,
     device: () => wifiCore.feed,
     runtimeProfiles,
     captureTerminal,
-    emit: (sessionId, events, opts) => emitSessionEvents(sessionId, events, opts),
-    announceTurnAborted,
+    emit: (sessionId, events, read) => (turnHooksRef?.transcript ?? emitSessionEvents)(sessionId, events, read),
     // Built further down: read when an attach starts watching a pane, never now.
-    questionWatcher: { start: (sessionId) => questionWatcher.start(sessionId) },
+    questionWatcher: { linger: (sessionId, after) => questionWatcher.linger(sessionId, after) },
     terminalLabel: primaryTerminalLabel,
-    dbs: { opencode: OPENCODE_DB, kilo: KILO_DB, devin: DEVIN_DB },
-    devinHome: env.DEVIN_HOME,
-    hermesDb,
+    storeOf,
     concurrency: ATTACH_CONCURRENCY,
     relaunchMarks,
     // Built further down: told when an attach finds its last turn already over, never now.
     settled: (sessionId) => mirror.settled(sessionId),
+    // Built further down: asked when an attach follows Harness's relaunch of an engine, never now.
+    turnStarted: (sessionId) => turnStartedAt.get(sessionId),
+    // Built further down: asked when an attach has folded a transcript, never now.
+    tokenUsage: { changed: target => usageLink.port.changed(target) },
   })
   const attaches = attach.attaches
   const attachSession = attach.attachSession
@@ -1207,12 +1500,23 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const replayedFirstTurn = attach.replayedFirstTurn
   // A conversation's history, a page at a time, and how long it is (core/transcripts/history.ts).
   const history = createHistory({ readerFor: engineReaders.forEngine, resolve: (id) => registry.resolve(id), stopped: () => stoppedAgents.list(),
-    pages: new TranscriptPager(), dbs: { opencode: OPENCODE_DB, kilo: KILO_DB, devin: DEVIN_DB },
-    hermesDb })
+    pages: new TranscriptPager(), storeOf })
   backend.historyProvider = history.sessionGet
   backend.sessionsProvider = history.sessionsList
-  // Everything the core writes into a pane, and the device's pane lock (core/input.ts).
+  // An agent whose turns keep ending at once has its automatic writes held a while (core/turns/shortTurnGuard.ts).
+  const shortTurns = createShortTurnGuard({ now: Date.now, log: (line) => console.warn(line) })
+  // The turn's last text, for its recap, whatever the engine (core/transcripts/lastTurn.ts).
+  const readLastTurn = createLastTurnReader({
+    readerFor: engineReaders.forEngine,
+    bySession: (sessionId) => registry.bySession(sessionId),
+    storeOf,
+  })
+  // Everything the core writes into a pane, and the device's pane lock (core/input.ts). Its late Stop goes as the person's
+  // (core/turns/cancel.ts), made further down.
+  let cancelLate: ((id: string) => Promise<boolean>) | undefined
   const inputs = createInput({
+    restop: (sessionId) => { void cancelLate?.(sessionId) },
+    shortTurns,
     readScreen: screens.read,
     submission: submissions,
     resolve: (id) => registry.resolve(id),
@@ -1221,36 +1525,65 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     deliveries: {
       settled: (event) => deliveries.settled(event),
       // Whether Agent Messages still wants one of its typed deliveries written (core/messagesLink.ts).
-      canWrite: (deliveryId) => deliveries.canWrite(deliveryId) ?? ports.messages?.canWrite(deliveryId) ?? false,
+      canWrite: (deliveryId) => ports.messages?.canWrite(deliveryId) ?? false,
     },
     device: () => wifiCore.feed,
+    // Declared further down: read when a message is refused, never now.
+    openRequestId: (agentId) => asking.openRequestId(agentId),
     clients: backend,
     // Declared further down: read when an error is reported, never now.
     agentIdFor: (sessionId) => agentIdFor(sessionId),
-    commandcode: (sessionId) => commandcodeNormalizers.get(sessionId),
+    openTurn: (sessionId, text) => otherStreams.openTurn(sessionId, text),
+    sending: (sessionId) => activity.turnActivity.observe(sessionId, 'turn_started'),
     // Reassigned further down (the funnel): always the current one.
     emit: (sessionId, events) => emitSessionEvents(sessionId, events),
     // Declared further down: read as a prompt is typed, never now.
-    promptTyped: (session, capture, screen, inputContext) => {
-      nativeTurns.submitting(session.agentId, inputContext)
+    promptTyped: (session, capture, screen) => {
+      // A message typed into the pane, from any sender (`harness send`, Agent Messages, the Device): the agent is in use.
+      hostQuiet.noteInput(session.agentId)
       if (session.sessionId) questionWatcher.notePrompt(session.sessionId, capture, screen.question)
     },
     // The person sent a harness text from a window or the phone (services/agentCleanup.ts).
     typed: (id) => ports.agentCleanup?.typed(id),
+    moveGate,
+    // Its waitingFor changed: every window gets the agent's frame again.
+    sync: (id) => { const session = registry.resolve(id); if (session) syncSession(session) },
+    // Cursor's box still echoes the last prompt after a restart, which only the transcript tells from a draft.
+    lastTurn: readLastTurn,
+    // A first task typed stays on its row until a turn takes it (core/input.ts). Typed again as the binding pass types it,
+    // once the pass's registry transaction commits (core/agents/bind.ts `takeFirstTask`).
+    firstTask: {
+      untype: (agentId, text) => registry.untypeFirstTask(agentId, text),
+      retype: (agentId) => registry.afterTransaction(() => registry.takeFirstTask(agentId)),
+      taken: (agentId) => registry.firstTaskTaken(agentId),
+    },
+    markWordsInBox: (agentId, mark) => registry.setWordsInBox(agentId, mark),
+    // Claude Code's and Codex's readers start on demand in a process of their own: a message waits for its engine's (26 s at load 40).
+    engineStarting: (engine) => isolatedScreen(engine) ? serviceLinksRef?.whenStarting(READER_SERVICES[engine as ReaderEngine]) ?? null : null,
   })
   const input = inputs.input
+  personTyped = (agentId) => input.personTyped(agentId)
+  // A window that connects while a message waits for its engine reads it off the agent's frame, pushed or listed. A message is
+  // sent by an agent's id, or by its session's.
+  waitingForRef = (s) => input.waitingFor(s.agentId) ?? input.waitingFor(s.sessionId)
+  backend.waitingForProvider = waitingForRef
+  startingRef = (s) => agentStarting(s, input.firstTaskWaiting(s.agentId), Date.now())
+  backend.startingProvider = startingRef
   const deviceInput = inputs.deviceInput
 
-  // agy's turn closed from its pane when its final Stop never comes (core/turns/agyBackstop.ts).
-  const agyBackstop = createAgyBackstop({
-    agyNormalizers,
+  // A turn whose engine said it still waits, closed from its pane when its final Stop never comes (core/turns/waitBackstop.ts).
+  const waitBackstop = createWaitBackstop({
+    streams: otherStreams,
     bySession: (sessionId) => registry.bySession(sessionId),
     captureTerminal,
     drain: (sessionId) => watcher.pollSession(sessionId),
     emit: (sessionId, events) => emitSessionEvents(sessionId, events),
+    // Made further down; read only once a wait is asked about.
+    asks: (sessionId) => asking.openQuestions.has(sessionId),
   })
-  const clearAgyIdleWatch = agyBackstop.clearAgyIdleWatch
-  const armAgyIdleWatch = agyBackstop.armAgyIdleWatch
+  waitBackstopRef = waitBackstop
+  const clearWaitWatch = waitBackstop.clearWaitWatch
+  const armWaitWatch = waitBackstop.armWaitWatch
 
   const acquireTerminalControl = inputs.acquireTerminalControl
   // Questions an agent asks the person: shown on the dial and the window, answered from anywhere
@@ -1266,7 +1599,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     agentIdFor: (sessionId) => agentIdFor(sessionId),
     sessionTurnOpen,
     someoneCanAnswer,
+    followedByTool: (agentId) => backend.followedByTool(agentId),
     deviceInput,
+    waitOver: (sessionId) => turnHooksRef?.waitOver(sessionId),
   })
   const questions = asking.questions
   // Cloud harnesses (core/agents/cloud.ts): listed with the rest; their questions shown as the panes' are, and
@@ -1274,11 +1609,14 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   cloudAgents = createCloudAgents({ port: () => ports.cloud, clients: backend, openQuestions: asking.openQuestions, deviceInput })
   const cloud = cloudAgents
   backend.questionProvider = createQuestionResponse((payload) => cloud.answer(payload) ?? asking.answer(payload))
+  // An app away from this desk is told what is still being asked as it connects (core/questions.ts).
+  backend.onRemoteAppJoined = (connId) => asking.reannounceRemote(connId)
   const openQuestions = asking.openQuestions
   // The agents on this machine (core/agents/list.ts), in the socket's frames, with its monitor readings.
   backend.agentsProvider = createAgentList({
     registry, stoppedAgents, monitorActivityProvider: asking.monitorActivity, monitorCompletions: backend.monitorCompletions,
     toProject: (s) => backend.toProject(s), toStoppedProject: (s) => backend.toStoppedProject(s),
+    runtimeChanging,
     // The monitor's readings, through its port (services/monitor.ts): none while it is off.
     harnessResourcesReader: () => (ports.monitor ?? MONITOR_OFF).resources(), harnessStorageReader: (agents, invalidate) => (ports.monitor ?? MONITOR_OFF).storage(agents, invalidate),
     cloudFrames: () => cloud.frames(),
@@ -1287,20 +1625,16 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const questionWatcher = asking.questionWatcher
 
 
-  // The turn's last text, for its recap, whatever the engine (core/transcripts/lastTurn.ts).
-  const readLastTurn = createLastTurnReader({
-    readerFor: engineReaders.forEngine,
-    bySession: (sessionId) => registry.bySession(sessionId),
-    dbs: { opencode: OPENCODE_DB, kilo: KILO_DB, devin: DEVIN_DB },
-    hermesDb,
-  })
   // Recaps: turn cards, notifications, cut by the recaps (services/recaps.ts) from the lifecycle the core tells (core/turns/recaps.ts).
   const recaps = createRecaps({
     port: () => ports.recaps, turnActivity, clients: backend, deviceIsWatching, cableWatchingLocal, sessionTurnOpen,
+    remoteApp: () => backend.hasRemoteApp(),
     bySession: (sessionId) => registry.bySession(sessionId), resolve: (id) => registry.resolve(id), live: () => registry.list(),
     stopped: (agentId) => stoppedAgents.get(agentId),
     orchestratorRoleOf: (agentId) => ports.orchestrator?.roleOf(agentId) ?? null,
+    turnRunning: (sessionId) => turnStartedAt.has(sessionId),
   })
+  quietTurnRef = recaps.quietTurn
   asking.hearQuestions(recaps.question) // a turn waiting on the person is not announced as done
   const isSubagentSession = recaps.isSubagentSession
   const mirror = recaps.mirror
@@ -1329,8 +1663,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
 
   // The requests each service that can run in its own process answers, as core/api.ts declares them.
   const requestsOf: Record<string, readonly string[]> = {
-    search: SEARCH_REQUESTS, store: STORE_REQUESTS, usage: USAGE_REQUESTS, monitor: MONITOR_REQUESTS, projects: PROJECTS_REQUESTS, models: MODELS_REQUESTS, handoff: HANDOFF_REQUESTS, connectors: CONNECTORS_REQUESTS, sharedMachines: SHARED_MACHINES_REQUESTS,
-    devices: DEVICES_REQUESTS, windowNames: WINDOW_NAMES_REQUESTS, shell: SHELL_REQUESTS, messages: MESSAGES_REQUESTS, osDevice: OS_DEVICE_REQUESTS,
+    gateway: GATEWAY_REQUESTS, wifi: WIFI_REQUESTS, search: SEARCH_REQUESTS, store: STORE_REQUESTS, usage: USAGE_REQUESTS, monitor: MONITOR_REQUESTS, projects: PROJECTS_REQUESTS, models: MODELS_REQUESTS, handoff: HANDOFF_REQUESTS, connectors: CONNECTORS_REQUESTS, sharedMachines: SHARED_MACHINES_REQUESTS,
+    devices: DEVICES_REQUESTS, windowNames: WINDOW_NAMES_REQUESTS, engineProbe: ENGINE_PROBE_REQUESTS, shell: SHELL_REQUESTS, messages: MESSAGES_REQUESTS, osDevice: OS_DEVICE_REQUESTS, machineAddons: MACHINE_ADDON_REQUESTS,
+    agentBrowser: AGENT_BROWSER_REQUESTS, workspaces: WORKSPACES_REQUESTS, accounts: ACCOUNTS_REQUESTS,
     ...Object.fromEntries(Object.entries(EXPERIMENTS).map(([name, experiment]) => [name, experiment.requests])),
   }
   // The experiments (core/api.ts `EXPERIMENTS`): each may act on the core through the hooks an experiment has.
@@ -1343,7 +1678,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     { call: (type, payload, waitMs) => serviceLinks.call('viewers', type, payload, waitMs), buffered: () => serviceLinks.buffered('viewers') },
     { wake: (why) => viewersWake.ask('viewers', why) })
   // How the core tells workspaces in their own process what to do, and answers them (core/workspacesLink.ts).
-  const workspacesLink = createWorkspacesLink(coreApi, (frame) => serviceLinks.notify('workspaces', frame), forgetAgentProject)
+  const workspacesLink = createWorkspacesLink(coreApi, (frame) => serviceLinks.notify('workspaces', frame),
+    (type, payload, waitMs) => serviceLinks.call('workspaces', type, payload, waitMs))
   // Agent Messages in its own process: which of its deliveries may be written, as it last said, and what it may ask
   // and hear of the core (core/messagesLink.ts).
   // A roster change it tells (`observers`) goes to Share: to its process, which a call starts while it is off, or to its
@@ -1370,6 +1706,11 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     if (notice.type === 'machines_changed' && outOfProcess.has('sharedMachines')) {
       serviceLinks.notify('sharedMachines', { type: 'service_event', payload: { kind: 'notice', notice } })
     }
+    // The devices' fleet reads the machine list on `machines_changed` (services/fleet.ts); in its own process it hears it
+    // only through this (services/devicesProcess.ts), in the core's through `account.onNotice`.
+    if (notice.type === 'machines_changed' && outOfProcess.has('devices')) {
+      serviceLinks.notify('devices', { type: 'service_event', payload: { kind: 'notice', notice } })
+    }
   }
   // What shared machines in their own process reach through the core: this machine's sharing on the
   // backend, signed in here, and the gateway's trust stores (core/sharedMachinesQueries.ts).
@@ -1392,14 +1733,17 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     notify: (frame) => serviceLinks.notify('devices', frame),
     call: (type, payload, waitMs) => serviceLinks.call('devices', type, payload, waitMs),
     state: () => ({ desk: appPaneAgents, foreground: appWindowForeground, swarms: appSwarmsLatest, unread: appUnreadLatest,
-      focus: windowFocus(), engines: registry.active().map((agent) => agent.engine), commanders: backend.hasCommander() }),
+      focus: windowFocus(), engines: registry.active().map((agent) => agent.engine), commanders: backend.hasCommander(), questions: asking.openQuestionFrames() }),
   })
+  // Its port from the start: its process connects, and is told what the windows said by then, as soon as the socket answers.
+  // Set once the core was wired, a second or more later, the port missed what a window said in between: after a restart
+  // the dial had no tabs until the window said them again (#6029).
+  if (outOfProcess.has('devices')) ports.devices = devicesLink.port
   // The Wi-Fi device in the devices' process (core/wifiLink.ts): its sessions' requests and what the agents do,
   // in order; on each connection, what the core holds for it (core/wifi.ts).
   const wifiLink = createWifiLink({
     core: coreApi,
     notify: (frame) => serviceLinks.notify('wifi', frame),
-    call: (type, payload, waitMs) => serviceLinks.call('wifi', type, payload, waitMs),
   })
   // Its port from the start: its process connects as soon as the socket answers, before the rest of the
   // core is wired, and is resumed through this port then (core/wifi.ts `started`).
@@ -1408,27 +1752,48 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const recapsLink = createRecapsLink({ notify: (frame, opts) => serviceLinks.notify('recaps', frame, opts), buffered: () => serviceLinks.buffered('recaps'),
     call: (type, payload) => serviceLinks.call('recaps', type, payload), clients: coreApi.clients, lastTurn: coreApi.transcripts.lastTurn })
   // What the core tells the agent cleanup in its own process, and answers it (core/agentCleanupLink.ts).
-  const agentCleanupLink = createAgentCleanupLink(coreApi, (frame, opts) => serviceLinks.notify('agentCleanup', frame, opts))
+  const agentCleanupLink = createAgentCleanupLink(coreApi, (frame, opts) => serviceLinks.notify('agentCleanup', frame, opts),
+    (type, payload, waitMs) => serviceLinks.call('agentCleanup', type, payload, waitMs))
+  // What the core tells the agent browser in its own process, keeps of what it says, and answers it (core/agentBrowserLink.ts).
+  const agentBrowserLink = createAgentBrowserLink({ core: coreApi, notify: (frame) => serviceLinks.notify('agentBrowser', frame),
+    notifyBinary: (bytes) => serviceLinks.notifyBinary('agentBrowser', bytes), streamsGone: () => browserStreams.gone(), want: () => coreLink.want('agentBrowser') })
   const usageLink = createUsageLink({ call: payload => ports.usage?.read(payload.target as AgentUsageTarget) ?? Promise.resolve({}), changed: agentEvents.onTokenUsageChanged })
+  coreApi.usage = target => usageLink.readSnapshot(target, coreApi.agents.all())
+  coreApi.usageFresh = async (agentId) => {
+    const row = registry.byAgent(agentId)
+    const target = row && usageTarget(row)
+    if (!target || !validUsageTarget(target)) return null
+    const answer = await ports.usage?.read(target)
+    return answer && validUsage(answer.value) ? answer.value : null
+  }
   const serviceLinks = createServiceLinks({
     token: serviceToken,
     owned: Object.fromEntries([...outOfProcess].map((name) => [name, requestsOf[name] ?? []])),
     waits: LONG_ANSWERS,
     // An experiment's process runs once on, the devices' once there is one, models', the gateway's and the viewers'
-    // once needed: a request asks. Shell and Agent Messages are in the always-running edge host, but a first request
-    // can beat that host's connection. Hold it through the same bounded startup gate; after any disconnect, fail
-    // promptly as before. Under a master from before, Agent Messages' own process starts at its first request this way.
-    onDemand: new Set([...experiments, ...DEVICES_ON_DEMAND, ...VIEWERS_ON_DEMAND, ...Object.values(READER_SERVICES), 'models', 'gateway', 'shell', 'messages']),
+    // once needed: a request asks. Shell, Agent Messages and the engine probe are in the always-running edge host, but
+    // a first request can beat that host's connection. Hold it through the same bounded startup gate; after any
+    // disconnect, fail promptly as before. Under a master from before, Agent Messages' own process starts at its first request this way.
+    onDemand: new Set([...experiments, ...DEVICES_ON_DEMAND, ...VIEWERS_ON_DEMAND, ...Object.values(READER_SERVICES), OTHER_ENGINES_SERVICE, 'models', 'gateway', 'shell', 'messages', 'agentBrowser', 'engineProbe']),
     // But the Store's requests wait through its process's restart too: a window's Store list was answered unavailable
-    // while the master restarted the viewers (core/serviceLinks.ts `waitsThroughRestart`).
-    waitsThroughRestart: new Set(['store']),
+    // while the master restarted the viewers (core/serviceLinks.ts `waitsThroughRestart`). So does an engine probe
+    // asked while the edge host is restarting: the core's own probe always answered while it ran in this process. One
+    // in flight as the host goes is still answered unavailable, which its callers read as not checked, never as no
+    // engine installed.
+    waitsThroughRestart: new Set(['store', 'engineProbe']),
+    // Claude Code's and Codex's readers may take longer to start: a person's first message waits for them (core/input.ts).
+    startWaits: Object.fromEntries([...Object.values(READER_SERVICES), OTHER_ENGINES_SERVICE].map(service => [service, READER_START_MS])),
     want: (service) => experimentHooks.want(service),
     // The gateway's first: its `backend` reads (the device key log) were refused below as NOT_AN_EXPERIMENT.
-    answer: async (service, query, payload, authority) => await questionControls.answer(service, query, payload) ?? await modelControls.answer(service, query, payload) ?? await nativeControls.answer(service, query, payload) ?? engineReaders.answer(service) ?? (service === 'gateway' && gatewayLink ? gatewayLink.answer(query, payload) : null) ?? deliveries.answer(service, query, payload)
+    answer: async (service, query, payload, authority) => frameParts.answer(service, query, payload, () => authority.current?.() === true) ?? await questionControls.answer(service, query, payload) ?? await modelControls.answer(service, query, payload) ?? await nativeControls.answer(service, query, payload) ?? engineReaders.answer(service) ?? (service === 'gateway' && gatewayLink ? gatewayLink.answer(query, payload) : null) ?? deliveries.answer(service, query, payload)
       // Agent Messages is answered what it uses and nothing more, never what an experiment may ask (core/messagesLink.ts).
       ?? (service === 'messages' ? await messagesLink.answer(query, payload) : null)
+      // What happens to agents, for a service that follows them (core/agentLife.ts): the live agents' rows, which only a
+      // service whose answers come after the gateway's and Agent Messages' own may read, as it may read `live`.
+      ?? (query === 'follow_agents' ? agentLife.followed(service, payload) : null)
       ?? await answerConnectorsQuery(coreApi, service, query, payload)
       ?? await answerSharedMachinesQuery(sharedMachinesAccount, service, query, payload)
+      ?? answerDaemonQuery(coreApi, service, query)
       ?? await answerExperimentQuery(coreApi, experiments, service, query, payload)
       ?? await terminalWatch.answer(service, query, payload)
       ?? (service === 'orchestrator' ? orchestratorLink.answer(query, payload) : null)
@@ -1441,18 +1806,24 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       : service === 'handoff' ? answerConversationQuery(coreApi, query, payload, authority)
       : service === 'shell' ? answerShellQuery(coreApi, query, payload)
       : service === 'agentCleanup' ? agentCleanupLink.answer(query, payload)
+      : service === 'agentBrowser' ? agentBrowserLink.answer(query, payload)
       : service === 'recaps' ? recapsLink.answer(query, payload) : answerAgentQuery(coreApi, query, payload)),
     // The gateway's own traffic: its remote clients and what they sent, and its comings and goings; and what
     // the devices tell the core (a turn, a frame for the windows, a dial on the wire); a viewer stream's answers.
-    notice: (service, payload) => { if (service === 'gateway') gatewayLink?.notice(payload); else if (service === 'devices') devicesLink.notice(payload); else if (service === 'wifi') wifiLink.notice(payload); else if (service === 'viewers') viewersLink.notice(payload); else if (service === 'recaps') recapsLink.notice(payload) },
-    binary: (service, bytes) => { if (service === 'gateway') gatewayLink?.binary(bytes) },
+    notice: (service, payload) => { if (service === 'gateway') gatewayLink?.notice(payload); else if (service === 'devices') devicesLink.notice(payload); else if (service === 'wifi') wifiLink.notice(payload); else if (service === 'viewers') viewersLink.notice(payload); else if (service === 'recaps') recapsLink.notice(payload); else if (service === 'agentBrowser') agentBrowserLink.notice(payload) },
+    binary: (service, bytes) => { if (service === 'gateway') gatewayLink?.binary(bytes); else if (service === 'agentBrowser') agentBrowserLink.binary(bytes) },
     connected: (service) => {
+      if (othersLive && service === OTHER_ENGINES_SERVICE) otherStreams.connected()
       engineReaders.connected(service)
       liveTransport.connected(service)
       runtimeTransport.connected(service)
       screenTransport.connected(service)
       submissionTransport.connected(service)
       nativeControls.connected(service)
+      backgroundJobs.connected(service)
+      providerMoves.connected(service)
+      resumeRepairs.connected(service)
+      restartReads.connected(service)
       engineLinks.connected(service)
       modelControls.connected(service)
       questionControls.connected(service)
@@ -1463,6 +1834,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       if (service === 'devices') devicesLink.connected()
       if (service === 'wifi') wifiCore.started(appVoiceFocus ?? null)
       if (service === 'viewers') viewersLink.connected()
+      if (service === 'agentBrowser') agentBrowserLink.connected()
       devicesWake.connected(service)
       viewersWake.connected(service)
       // A service up again (or up at last): the agents held for it are launched (core/agents/heldLaunches.ts).
@@ -1471,12 +1843,17 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     disconnected: (service) => {
       if (service === 'search') searchGeneration++
       if (service === 'usage') usageLink.disconnected()
+      if (othersLive && service === OTHER_ENGINES_SERVICE) otherStreams.disconnected()
       engineReaders.disconnected(service)
       liveTransport.disconnected(service)
       runtimeTransport.disconnected(service)
       screenTransport.disconnected(service)
       submissionTransport.disconnected(service)
       nativeControls.disconnected(service)
+      backgroundJobs.disconnected(service)
+      providerMoves.disconnected(service)
+      resumeRepairs.disconnected(service)
+      restartReads.disconnected(service)
       engineLinks.disconnected(service)
       modelControls.disconnected(service)
       questionControls.disconnected(service)
@@ -1486,21 +1863,26 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       if (service === 'devices') devicesLink.disconnected()
       if (service === 'wifi') wifiCore.stopped()
       if (service === 'recaps') recapsLink.disconnected()
+      if (service === 'agentBrowser') agentBrowserLink.disconnected()
+      if (service === 'workspaces') workspacesLink.disconnected()
+      agentLife.disconnected(service)
       void terminalWatch.gone(service)
     },
   })
   serviceLinksRef = serviceLinks
   // A request a service declared goes to it: in its own process, or in this one (core/serviceHost.ts).
   backend.serviceRouter = (type, payload, asker, reply) => serviceLinks.route(type, payload, asker, reply) || serviceHost.route(type, payload, asker, reply)
+  // And a route of the door a service answers, the same way (core/serviceRoutes.ts).
+  const serviceRoutes = createServiceRoutes({ routes: SERVICE_HTTP_ROUTES, frames: SERVICE_WS_FRAMES, linked: serviceLinks, hosted: serviceHost })
   // The connection that asked closed: the services abort what it asked, wherever they run.
   backend.onConnectionClosed = (connId) => { serviceLinks.closeConnection(connId); serviceHost.closeConnection(connId) }
   // Session search (services/search.ts): in this process, or in its own (services/searchProcess.ts),
-  // where the core tells it what changed. A purge's forgetting waits for it if it is down.
+  // where the core tells it what changed. A purge's forgetting it hears as it follows agents, held for it if it is down
+  // (core/agentLife.ts).
   if (outOfProcess.has('search')) {
     ports.search = {
       inspect: async request => externalSessionAnswer(await serviceLinks.call('search', 'external_inspect', { ...request }, 4_000), request),
       touch: (sessionId) => { serviceLinks.notify('search', { type: 'service_event', payload: { kind: 'touch', sessionId } }) },
-      deleteHistory: (sessionId) => { serviceLinks.notify('search', { type: 'service_event', payload: { kind: 'deleteHistory', sessionId } }, { untilDelivered: true }) },
       session: () => undefined,
       stop: () => {},
     }
@@ -1510,11 +1892,13 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // What the core calls search through: guarded, so it answers its fallbacks once search is switched off.
   const sessionSearch = ports.search
   // The DSH viewers: in this process, or in its own (services/viewersProcess.ts), told of each agent.
-  if (outOfProcess.has('viewers')) ports.viewers = viewersLink.port
-  else serviceHost.start('viewers', inline!.startViewers, coreApi, VIEWERS_FALLBACKS)
+  if (outOfProcess.has('viewers')) {
+    ports.viewers = viewersLink.port
+    viewersLink.follow()
+  } else serviceHost.start('viewers', inline!.startViewers, frameParts.scope('viewers', coreApi), VIEWERS_FALLBACKS)
   // Workspaces: in this process, or in the edge host (services/workspacesProcess.ts), told what to do and when.
   if (outOfProcess.has('workspaces')) ports.workspaces = workspacesLink.port
-  else serviceHost.start('workspaces', inline!.startWorkspaces, coreApi, WORKSPACES_FALLBACKS)
+  else serviceHost.start('workspaces', inline!.startWorkspaces, frameParts.scope('workspaces', coreApi), WORKSPACES_FALLBACKS, WORKSPACES_REQUESTS)
   // The orchestrator, an experiment (services/orchestrator.ts): in this process, or in its own once it is on,
   // as the core sees it there (core/orchestratorLink.ts). It reads its Directors' turns from the frames sent.
   if (outOfProcess.has('orchestrator')) ports.orchestrator = orchestratorLink.port
@@ -1527,7 +1911,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // Share (services/sharing.ts): in this process, or in its own once it is on (core/sharingLink.ts). Its
   // observers' frames reach it as the relay hands them over.
   if (outOfProcess.has('sharing')) ports.sharing = createSharingLink({ call: (type, payload) => serviceLinks.call('sharing', type, payload), notify: (frame) => serviceLinks.notify('sharing', frame) })
-  else serviceHost.start('sharing', inline!.startSharing, coreApi, SHARING_FALLBACKS, SHARE_REQUESTS)
+  else serviceHost.start('sharing', (core, given) => inline!.startSharing(core, given), coreApi, SHARING_FALLBACKS, SHARE_REQUESTS)
   backend.observers = { receive: (connId, type, payload) => ports.sharing?.observer(connId, type, payload), closeAll: () => ports.sharing?.linkDown() }
   // Agent Messages (services/messages.ts): in the edge host, or in this process behind the service host's guard (a
   // fault there costs no message its write).
@@ -1545,14 +1929,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   else serviceHost.start('usage', inline!.startUsageInCore, coreApi, USAGE_FALLBACKS, USAGE_REQUESTS)
   usagePortRef = usageLink.port
   backend.tokenUsageProvider = target => usageLink.port.get(target)
-  coreApi.usage = target => usageLink.readSnapshot(target, coreApi.agents.all())
-  coreApi.usageFresh = async (agentId) => {
-    const row = registry.byAgent(agentId)
-    const target = row && usageTarget(row)
-    if (!target || !validUsageTarget(target)) return null
-    const answer = await ports.usage?.read(target)
-    return answer && validUsage(answer.value) ? answer.value : null
-  }
+
 
   // This machine's and each agent's resources, for the Monitor and the list's readings (services/monitor.ts):
   // in this process, or in the edge host (services/monitorProcess.ts), asked through its port (core/monitorLink.ts).
@@ -1563,12 +1940,19 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // in this process, or in the edge host.
   if (!outOfProcess.has('projects')) serviceHost.serve('projects', inline!.startProjects, coreApi, PROJECTS_REQUESTS)
   if (!outOfProcess.has('windowNames')) serviceHost.serve('windowNames', inline!.startWindowNames, coreApi, WINDOW_NAMES_REQUESTS)
+  // Which engines this machine has, asked before a create (services/engineProbe.ts): here, or in the edge host.
+  if (!outOfProcess.has('engineProbe')) serviceHost.serve('engineProbe', inline!.startEngineProbe, coreApi, ENGINE_PROBE_REQUESTS)
+  // The bridge left in ~/.harness once Harness's folder moved to the XDG folders on Linux (services/homeBridge.ts): here, or in the edge host.
+  if (!outOfProcess.has('homeBridge')) serviceHost.serve('homeBridge', inline!.startHomeBridgeInCore, coreApi, [])
+  // The person's Claude Code and Codex accounts (services/accounts.ts): here, or in the edge host.
+  if (!outOfProcess.has('accounts')) serviceHost.serve('accounts', inline!.startAccounts, frameParts.scope('accounts', coreApi), ACCOUNTS_REQUESTS)
   if (!outOfProcess.has('memory')) serviceHost.serve('memory', inline!.startMemory, coreApi, MEMORY_REQUESTS)
   if (!outOfProcess.has('router')) serviceHost.serve('router', inline!.startRouter, coreApi, ROUTER_REQUESTS)
-  if (!outOfProcess.has('superTabs')) serviceHost.start('superTabs', inline!.startSuperTabs, coreApi, SUPER_TAB_FALLBACKS, SUPER_TAB_REQUESTS)
-  if (!outOfProcess.has('handoff')) serviceHost.serve('handoff', inline!.startHandoff, coreApi, HANDOFF_REQUESTS)
-  // Connected services' MCP bridge and the Connectors screen (services/connectors.ts): here, or in the edge host.
-  if (!outOfProcess.has('connectors')) serviceHost.serve('connectors', inline!.startConnectors, coreApi, CONNECTORS_REQUESTS)
+  if (!outOfProcess.has('handoff')) serviceHost.serve('handoff', (core) => inline!.startHandoff(core), coreApi, HANDOFF_REQUESTS)
+  // Connected services' MCP bridge and the Connectors screen (services/connectors.ts): here, or in the edge host
+  // (services/connectorsProcess.ts), asked through its port (core/connectorsLink.ts) for a profile home's entries.
+  if (outOfProcess.has('connectors')) ports.connectors = createConnectorsLink((type, payload, waitMs) => serviceLinks.call('connectors', type, payload, waitMs))
+  else serviceHost.start('connectors', inline!.startConnectors, coreApi, CONNECTORS_FALLBACKS, CONNECTORS_REQUESTS)
   // Sharing this machine with other accounts, and the machines shared with this one (services/sharedMachines.ts).
   // Its port builds a guest's harness (core/agents/guestCreate.ts), asked of the edge host (core/sharedMachinesLink.ts).
   if (outOfProcess.has('sharedMachines')) ports.sharedMachines = createSharedMachinesLink((type, payload) => serviceLinks.call('sharedMachines', type, payload))
@@ -1576,22 +1960,31 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     { port: inlineSharedMachinesPort(sharedMachinesAccount, core.account.signedIn()), ports: staged }), coreApi, SHARED_MACHINES_FALLBACKS, SHARED_MACHINES_REQUESTS)
   // A Harness OS computer managed from the owner's phone: its update and its Wi-Fi (services/osDevice.ts): here, or in the edge host.
   if (!outOfProcess.has('osDevice')) serviceHost.serve('osDevice', inline!.startOsDevice, coreApi, OS_DEVICE_REQUESTS)
+  // Add-ons of a device that is this machine (services/machineAddons.ts, openharness#1654): here, or in the edge host.
+  if (!outOfProcess.has('machineAddons')) serviceHost.serve('machineAddons', inline!.startMachineAddons, coreApi, MACHINE_ADDON_REQUESTS)
   // The recaps: in this process, or in the edge host (services/recapsProcess.ts), told each turn's lifecycle.
   if (outOfProcess.has('recaps')) ports.recaps = recapsLink.port; else serviceHost.start('recaps', inline!.startRecaps, coreApi, RECAPS_FALLBACKS)
   // Cleaning up after agents: the harnesses a closed harness started, and those idle half an hour (services/agentCleanup.ts).
-  if (outOfProcess.has('agentCleanup')) ports.agentCleanup = agentCleanupLink.port; else serviceHost.start('agentCleanup', inline!.startAgentCleanup, coreApi, AGENT_CLEANUP_FALLBACKS)
+  if (outOfProcess.has('agentCleanup')) ports.agentCleanup = agentCleanupLink.port; else serviceHost.start('agentCleanup', (core, given) => inline!.startAgentCleanup(core, given), coreApi, AGENT_CLEANUP_FALLBACKS)
   if (!outOfProcess.has('shell')) serviceHost.serve('shell', inline!.startShell, coreApi, SHELL_REQUESTS)
+  // A sandboxed Chrome beside each agent whose Browser is on (services/agentBrowser.ts): in its own process, on
+  // demand (services/agentBrowserProcess.ts), or in this one.
+  if (outOfProcess.has('agentBrowser')) {
+    ports.agentBrowser = agentBrowserLink.port
+    agentBrowserLink.follow()
+  } else serviceHost.start('agentBrowser', inline!.startAgentBrowser, frameParts.scope('agentBrowser', coreApi), AGENT_BROWSER_FALLBACKS, AGENT_BROWSER_REQUESTS)
   // Models: grid access and its pin, the model pictures on agents' frames, the keystroke prewarm, where an
   // agent on a grid model sends its inference, and the models requests the apps send (services/models.ts):
   // in this process, or in its own (services/modelsProcess.ts), reached through core/modelsLink.ts.
   if (outOfProcess.has('models')) ports.models = modelsLink.port
-  else serviceHost.start('models', inline!.startModels, coreApi, MODELS_FALLBACKS, MODELS_REQUESTS)
+  else serviceHost.start('models', (core, given) => inline!.startModels(core, given), coreApi, MODELS_FALLBACKS, MODELS_REQUESTS)
   // What the socket asks of models: read on each use, so a models service switched off answers its fallbacks.
   backend.models = () => ports.models ?? MODELS_OFF
 
   const runtimeController = new RuntimeProfileController({
     modelControlFor: modelControls.forSession,
     readScreen: screens.read,
+    engineLinks,
     manager: runtimeProfiles,
     getSession: (id) => registry.resolve(id),
     validateRuntime: validateTerminal,
@@ -1599,7 +1992,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     sendText: submitTerminal,
     sendLiteral: typeTerminal,
     sendKey: keyTerminal,
-    acquireInput: acquireTerminalControl,
+    // The /model picker waits out a move to another host rather than answer BUSY (hostMove/gate.ts).
+    acquireInput: (id) => acquireAfterHold(moveGate, registry.resolve(id)?.agentId ?? id, () => acquireTerminalControl(id)),
   })
   /**
    * Engine session id → the agent that owns it. The event stream speaks in ENGINE session ids while
@@ -1610,11 +2004,10 @@ async function runForeground(session: AuthSession | null): Promise<void> {
 
 
   backend.runtimeProfileProvider = (session) => runtimeProfiles.selectedModel(session)
-  backend.dshFrameProvider = (s) => ports.viewers?.frameContext(s) ?? null
-  // `harness remote` names the tile it was typed in by its tmux pane; the registry knows whose it is.
-  backend.onTerminalHandoff = (tmuxPane) => registry.advertised()
-    .find((session) => session.tmuxPane === tmuxPane
-      || session.runtimes.some((runtime) => runtime.backend === 'tmux' && runtime.paneId === tmuxPane))?.agentId ?? null
+  backend.workspaceProvider = (session) => runtimeProfiles.workspace(session)
+  backend.framePartsProvider = frameParts.forFrame
+  // `harness remote` names the tile it was typed in by its pane; the registry knows whose it is (lib/terminalHandoff.ts).
+  backend.onTerminalHandoff = (pane) => handoffAgentId(registry.advertised(), pane)
   // A rename, a model and effort, or an app opening an agent (core/agents/update.ts).
   const agentUpdate = createAgentUpdate({
     registry, clients: backend, toProject: (s) => backend.toProject(s), closeAgentService: () => backend.closeAgentService,
@@ -1641,6 +2034,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     turnActivity,
     mirror,
     clients: backend,
+    turns: { beat: (sessionId) => turnHooksRef?.beat(sessionId) },
   })
   const heartbeats = turnBeats.heartbeats
   const turnStartedAt = turnBeats.turnStartedAt
@@ -1654,11 +2048,11 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     agentIdFor,
     turnActivity,
     isSubagentSession,
+    quietTurnOpen: recaps.quietTurnOpen,
     clients: backend,
     search: sessionSearch,
     turnStartedAt,
     prompts: turnPrompts,
-    nativeTurns,
     input,
     deviceInput,
     submission: submissions,
@@ -1666,12 +2060,12 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     startHeartbeat,
     questionWatcher,
     mirror,
+    // A live turn, however short and with no input of its own (a /loop wake-up, a background notification), restarts
+    // the agent's quiet period: the mover's ticks alone, seconds apart, would miss it.
+    working: (agentId) => hostQuiet.noteActivity(agentId, 'working'),
+    shortTurns,
+    quietTitles,
   })
-  // Cursor's Task hooks and the sub-agents they start (core/engines/cursorTasks.ts).
-  const cursorTasks = createCursorTaskHooks({ emitSessionEvents, watcher, registry, cursorNormalizers })
-  const cursorSubagents = cursorTasks.cursorSubagents
-  const cursorTaskHooks = cursorTasks.cursorTaskHooks
-  const onCursorTaskStart = cursorTasks.onCursorTaskStart
 
   // Release a session's binding, or remove a process-owned agent everywhere (core/agents/forget.ts).
   // One owner per conversation, stopped harnesses included; the conversations claimed twice so far settle now.
@@ -1679,6 +2073,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   conversationOwners.settle()
   const forgetSession = createForgetSession({
     owners: conversationOwners,
+    shortTurns,
     forgetAttach: attach.forget,
     onRemoved: (agentId) => forgetRestartRevision(agentId),
     relaunchMarks,
@@ -1690,18 +2085,17 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     prompts: turnPrompts,
     neverFoldedHistory,
     replayedFirstTurn,
-    clearAgyIdleWatch,
+    clearWaitWatch,
     cursorDiscovery,
-    cursorSubagents,
     runtimeProfiles,
     watcher,
     stopHeartbeat,
+    refuseHeld: (agentId) => moveGate.refuseQueued(agentId),
     input,
     deviceInput,
-    detachDsh,
+    ended: agentEnded,
     mirror,
     clients: backend,
-    dataDir: env.ADAPTER_DATA_DIR,
   })
 
   const retainExitedSession = createRetainExitedSession({
@@ -1709,14 +2103,19 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     stoppedAgents,
     registry,
     send: frame => backend.send(frame),
-    publishStoppedAgent: saved => backend.publishStoppedAgent(saved),
+    publishStoppedAgent: (saved, stoppedIn) => backend.publishStoppedAgent(saved, stoppedIn),
+    turnOpen: (sessionId) => turnStartedAt.has(sessionId),
+    // The turn hooks are built further down; discovery, the one caller that asks, runs after they are. Were they not,
+    // the end reads held: a stop goes untold rather than a quit ringing.
+    turnHeld: (sessionId) => turnHooksRef?.held(sessionId) ?? true,
+    endTurn: (sessionId) => { turnStartedAt.delete(sessionId); turnHooksRef?.forget(sessionId) },
     // A terminal is never the dial's business, and `syncSession` forces that for it anyway.
     announceSession: session => announceSession(session, { device: false }),
     invalidateTerminalControl,
     forgetInput: agentId => { forgetRestartRevision(agentId); input.forget(agentId); deviceInput.forget(agentId) },
-    detachDsh,
+    ended: agentEnded,
     syncRecapPool,
-    warn: (message, error) => console.warn(message, error),
+    warn: (message) => console.warn(message),
   })
   const keepAbandonedConversation = createKeepAbandonedConversation({ stoppedAgents, publishStoppedAgent: (saved) => backend.publishStoppedAgent(saved) })
 
@@ -1734,8 +2133,40 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     stoppedAgents,
     syncRecapPool,
     input,
+    // A first task is the person's own message, which the controller keeps from its hand-over until a turn takes it.
+    submitFirstTask: (agentId, task) => input.submitFirstTask(agentId, task),
     deviceInput,
     homes: { copilot: env.COPILOT_HOME, grok: env.GROK_HOME, agy: env.AGY_HOME },
+    // OpenClaw's session key is on its TUI's footer and nowhere else. The scrollback above the screen keeps its title,
+    // the only place a Gateway on another host shows, a while longer into a conversation.
+    capturePane: (agentId) => captureTerminal(agentId, 200),
+    activityRevision: (sessionId) => turnActivity.snapshot(sessionId)?.revision,
+    openclawPaneRead: (sessionId, reading, capture, revision) => {
+      const streamed = otherStreams.paneRead(sessionId, reading)
+      const session = registry.bySession(sessionId)
+      // As the footer poll beside the other engines' panes reads them: a profile that cannot be read leaves the chip as it was.
+      if (session) void Promise.resolve(runtimeProfiles.ingestPane(session, capture)).catch(() => undefined)
+      if (session) void activity.paneRead(session, capture, revision).catch(() => undefined)
+      return streamed
+    },
+    openclawPaneDue: (sessionId) => otherStreams.paneDue(sessionId),
+    openclawStateDir: (pid) => openclawStateDir(pid),
+    // A first task typed before a restart is settled by OpenClaw's own store: a user row since it was typed.
+    openclawUserRowSince,
+    followsLive: (sessionId) => otherStreams.follows(sessionId),
+    hermesTerminal: createHermesTerminal({
+      platform: process.platform,
+      defaultHome: env.HERMES_HOME,
+      registry,
+      paneInfo: (runtime) => terminals.backendFor(runtime)?.paneInfo(runtime) ?? Promise.resolve(null),
+      names: hermesTerminalNames,
+      stamp: hermesTerminalStamp,
+      read: readHermesTerminal,
+      kind: hermesSessionKind,
+      storeStamp: hermesStoreStamp,
+      recordSeen: (home) => { void hermesRecordSeen(home) },
+      now: Date.now,
+    }),
   })
   binding.whileChanging((agentId) => restorePanes.busy(agentId))
   const pendingForkInherit = binding.pendingForkInherit
@@ -1745,10 +2176,13 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // What the reconciler's scans mean for the registry (core/agents/discovery.ts).
   const discovery = createDiscoveryHandlers({
     registry,
-    attachDsh,
+    current: id => !launchCancelled(id),
+    attach: agentHere,
+    taken: (from, to) => agentLife.taken(from, to),
     forgetSession,
     announceSession,
     bindObservedAgent,
+    bindDue: binding.due,
     syncRecapPool,
     attachSession,
     invalidateTerminalControl,
@@ -1758,7 +2192,11 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     stopHeartbeat,
     retainExitedSession,
     stoppedAgents,
+    send: frame => backend.send(frame),
+    sendCommander: frame => backend.sendCommander(frame),
+    publishStoppedAgent: saved => backend.publishStoppedAgent(saved),
     restoreDegraded: (agentId) => restoreFailed || restoreUnsurveyed.has(agentId),
+    terminals,
   })
   // HARNESSD_TEST_SLOW_PROBE_MS holds each discovery probe for up to that long, at random, before it is
   // applied: some scans land at once and some straddle an agent's start, as on a loaded machine. The
@@ -1782,16 +2220,42 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       },
     } : {}),
     ...discovery,
-    onReconciled: gridAssignments.observe,
+    onTitles: syncTerminalTitles,
+    // A Windows guest's own host (`guestBackendFor`, below) is the coordinator's, never discovery's: each pass reads its
+    // panes' titles alone, as the 5 s title timer did before #5674.
+    titleHosts: () => terminals.instances().filter((host) => !terminalBackends.includes(host)),
+    onReconciled: (agents) => {
+      gridAssignments.observe(agents)
+      if (ptyDrain) {
+        void ptyDrain.step().catch((error) => {
+          console.error(`[terminal] ptyhost: drain failed: ${errorKind(error)}`)
+        })
+      }
+      // At most one idle, unwatched agent at a time moves off a drained host (lib/hostMove/mover.ts).
+      void hostMover?.step().catch((error) => {
+        console.error(`[terminal] move: the mover failed: ${errorKind(error)}`)
+      })
+    },
     onProbeStatus: (status) => {
       discoveryReady = status.ready
       discoveryError = status.error
     },
+    // A drain host is shut down after `EMPTY_PASSES` empty passes, and the host mover moves one agent a pass: while
+    // one is draining, passes keep the activity period's pace rather than the backstop's.
+    busy: () => (ptyDrain?.pending.length ?? 0) > 0,
   })
+  // A PTY host that died took its panes with it: the reconnected (new) host lists none of them, and a pass
+  // now marks their agents gone, which the resume path takes from there, rather than at the next tick.
+  // A drain host that exited took its panes too.
+  for (const backend of ptyHosts ? [ptyHosts.create, ...ptyHosts.drain] : []) {
+    backend.onHostReplaced = () => agentReconciler.nudge()
+    backend.onPaneEvent = () => agentReconciler.activity()
+  }
+  discoveryActivity = () => agentReconciler.activity()
 
   // Account HTTP and the persistent machine cache belong to the gateway. The core routes the request
   // and keeps only state reported by that service, so a backend outage cannot stall an agent's loop.
-  function proxyBackend(method: string, path: string, body?: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
+  function proxyBackend(method: string, path: string, body?: unknown): Promise<{ status: number; body: Record<string, unknown>; retryAfterMs?: number }> {
     return gatewayOps.backend(method, path, body)
   }
 
@@ -1807,6 +2271,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       // is exactly when the app asks — the answer it needs is the file's.
       signedIn: readAuthSession() !== null,
       version: VERSION,
+      node: nodeStatus(),
       localWs: {
         path: LOCAL_WS_PATH,
         protocolVersion: LOCAL_WS_PROTOCOL_VERSION,
@@ -1839,7 +2304,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       // handoff. Informational: nothing should build readiness on a field the server stops serving.
       restarting: updateHandoff.restarting(),
       discoveryReady,
-      discoveryError: discoveryError ?? (tmuxUnavailable ? `tmux unavailable: ${tmuxUnavailable}` : null),
+      // Discovery passes completed since start: what a test waits on to know a pass looked after its change.
+      discoveryPasses: agentReconciler.passes,
+      discoveryError: discoveryError ?? (terminalUnavailable ? `${terminalUnavailable.backend} unavailable: ${terminalUnavailable.reason}` : null),
       // Present only when start-up failed and this daemon is holding the machine open until a fix
       // arrives. Clients key on `discoveryReady`; this says WHY, in one word, for a person reading it.
       ...(daemonBoot.safeMode ? { safeMode: true } : {}),
@@ -1852,9 +2319,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
         watching: `${terminalConfig.backends.join(' + ')} terminals across all supported engines`,
         terminalBackends: terminalConfig.backends,
         terminalSelection: backendsExplicit ? 'configured' : 'auto',
-        terminalTargets: [
-          ...(tmuxBackend ? [{ backend: 'tmux', instance: 'default', state: 'configured' }] : []),
-        ],
+        terminalTargets: terminalBackends.map((target) => ({
+          backend: target.name, instance: target.instanceId.slice(target.name.length + 1), state: 'configured',
+        })),
         dormantAgents: registry.list().filter((session) => !session.active).length,
         dataDir: tildify(env.ADAPTER_DATA_DIR),
         port: daemonPort(),
@@ -1879,115 +2346,83 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     afterStop: attach.afterStop,
     resolve: (id) => registry.resolve(id),
     normalizers,
-    emit: (sessionId, events) => emitSessionEvents(sessionId, events),
+    others: otherStreams,
+    emit: (sessionId, events, opts) => emitSessionEvents(sessionId, events, opts),
     drain: (sessionId) => watcher.pollSession(sessionId),
-    onCursorTaskStart,
-    cursorTaskHooks,
-    cursorSubagents,
     announceTurnAborted,
-    armAgyIdleWatch,
-    clearAgyIdleWatch,
+    armWaitWatch,
+    clearWaitWatch,
     mirror,
-    dataDir: env.ADAPTER_DATA_DIR,
+    turnActivity,
+    tell: turnBeats.tell,
+    awaitDialog: (sessionId) => questionWatcher.awaitDialog(sessionId),
+    startHeartbeat,
   })
+  turnHooksRef = turnHooks
   // Which agent a hook belongs to, and what a SessionEnd means (core/engines/hooks.ts).
-  const engineHooks = createEngineHooks({ tmuxBackend, agentReconciler, registry, panePending: restorePanes.pending, syncSession })
+  const engineHooks = createEngineHooks({ get tmuxBackend() { return tmuxBackend }, ptyHostBackend, agentReconciler, registry, panePending: restorePanes.pending, syncSession })
   // What agents may do: the account's experiments, kept in this daemon's data folder for its launches
   // (lib/agentSettings.ts, core/experiments.ts). Started once bound, below.
   const agentSettings = createAgentSettingsSync({ dataDir: env.ADAPTER_DATA_DIR, backend: proxyBackend, session: readAuthSession,
     // Agent Messages is told when its switch changes, wherever it runs: off, it reads it again only when told or its
     // file changes (messages/service.ts).
     onNotice: (listener) => experimentHooks.onNotice(listener), messagesChanged: () => ports.messages?.settingsChanged() })
+  // Windows: the daemon's pipe takes only requests that prove this token (lib/windows/pipeAuth.ts). It is made on
+  // the first start and kept in the data folder, in the profile.
+  const pipeToken = process.platform === 'win32' ? ensureDaemonToken(env.ADAPTER_DATA_DIR) : null
+  const observedHook = createObservedHook({
+    // Monotonic: the rate limit measures intervals, which a wall clock set back would stretch.
+    now: () => performance.now(),
+    forward: (observed) => ports.devices?.observed(observed) ?? false,
+  })
+  // Asked only while a dial is watching: a call to a devices process that is not running would start it. Until then the
+  // poll is held here, and ended as a dial starts watching (`dialWatching` above).
+  const deviceHookCalls = createDeviceHookCalls({ ready: cableWatchingLocal, devices: () => ports.devices ?? undefined, newId: randomUUID })
   const { server: hookServer, port: hookPort, localSocket } = await startHookServer(daemonPort(), {
-    onAutonomousDeviceRequest: async (method, target, body) => {
-      // Until the pieces below are built; after, a piece that could not be is refused by the requests
-      // that need it, and the rest (list, status, revoke) answer from the pairings.
-      if (!devicePartsBuilt) return { status: 503, body: { error: { code: 'UNAVAILABLE', message: 'Autonomous device service is starting' } } }
-      // The Wi-Fi device's pairings and direct links are the gateway's (gateway/start.ts); its receipts its
-      // service's, with the dials (services/wifi.ts).
-      const viaGateway = async (request: Parameters<GatewayOps['wifi']>[0]): Promise<Record<string, unknown>> => {
-        const answer = await gatewayOps.wifi(request)
-        if ('refused' in answer) throw Object.assign(new Error(answer.refused.message), { code: answer.refused.code })
-        return answer.result
-      }
-      return autonomousDeviceLocalRequest({
-        discover: async () => { await wifiCore.serving(WIFI_START_MS); return viaGateway({ op: 'discover' }) },
-        pairStart: async ({ code, device }) => { await wifiCore.serving(WIFI_START_MS); return viaGateway({ op: 'pair', code, device }) },
-        pairStatus: () => viaGateway({ op: 'pairStatus' }),
-        list: () => viaGateway({ op: 'list' }),
-        status: async () => ({ transport: 'direct', connected: wifiCore.directSessions() > 0,
-          paired: ((await viaGateway({ op: 'list' })).devices as unknown[]).length, sessions: wifiCore.directSessions(), proto: 1 }),
-        revoke: ({ id }) => viaGateway({ op: 'revoke', id }),
-        receipt: async (target) => {
-          const answer = await (ports.wifi?.receipt(target.deviceId, target.idempotencyKey) ?? { unavailable: true as const })
-          if ('unavailable' in answer) throw Object.assign(new Error('The Wi-Fi device service is not running on this computer. See the daemon\'s log.'), { code: 'UNAVAILABLE' })
-          return { receipt: answer.receipt }
-        },
-      }, method, target, body)
-    },
+    // The routes services answer (core/api.ts `SERVICE_HTTP_ROUTES`): the Wi-Fi device's, its service's and the machine
+    // add-ons', and the account's and the keys', the gateway's (the desk, the usage reports, the Store's ratings and
+    // reviews, the phone's sign-in code, `harness pair`, `group`, `devices`, …).
+    onServiceRoute: (path, request, localOk, socket) => serviceRoutes.answer(path, request, localOk, socket),
     resolveHookAgent: engineHooks.resolveHookAgent,
+    hookViaSharedProcess: engineHooks.hookViaSharedProcess,
     hookAdmissionBlocked: id => launchCancelled(id),
     onAdmissionHeld: engineHooks.onAdmissionHeld,
     onAdmissionStop: attach.holdAdmissionStop,
     captureAdmissionStop: attach.captureAdmissionStop,
     onRegistered: handleRegistered,
-    onSessionEnd: engineHooks.onSessionEnd,
+    // A Claude Code AskUserQuestion's words, masked by its hook, for a dialog cut by its pane (#4874); they end with
+    // the session.
+    onHookQuestion: ({ sessionId, questions }) => questionWatcher.noteHookQuestions(sessionId, questions),
+    // The questions an agent queued in one call while its turn goes on, masked by its hook (#5520).
+    onQueuedQuestion: ({ sessionId, callId, questions }) => questionWatcher.noteQueuedQuestions(sessionId, callId, questions),
+    onSessionEnd: (sessionId, reason) => { questionWatcher.forgetHookQuestions(sessionId); engineHooks.onSessionEnd(sessionId, reason) },
     // What the engines' own hooks say about a turn (core/turns/turnHooks.ts).
     onTurnStart: turnHooks.onTurnStart,
     onToolStart: turnHooks.onToolStart,
     onTurnStop: turnHooks.onTurnStop,
+    onPersonWait: turnHooks.onWait,
+    onSubagent: turnHooks.onSubagent,
+    // A paneless agent's event goes on to the devices process and stays nowhere in the core; no devices, no forward.
+    onObserved: observedHook.onObserved,
+    onInbox: deviceHookCalls.onInbox,
     onPromptHook: turnHooks.onPromptHook,
     stopHookDelayMs: Number(harnessd.HARNESSD_TEST_STOP_HOOK_DELAY_MS) || 0,
-    // `harness pair`, `unpair`, `remote-password`, `link connect`, `group` and `devices`: the keys are the
-    // gateway's, and so are these answers (gateway/start.ts).
-    onPair: (code) => gatewayOps.pair(code),
-    onListPairs: () => gatewayOps.listPairs(),
-    onRevoke: (id) => gatewayOps.revoke(id),
-    onRevokeAll: () => gatewayOps.revokeAll(),
-    onSetRemotePassword: (password) => gatewayOps.setRemotePassword(password),
-    onClearRemotePassword: () => gatewayOps.clearRemotePassword(),
-    onRemotePasswordStatus: () => gatewayOps.remotePasswordStatus(),
-    onTrustLinkedPeer: (peer) => gatewayOps.trustLinkedPeer(peer),
-    onGroupList: () => gatewayOps.groupList(),
-    onGroupSync: () => gatewayOps.groupSync(),
-    onGroupRemove: (selector) => gatewayOps.groupRemove(selector),
-    onDevicesList: () => gatewayOps.devicesList(),
-    onDevicesRemove: (pub) => gatewayOps.devicesRemove(pub),
-    onDevicesHistory: () => gatewayOps.devicesHistory(),
-    onDevicesDismiss: (body) => gatewayOps.devicesDismiss(body),
-    onDevicesRebaseline: (confirm, head) => gatewayOps.devicesRebaseline(confirm, head),
     onStatus: async () => statusBody(await gatewayOps.status()),
     onMachinesList: () => gatewayOps.machines(true),
-    onMachineRename: (machineId, name) => proxyBackend('PATCH', `/api/machines/${encodeURIComponent(machineId)}`, { name }),
-    onMachineDelete: (machineId) => proxyBackend('DELETE', `/api/machines/${encodeURIComponent(machineId)}`),
-    onAuthMe: () => proxyBackend('GET', '/api/auth/me'),
-    onAuthHandoff: () => proxyBackend('POST', '/api/auth/handoff', {}),
+    ...daemonStopRoute({ askMaster: () => coreLink.stopAll(), stopHere: () => daemonBoot.stopHere('harness stop') }),
     // Signed out there is nothing shared WITH this computer and nobody to ask: a share is made on the
     // account. Answered as an empty list rather than proxied into the backend's 401, which is the one
     // status the desktop app reads as "your session ended" — and a guest has no session to end.
     onSharedHarnesses: () => readAuthSession()
       ? proxyBackend('GET', '/api/harness-shares')
       : Promise.resolve({ status: 200, body: { success: true, data: { machines: [] } } }),
-    // The account's desk — see backend routes/desk.ts. The window edits its tabs through the ops
-    // route and hears about everyone else's edits as `desk_changed` (backendSocket.ts).
-    onDeskRead: () => proxyBackend('GET', '/api/desk'),
-    onDeskOps: (body) => proxyBackend('POST', '/api/desk/ops', body),
-    // The account's tabs for Agent Messages (backend routes/agentMessages.ts). A tab's flag is an older window's only:
-    // the account's experiment decides, so its switch is passed on and wakes nothing.
-    onAgentMessagesRead: () => proxyBackend('GET', '/api/agent-messages'),
-    onAgentMessagesWrite: (tabId, body) => proxyBackend('PATCH', `/api/agent-messages/tabs/${tabId}`, body),
     onExperimentalRead: () => agentSettings.experimentalRead(),
     onExperimentalWrite: (body) => agentSettings.experimentalWrite(body),
     onAgentSettingsRead: () => agentSettings.settingsRead(),
     onAgentSettingsWrite: (body) => agentSettings.settingsWrite(body),
-    onProductFeedback: (body) => proxyBackend('POST', '/api/product-usage/feedback', body),
-    onSignInAnswer: (action, body) => proxyBackend('POST', `/api/auth/qr/${action}`, body),
-    onProductUsageReport: (body) => proxyBackend('POST', '/api/product-usage/report', body),
-    onProductUsageRead: () => proxyBackend('GET', '/api/product-usage/settings'),
-    onProductUsageWrite: (body) => proxyBackend('POST', '/api/product-usage/settings', body),
-    onStore: (method, path, body) => proxyBackend(method, path, body),
-  }, { socketPath: localSocketPath(env.ADAPTER_DATA_DIR, env.PORT), allowPortFallback: true })
-  try { saveDaemonPort(env.ADAPTER_DATA_DIR, env.PORT, hookPort) } catch (error) {
+  }, { socketPath: localSocketListenPath(env.ADAPTER_DATA_DIR, env.PORT), pipeToken, allowPortFallback: true })
+  // On Windows the record also names the pipe and this core's pid: both are new on each start, so clients read them here.
+  try { writeDaemonRecord(env.ADAPTER_DATA_DIR, env.PORT, hookPort, pipeToken && localSocket ? { pipe: localSocket.path, pid: process.pid } : undefined) } catch (error) {
     await localSocket?.close()
     hookServer.close()
     throw error
@@ -2003,6 +2438,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   if (coreLink.supervised) {
     coreLink.bound(hookPort)
     coreLink.startHeartbeat()
+    // Saved bindings will need their reader after terminal reconciliation. Start its process alongside that work;
+    // no transcript is read until the binding is confirmed and attached. Empty, inline and old-master cores ask for none.
+    if (othersLive && registry.list().some(session => session.sessionId && session.boundAt && isOtherEngine(session.engine))) coreLink.want(OTHER_ENGINES_SERVICE)
     // The experiments with saved state are on: their processes are asked for now, the master heeding a bound core
     // alone (core/experiments.ts). The others wait for their first request. Agent Messages is asked for too, which
     // starts a process only under a master from before it joined the edge host (core/messagesLink.ts).
@@ -2011,8 +2449,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     devicesWake.start(outOfProcess)
     wakeModels({ outOfProcess, dataDir: env.ADAPTER_DATA_DIR, runtimeDir: env.ADAPTER_RUNTIME_DIR, want: (service) => coreLink.want(service) })
     wakeViewers({ wake: viewersWake, agents: () => registry.list(), dataDir: env.ADAPTER_DATA_DIR })
+    wakeAgentBrowser({ outOfProcess, dataDir: env.ADAPTER_DATA_DIR, want: (service) => coreLink.want(service) })
   } else {
-    try { writeFileSync(PID_FILE, String(process.pid) + '\n') } catch { /* best effort */ }
+    try { writePidFile(process.pid) } catch { /* best effort */ }
   }
   // The account's agent experiments, read now and as they change, once the experiments above may be asked for.
   agentSettings.start()
@@ -2021,6 +2460,10 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   daemonBoot.hookServer = hookServer
   daemonBoot.localSocket = localSocket
   console.log(`[cli] daemon pid ${process.pid} · v${VERSION}${process.env.ADAPTER_UPDATED_TO ? ' · updated' : ''} · listening on 127.0.0.1:${hookPort}`)
+  // On the minimum Node, why an update once held this core back no longer applies (lib/nodeMigration.ts). The installed
+  // copy only: a checkout's core never changes the real installation. The launcher and the service definition follow
+  // the Node this core runs on once it is up, which its master does (masterProcess.ts `coreUp`).
+  if (isInstalledCopy(SCRIPT_PATH, env.ADAPTER_CLI_DIR)) settleNodeMigration(env.ADAPTER_CLI_DIR)
   // The device key log records which sign-in this machine is under: a session from before sign-in epochs
   // gets one first, adopted so it never starts the log over, and the gateway registers with it then.
   if (session?.machineId) void ensureSignInEpoch().catch(() => null).then(() => gatewayOps.account(account()))
@@ -2033,6 +2476,10 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const unrouted = (reason: string): RouteAnswer => ({ agentId: '', machineId: '', name: '', confidence: 0, reason, candidates: [], weighed: 0, machines: 0, via: '' })
   const DEVICES_OFF = 'the devices service is unavailable'
 
+  // ⌘K from the owner's app away from this desk (lib/ownerCommands.ts): the fleet's, beside the dial in the devices, sent
+  // through its router and NOT straight into backend.onMessage, which would look for a remote agent in this registry.
+  backend.ownerCommands.onRouteTask = async (text) => ports.devices ? ports.devices.routeTask(text) : unrouted(DEVICES_OFF)
+  backend.ownerCommands.onRouteSend = async (agentId, text) => ports.devices ? ports.devices.routeSend(agentId, text) : { ok: false, machine: '', reason: DEVICES_OFF }
   const localWsServer = attachLocalWsServer(hookServer, {
     localSocketServer: localSocket?.server ?? null,
     // Over TCP the window, the CLI or a tool shows this user's 0600 credential (lib/localCredential.ts).
@@ -2100,10 +2547,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       openPaneAgents = next
       if (changed) console.log(`[cable] window tiles: ${next.size ? [...next].map(sid).join(' ') : '(none)'}`)
     },
-    // ⌘K in the window: a typed task, and which agent it belongs to, on any of the owner's machines. The
-    // fleet's to answer, beside the dial in the devices (services/fleet.ts routeTask), so it answers with
-    // the dial absent or off.
-    onRouteTask: backend.ownerCommands.onRouteTask = async (text) => ports.devices ? ports.devices.routeTask(text) : unrouted(DEVICES_OFF),
+    // A window's frames a service answers (core/api.ts `SERVICE_WS_FRAMES`): ⌘K's pick and its send, the fleet's beside the
+    // dial in the devices (services/fleet.ts), and its answer to a spoken task.
+    serviceFrames: serviceRoutes.frames,
     // A window that connects after the dial did has missed the `dial_status` that announced it: the last one
     // the devices sent, kept here.
     dialStatus: () => lastDialStatus,
@@ -2116,13 +2562,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
      * holds, and that reaches the window as an ordinary `dial_status`.
      */
     onDialSettings: (id, patch) => ports.devices?.settings(id, patch),
-    openQuestions: () => [...openQuestions.values()],
-    // Committed. Sent through the fleet's router — the dial's own dispatch — and NOT straight into
-    // backend.onMessage: that resolves the id against THIS computer's registry, so a remote agent would land
-    // as "This harness is no longer available", an error about an agent alive on another machine.
-    onRouteSend: backend.ownerCommands.onRouteSend = async (agentId, text) =>
-      ports.devices ? ports.devices.routeSend(agentId, text) : { ok: false, machine: '', reason: DEVICES_OFF },
-    onVoiceRouteReply: (voiceId, reply) => ports.devices?.voiceReply(voiceId, reply),
+    openQuestions: () => asking.openQuestionFrames(),
     machineId: backend.machineId,
     backend,
     relayPool: gateway.windowRelay,
@@ -2146,8 +2586,11 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     runtimeProfiles,
     normalizers,
     announceTurnAborted,
-    emit: (sessionId, events, opts) => emitSessionEvents(sessionId, events, opts),
+    emit: turnHooks.transcript,
     attachSession: (session, reset) => attachSession(session, reset),
+    setIdentityHold: registry.setIdentityHold.bind(registry),
+    announceSession,
+    stopping: (session) => stoppingReaderSession(session),
   })
   ingest.wireWatcher(watcher)
   // Nothing re-attaches the registry's agents here. Every one of them is dormant from the moment the
@@ -2189,7 +2632,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const dshLaunch = dshThrough({ store: () => ports.store ?? STORE_OFF,
     nameOf: id => installedDsh(id)?.manifest.name, account: () => ({ privateGrid: backend.gridName() }) })
   const prepareNativeLaunch = createNativeLaunchPreparer({
-    installations: createNativeInstallations({ directory: join(env.ADAPTER_DATA_DIR, 'native-installations') }),
+    installations: (process.platform === 'win32' ? createWindowsInstallations : createNativeInstallations)({ directory: join(env.ADAPTER_DATA_DIR, 'native-installations') }),
     inspect: (engine, source) => inspectNativeLaunch(engine, source, {
       confirmHome: (engine, home) => { confirmHomes({ [sessionStoreContracts[engine].sessions.moved.variable]: home }) },
     }),
@@ -2203,7 +2646,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     prepareNative: (native, current, environment, clear) => native.prepareHooks(env.DISABLE_HOOK_INSTALL ? 0 : hookPort, current, environment, clear),
     gridLaunch,
     writeGridConfigDir,
-    tmuxSupportsSessionEnv,
+    // No backend to make the pane on is not this check's to say: the launch answers the configured backend's code.
+    capabilities: () => createBackend?.capabilities() ?? Promise.resolve({ sessionEnv: true }),
     installCodexHooks: (codexHome) => env.DISABLE_HOOK_INSTALL ? true : engineHookFacets.codex.installIn(hookPort, codexHome),
     dshLaunch: dshLaunch.relaunch,
   }
@@ -2215,12 +2659,17 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     prepareApiTools,
     launchOverridesDeps,
     setGridLaunch: (agentId, launch) => registry.setGridLaunch(agentId, launch),
-    setTail: (sessionId, offset) => watcher.setTail(sessionId, offset),
+    prepareResume: resumeRepairs.prepare,
+    readRunning: (engine, ask) => restartReads.read(engine, RESTART_READ, waitMs => ({ ...ask, waitMs }), answer => restartAnswer(engine, answer)),
+    runningHosted: isolatedLive,
   })
   const relaunchOverrides = launchHelpers.relaunchOverrides
   const refreshGridWebSearch = launchHelpers.refreshGridWebSearch
   const downgradedPermission = launchHelpers.downgradedPermission
   const prepareSessionResume = launchHelpers.prepareSessionResume
+
+  // The start's one look at every saved folder's root (Windows), begun first so the repair's own asks join its calls.
+  const warmed = folders.warm(restoredFolders(registry.list()))
 
   // Rows that drifted out of their project folder while `register` still took the hook's cwd on
   // every prompt are put back BEFORE anything relaunches them: restore below `cd`s into `entry.cwd`,
@@ -2231,8 +2680,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     const repaired = await repairProjectCwds({ registry, stoppedAgents, log: (message) => console.log(message) })
     if (repaired.registry || repaired.archived) console.log(`[repair] cwd · ${repaired.registry} live · ${repaired.archived} saved`)
   } catch (error) {
-    console.warn(`[repair] cwd repair skipped · ${error instanceof Error ? error.message : error}`)
+    console.warn(`[repair] cwd repair skipped · ${errorKind(error)}`)
   }
+  await warmed
   watcher.start()
   await cursorDiscovery.start()
   // What a restored agent's engine writes from here on is live: the first attach of each folds its
@@ -2250,16 +2700,80 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // continues in the background, the same way `agent_create` does it.
   for (const entry of registry.list()) {
     const saved = isTerminalEngine(entry.engine) ? stoppedAgents.get(entry.agentId) : null
-    if (saved && !isTerminalEngine(saved.engine)) retainExitedSession(entry, true)
+    if (saved && !isTerminalEngine(saved.engine)) await retainExitedSession(entry, true)
+  }
+  // What restore asks of the terminals, each pane of its own backend, and the launch it builds (both shared with a move
+  // to another pty host, core/agents/hostMove.ts). Every pane question asked of the pane's own backend, as every other
+  // pane read is.
+  const restoreOn = restoreTerminals({
+    backendFor: (runtime) => terminals.backendFor(runtime),
+    newPanesOn: (backend) => isDrainBackend(backend) ? createBackend : null,
+    listTmuxPanes: () => listTmuxPanes(),
+    cwd: accountHome(),
+    label: (engine) => buildHarnessSessionLabel(engine),
+  })
+  // The receipts of creates asked with a creationId: the launches write them, a restore reads a held first launch's
+  // task from them, a purge scrubs a deleted harness's request.
+  const receipts = new AgentCreationReceipts(join(env.ADAPTER_DATA_DIR, 'agent-creations'))
+  const restoreLaunch = createRestoreLaunch({
+    checkFolder, relaunchOverrides, prepareSessionResume, refreshGridWebSearch, receipts, askRunning: launchHelpers.askRunning,
+    downgradedPermission: (entry, native) => downgradedPermission(entry, entry.bypassPermission === true, 'restore', native),
+    launch: (entry, opts, overrides, permission) => {
+      const { env: launchEnv, extraArgs, ownerArgs, clearEnv } = overrides
+      const firstPrompt = entry.externalResume?.continue && entry.externalResume.signal === 'sent' && !entry.externalResume.dispatched && supportsFirstPrompt(entry.engine) ? 'continue' : undefined
+      // An engine that takes it typed gets it on its row with the dispatch instead (lib/restoreAgents.ts).
+      const firstTask = typedFirstPrompt(entry.engine, firstPrompt)
+      const argv = buildEngineLaunchArgv(entry.engine, {
+        ...opts,
+        ...(overrides.native ? { native: overrides.native } : {}),
+        ...(firstPrompt ? { firstPrompt } : {}),
+        bypassPermission: permission.bypassPermission === true,
+        ...(permission.permissionMode ? { permissionMode: permission.permissionMode } : {}),
+        installIfMissing: enginePathOverride(entry.engine) ? undefined : engineInstallRecipe(entry.engine),
+        ...(entry.cwd ? { cwd: entry.cwd } : {}),
+        ...(extraArgs.length ? { extraArgs } : {}),
+        // The owner's own launch words, last on the command line (engineLaunch.ts `ownerArgs`).
+        ...(ownerArgs?.length ? { ownerArgs } : {}),
+        ...(clearEnv.length ? { clearEnv } : {}),
+        ...(launchEnv.HARNESS_DSH ? { harnessNode: true } : {}),
+      })
+      // Windows: the variables the argv's `/usr/bin/env` prefix carries elsewhere, last (engineLaunchEnv).
+      const paneEnv = { ...launchEnv, ...engineLaunchEnv(entry.engine, overrides.native) }
+      return { argv, ...(overrides.native ? { nativeToken: overrides.native.token, current: overrides.native.current } : {}), ...(Object.keys(paneEnv).length ? { env: paneEnv } : {}),
+        ...(firstTask ? { firstTask } : {}),
+        // Windows: the workspace to start in and the shell the pane becomes after the engine (lib/windows/engineStart.ts).
+        paneLaunch: windowsPaneLaunch(entry.engine, { cwd: entry.cwd, clearEnv, native: overrides.native, held: isWindowsHeldPane(argv) }) }
+    },
+  })
+  // A move a dead daemon left before its switch left a pane marked as that move's, which no row names: closed now,
+  // before restore relaunches the row's own engine and discovery could mint that pane an agent beside it. One whose
+  // close is not confirmed may still run an engine on the conversation: its agent is held this start (not restored,
+  // not discovered, not moved), and so is the pane's route, until the next start closes it.
+  if (ptyHosts) {
+    const swept = await removeOrphanMovePanes(terminalBackends.filter((backend) => backend.name === 'ptyhost'), registry.list())
+      .catch((error) => {
+        console.warn(`[terminal] move: could not look for panes a stopped move left: ${errorKind(error)}`)
+        return { removed: 0, unconfirmed: [] as string[], keptPanes: [] }
+      })
+    if (swept.removed) console.log(`[terminal] move: closed ${swept.removed} pane(s) a stopped move left`)
+    for (const pane of swept.keptPanes) agentReconciler.holdRoute(terminalRouteKey(pane), null)
+    for (const agentId of swept.unconfirmed) {
+      moveHeld.add(agentId)
+      const conversation = registry.byAgent(agentId)?.sessionId ?? stoppedAgents.get(agentId)?.sessionId
+      if (conversation) moveHeldConversations.set(conversation, agentId)
+      for (const runtime of registry.byAgent(agentId)?.runtimes ?? []) agentReconciler.holdRoute(terminalRouteKey(runtime), null)
+      console.warn(moveHeldLine(agentId))
+    }
   }
   // Later passes over held agents (core/agents/heldLaunches.ts) wait for this one.
   await heldLaunches.boot(async (current) => {
-  if (tmuxBackend) {
+  // Restore runs where a backend can rebuild and relaunch a pane in place (tmux, the pty host): each row on the
+  // backend its pane is on (lib/restoreTerminals.ts).
+  if (terminalBackends.some(canRestart)) {
    // Best effort, like the cwd repair above it: panes that cannot be rebuilt cost this boot its
    // tiles, not the daemon. `restoreDegraded` then stops discovery retiring the rows whose panes
    // restore never got to, so the next daemon can put them back.
    try {
-    const backend = tmuxBackend
     const restoreDeps: RestoreAgentsDeps = {
       cancelled: (agentId) => !current() || restoreCancelled(agentId),
       revision: (agentId) => restoreRevision(agentId),
@@ -2274,53 +2788,16 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       // A new tmux server hands out `%N` from zero again, so a stale id can name someone's shell;
       // and a pane that outlived the daemon in a session discovery no longer lists still has its
       // engine, which a second pane resuming the same session would collide with.
-      survey: () => tmuxSurvey(() => listTmuxPanes(), lookupPaneEngineProcess),
-      waitingPane: (runtime, token) => backend.isHeld(runtime, token),
-      liveProcess: (entry, runtime) => tmuxSurvey(() => listTmuxPanes(), lookupPaneEngineProcess).liveProcess(entry, runtime),
-      buildLaunch: createRestoreLaunch({
-        workspaceMissing, relaunchOverrides, prepareSessionResume, refreshGridWebSearch,
-        downgradedPermission: (entry, native) => downgradedPermission(entry, entry.bypassPermission === true, 'restore', native),
-        launch: (entry, opts, overrides, permission) => {
-          const { env: launchEnv, extraArgs, clearEnv } = overrides
-          const argv = buildEngineLaunchArgv(entry.engine, {
-            ...opts,
-            ...(overrides.native ? { native: overrides.native } : {}),
-            ...(entry.externalResume?.continue && entry.externalResume.signal === 'sent' && !entry.externalResume.dispatched && supportsFirstPrompt(entry.engine) ? { firstPrompt: 'continue' } : {}),
-            bypassPermission: permission.bypassPermission === true,
-            ...(permission.permissionMode ? { permissionMode: permission.permissionMode } : {}),
-            installIfMissing: enginePathOverride(entry.engine) ? undefined : engineInstallRecipe(entry.engine),
-            ...(entry.cwd ? { cwd: entry.cwd } : {}),
-            ...(extraArgs.length ? { extraArgs } : {}),
-            ...(clearEnv.length ? { clearEnv } : {}),
-            ...(launchEnv.HARNESS_DSH ? { harnessNode: true } : {}),
-          })
-          return { argv, ...(overrides.native ? { nativeToken: overrides.native.token, current: overrides.native.current } : {}), ...(Object.keys(launchEnv).length ? { env: launchEnv } : {}) }
-        },
-      }),
-      createPane: async (entry, launch, control) => {
-        const created = await backend.create({
-          cwd: homedir(),
-          label: buildHarnessSessionLabel(entry.engine),
-          command: launch.argv,
-          ...control,
-          ...(launch.env ? { env: launch.env } : {}),
-        })
-        return created.state === 'succeeded'
-          ? { ok: true, runtime: created.runtime }
-          : { ok: false, reason: created.reason }
-      },
-      respawn: async (runtime, launch, control) => {
-        const result = await backend.respawn(runtime, {
-          command: launch.argv,
-          ...control,
-          cwd: homedir(),
-          ...(launch.env ? { env: launch.env } : {}),
-        })
-        return result.state === 'succeeded' ? { ok: true } : { ok: false, reason: result.reason }
-      },
-      probeProcess: (runtime, engine) => resolvePaneEngineProcess(runtime.paneId, engine),
-      paneState: (runtime) => tmuxPaneState(runtime.paneId),
-      clearRemainOnExit: (runtime) => clearPaneRemainOnExit(runtime.paneId),
+      survey: restoreOn.survey,
+      restorable: restoreOn.restorable,
+      waitingPane: restoreOn.waitingPane,
+      liveProcess: restoreOn.liveProcess,
+      buildLaunch: restoreLaunch,
+      createPane: restoreOn.createPane,
+      respawn: restoreOn.respawn,
+      probeProcess: restoreOn.probeProcess,
+      paneState: restoreOn.paneState,
+      clearRemainOnExit: restoreOn.clearRemainOnExit,
       holdRoute: (key, ms) => agentReconciler.holdRoute(key, ms),
       releaseRoute: (key) => agentReconciler.releaseRoute(key),
       triggerHint: async (runtime, engine) => { await agentReconciler.triggerHint(runtime, engine) },
@@ -2328,7 +2805,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       // A grid's or a saved API's launch asks models: not before the core is ready (core/agents/heldLaunches.ts).
       needs: (entry) => [...(externalResumePending(entry.externalResume) ? ['search'] : []), ...(entry.gridLaunch ? ['models'] : []), ...(entry.dsh ? ['store'] : []), ...(!isTerminalEngine(entry.engine) ? ['native'] : [])],
       waitingLaunch: (entry, held) => ({ argv: heldPaneArgv(held.detail, entry.externalResume?.token ?? held.nativeToken) }),
-      killPane: async (runtime) => { await backend.kill(runtime) },
+      killPane: restoreOn.killPane,
+      startAgain: (agentId) => heldLaunches.startAgain(agentId),
     }
     // Later passes launch the held agents, into the panes they wait in, outside this pass's transaction.
     restoreOnly = (only, current) => restoreAgents({ ...restoreDeps, only, cancelled: id => !current() || restoreCancelled(id) })
@@ -2342,47 +2820,46 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     }
    } catch (error) {
     restoreFailed = true
-    console.warn(`[restore] skipped · ${error instanceof Error ? error.message : error}`
+    console.warn(`[restore] skipped · ${errorKind(error)}`
       + ' · agents keep their rows and come back on the next start')
    }
   }
   })
-  // Every DSH agent the registry kept gets its viewer and verdict watch back — restored or not, an
-  // agent whose pane is still up is still that harness.
-  for (const session of registry.list()) if (session.dsh) attachDsh(session)
+  // The ready pass and every later one ask a root the start's look got no answer from again.
+  folders.endWarm()
+  // Every agent the registry kept is looked at once more, restored or not: an agent whose pane is still up is still
+  // that agent, and a DSH agent gets its viewer and verdict watch back, an agent whose Browser is on its browser.
+  for (const session of registry.list()) agentHere(session)
   await agentReconciler.start(env.TERMINAL_RECONCILE_INTERVAL_MS ?? env.TMUX_REAP_INTERVAL_MS)
-  // A file lock and a JSON parse, neither of which is worth the daemon: an unreadable queue means no
-  // pending Cursor tasks this boot, not no daemon.
-  const pendingCursorTasks = await loadPendingCursorTasks(env.ADAPTER_DATA_DIR).catch((error) => {
-    console.warn(`[cursor] pending tasks skipped · ${error instanceof Error ? error.message : error}`)
-    return []
-  })
-  for (const task of pendingCursorTasks) {
-    onCursorTaskStart(task.sessionId, task.toolUseId, task.input)
-  }
 
   // Reconciliation is deliberately full: drain every transcript to EOF, inspect each live pane, then
-  // publish every session even when Model/Effort did not change. Reconnect runs the same path, while
-  // JSONL watcher events still provide immediate local-to-web updates between these safety passes.
+  // publish each session whose frame that changed (lib/sessionSync.ts `reconcilePass`). Reconnect runs the
+  // same path and publishes every session, while JSONL watcher events still provide immediate
+  // local-to-web updates between these safety passes.
   let reconcileInFlight: Promise<void> | null = null
   let reconcileNeedsDeviceAnnouncement = false
   fullReconcile = (announceDevice = false): Promise<void> => {
     reconcileNeedsDeviceAnnouncement ||= announceDevice
     if (reconcileInFlight) return reconcileInFlight
-    reconcileInFlight = (async () => {
-      await runtimeProfiles.withoutChangeEvents(async () => {
-        await Promise.all(registry.advertised().map((session) => runtimeProfiles.ingestConfig(session, true)))
-        await watcher.pollAll()
-        await Promise.all(registry.advertised().map(session => runtimeProfiles.capturePane(session, captureTerminal, 120, true)))
-      })
-      await syncTerminalTitles()
-      const includeDevice = reconcileNeedsDeviceAnnouncement
-      reconcileNeedsDeviceAnnouncement = false
-      for (const session of registry.advertised()) {
-        if (includeDevice) announceSession(session)
-        else syncSession(session)
-      }
-    })().finally(() => { reconcileInFlight = null })
+    reconcileInFlight = reconcilePass({
+      sessions: () => registry.advertised(),
+      project: projectSession,
+      read: async () => {
+        await runtimeProfiles.withoutChangeEvents(async () => {
+          await Promise.all(registry.advertised().map((session) => runtimeProfiles.ingestConfig(session, true)))
+          await watcher.pollAll()
+          await Promise.all(registry.advertised().map(session => runtimeProfiles.capturePane(session, captureTerminal, 120, true)))
+        })
+      },
+      look: () => agentReconciler.nudge(),
+      announceAll: () => {
+        const all = reconcileNeedsDeviceAnnouncement
+        reconcileNeedsDeviceAnnouncement = false
+        return all
+      },
+      announce: (session) => announceSession(session),
+      sync: (session) => { void syncSession(session) },
+    }).finally(() => { reconcileInFlight = null })
     return reconcileInFlight
   }
   // Command Code keeps its reasoning level in a config FILE — nothing in the transcript, the pane or the
@@ -2413,6 +2890,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // opencode and its fork kilo belong here for the same stated reason and were simply missing: neither
   // writes its model anywhere but the composer footer, so between reconciles their chips said nothing
   // at all rather than going stale.
+  // Not openclaw: its bind pass reads its pane already, and hands that capture to the profile (core/agents/bind.ts).
   const PANE_POLLED_ENGINES = new Set(['devin', 'cursor', 'grok', 'agy', 'opencode', 'kilo'])
   const PANE_POLL_MS = 15_000
   setInterval(() => {
@@ -2425,18 +2903,15 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const RUNTIME_RECONCILE_MS = 5 * 60_000
   const runtimeReconcileTimer = setInterval(() => {
     void fullReconcile().catch((err) => {
-      console.error('[runtime-profile] periodic reconcile failed:', err instanceof Error ? err.message : err)
+      console.error(`[runtime-profile] periodic reconcile failed: ${errorKind(err)}`)
     })
   }, RUNTIME_RECONCILE_MS)
-  const PANE_TITLE_SYNC_MS = 5_000
-  const paneTitleSyncTimer = setInterval(() => {
-    void syncTerminalTitles().catch((err) => {
-      console.error('[terminal-title] sync failed:', err instanceof Error ? err.message : err)
-    })
-  }, PANE_TITLE_SYNC_MS)
 
   // A device joined mid-turn (count rise or join generation; no adapter heartbeat) → replay live state.
   backend.onCommanderJoin = () => { mirror.replayAll(); questionWatcher.reset() } // re-announce an open question
+  // A window on this computer is a client the watcher reads for (hasLocalClient): the first to attach has what no
+  // client was there to be told read again (core/questions.ts windowAttached).
+  backend.onLocalClient = (_connId, attached) => { if (attached) asking.windowAttached(backend.localClientIds().length) }
   backend.onCommanderPresenceChanged = (connected) => {
     // Warm the voice-router worker while a device is connected (services/devices.ts).
     ports.devices?.commanders(connected)
@@ -2447,7 +2922,6 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     beforeCancel: attach.beforeCancel,
     resolve: (id) => registry.resolve(id),
     normalizers,
-    cursorSubagents,
     input,
     device: () => wifiCore.feed,
     stopHeartbeat,
@@ -2455,9 +2929,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     mirror,
     turnActivity,
     turnStartedAt,
-    agentIdFor,
-    clients: backend,
+    tell: turnBeats.tell,
   })
+  cancelLate = cancelAgent
   backend.onCancel = id => { void cancelAgent(id) }
   backend.cancelProvider = createCancelRequest((id) => { void cancelAgent(id) })
 
@@ -2473,24 +2947,30 @@ async function runForeground(session: AuthSession | null): Promise<void> {
 
   // Watching a pane create or fork just opened until its engine is up, or why not (core/agents/newPane.ts).
   const watchNewPane = createPaneWatcher({
-    waitingPane: (runtime, token) => tmuxBackend?.isHeld(runtime, token) ?? Promise.resolve('unknown'),
     registry,
+    revision: restoreRevision, cancelled: launchCancelled,
     announceSession,
     triggerHint: async (runtime, engine) => { await agentReconciler.triggerHint(runtime, engine) },
     captureTerminal,
     retainExitedSession,
+    terminals,
+    holdRoute: (key) => agentReconciler.holdRoute(key, null),
+    startAgain: (agentId) => heldLaunches.startAgain(agentId),
   })
 
   // Opening a conversation Harness did not start, and taking it over from a terminal (core/agents/adopt.ts).
   externalResumes = createExternalResumes({
-    registry, tmux: tmuxBackend, stopped: () => stoppedAgents.list(), cancelled: id => restoreCancelled(id),
+    // Its waiting pane opens where new panes are made, and is asked about and closed by the backend it is on.
+    registry, backend: createBackend, noBackendCode: createUnavailable, backendFor: (runtime) => terminals.backendFor(runtime),
+    stopped: () => stoppedAgents.list(), cancelled: id => restoreCancelled(id),
     generation: () => searchGeneration,
-    waiting: row => tmuxBackend?.isHeld({ backend: 'tmux', paneId: row.tmuxPane }, row.externalResume!.token).then(value => value === true) ?? Promise.resolve(false),
+    waiting: row => heldIn(row, row.externalResume!.token, (runtime) => terminals.backendFor(runtime)).then(value => value === true),
     inspect: request => ports.search?.inspect(request) ?? Promise.resolve(externalUnavailable()),
     preflight: createExternalPreflight({ blocksFolder: cwd => backend.purgeAgentService?.blocksFolder(cwd),
       native: prepareNativeLaunch, hookPort, hooksDisabled: env.DISABLE_HOOK_INSTALL, installOpencodePlugin: installOpencodePluginBeforeSpawn }),
     announce: announceSession, launch: () => { void heldLaunches.restoreHeld('search') },
     forget: id => forgetSession(id, { force: true }),
+    heldConversation: (sessionId) => moveHeldConversations.get(sessionId) ?? null,
   })
 
   // Creating an agent (core/agents/create.ts).
@@ -2498,12 +2978,14 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     publishConfig: publishGridConfigDir,
     native: prepareNativeLaunch,
     dshLaunch,
-    tmuxBackend,
+    createBackend,
+    recoverBackend,
+    noBackendCode: createUnavailable,
     registry,
     externalResume: externalResumes.create,
     watchNewPane,
     announceSession,
-    attachDsh,
+    attach: agentHere,
     prepareApiTools,
     hookPort,
     hooksDisabled: env.DISABLE_HOOK_INSTALL,
@@ -2518,6 +3000,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     },
     // The backend's word, else what the models service works out (services/models.ts).
     privateGridName: async () => backend.gridName() ?? await (ports.models ?? MODELS_OFF).privateGridName(),
+    syncProfileHome: (engine, folder) => (ports.connectors ?? CONNECTORS_OFF).syncProfileHome(engine, folder),
   })
   backend.onCreateAgent = creator
 
@@ -2527,13 +3010,14 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     prepareNative: launchOverridesDeps.prepareNative,
     authority: launchAuthority,
     dshLaunch,
-    tmuxBackend,
+    createBackend,
+    noBackendCode: createUnavailable,
     registry,
     mirror,
     pendingForkInherit,
     watchNewPane,
     announceSession,
-    attachDsh,
+    attach: agentHere,
     prepareApiTools,
     relaunchOverrides,
     gridName: () => backend.gridName(),
@@ -2543,22 +3027,26 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   const paneSwap = createPaneSwap({
     restartJobs,
     byAgent: (agentId) => registry.byAgent(agentId),
-    tmuxBackend,
     prepareSessionResume,
+    stopBackgroundJob: backgroundJobs.stop,
     keepAbandonedConversation,
     stopNative: (session, current) => nativeControls.stop(session, current),
+    relaunchMarks,
+    askRunning: launchHelpers.askRunning,
   })
   // A message sent while an engine is being replaced waits for the new one instead of being refused.
-  terminals.whileChanging((agentId) => restorePanes.busy(agentId) || restartJobs.busy(agentId))
+  terminals.whileChanging(runtimeChanging)
   const sameRestartTarget = paneSwap.sameRestartTarget
   const paneSwapDeps = paneSwap.paneSwapDeps
   const liveBypassPermission = paneSwap.liveBypassPermission
 
   // Moving a running agent onto a grid, or back to its own login (core/agents/retarget.ts).
   backend.onRetargetAgent = createAgentRetargeter({
+    noBackendCode: createUnavailable,
     sessionTurnOpen,
-    purgeBusy: (agentId) => restorePanes.busy(agentId) || backend.purgeAgentService?.busy(agentId),
-    tmuxBackend,
+    // A retarget swaps the engine too: not of an agent a stopped move may still run beside (`moveHeld`).
+    purgeBusy: (agentId) => restorePanes.busy(agentId) || backend.purgeAgentService?.busy(agentId) || moveHeld.has(registry.resolve(agentId)?.agentId ?? agentId),
+    terminals,
     registry,
     runtimeProfiles,
     launchOverridesDeps,
@@ -2572,6 +3060,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     refreshGridAssignment: gridAssignments.refresh,
     announceSession,
     opencodeDb: OPENCODE_DB,
+    moveConversation: providerMoves.move,
   })
 
   // Stopping, purging and resuming an agent (core/agents/lifecycle.ts).
@@ -2581,38 +3070,60 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     registry,
     stoppedAgents,
     restartJobs,
-    tmuxBackend,
+    // A resumed harness opens where new panes are made; every pane is stopped and asked about on its own backend.
+    createBackend,
+    noBackendCode: createUnavailable,
+    backendFor: (runtime) => terminals.backendFor(runtime),
     agentReconciler,
     forgetSession,
     markDeleted,
     clearDeleted,
     stopNative: (session, current, confirmUnused) => nativeControls.stop(session, current, confirmUnused),
+    // The close's own test, from the reading's flag: a delete reads an unused chat at any screen drawn before a
+    // conversation as having none, as it read one at the trust question, with no dialog kind named here (#5640).
+    atFolderTrust: (session) => showsBeforeConversation(screens.read, captureTerminal, session),
+    atEmptyComposer: async (session) => {
+      const reading = await screens.read(session, await captureTerminal(session.agentId, 80))
+      return !!reading && !reading.busy && !reading.question && reading.messageHold === null && reading.teamHold === null
+    },
     sessionCheckpoints,
     mirror,
-    sessionSearch,
+    // A purge erases the harness's told lines, which the agent cleanup does (services/agentCleanup.ts), and the requests
+    // that made it; either failing refuses the purge.
+    forgetTold: async (agentId) => await ports.agentCleanup?.forgetTold(agentId) ?? false,
+    scrubCreated: (agentId) => receipts.scrubCreated(agentId),
+    workspaces: () => ports.workspaces,
     send: (frame) => backend.send(frame),
     pinnedControls,
     retainExitedSession,
     announceSession,
-    relaunchOverrides,
+    relaunchOverrides: launchHelpers.relaunchStopped,
     prepareSessionResume,
+    stopBackgroundJob: backgroundJobs.stop,
     refreshGridWebSearch,
-    attachDsh,
+    attach: agentHere,
     attachSession: (session) => attachSession(session),
     relaunchMarks,
-    // A harness closed or stopped: the harnesses it started close with it (services/agentCleanup.ts).
-    stopped: (agentId) => ports.agentCleanup?.closed(agentId),
+    // A harness closed or stopped: the harnesses it started close with it (services/agentCleanup.ts). Its browser stops,
+    // its login kept, through `agentEnded`, which the stop's forget reaches.
+    stopped: (agentId) => agentLife.stopped(agentId),
+    // Purged: its conversations leave search, and its browser and its login go too.
+    purged: (agentId, sessionIds) => agentLife.purged(agentId, sessionIds),
+    moveHeld: (agentId) => moveHeld.has(agentId),
   })
   const stopJobs = lifecycle.stopJobs
+  stoppingReaderSession = session => stopJobs.get(session.agentId)
   launchCancelled = id => stopJobs.has(id)
-  restoreCancelled = (agentId) => stopJobs.has(agentId) || pinnedControls.has(agentId) || (restartJobs.operation(agentId) !== undefined && restartJobs.operation(agentId) !== 'restart')
-  binding.whileChanging((agentId) => restorePanes.busy(agentId) || restartJobs.busy(agentId) || stopJobs.has(agentId))
+  restoreCancelled = (agentId) => stopJobs.has(agentId) || pinnedControls.has(agentId) || moveHeld.has(agentId) || (restartJobs.operation(agentId) !== undefined && restartJobs.operation(agentId) !== 'restart')
+  binding.whileChanging(id => runtimeChanging(id) || stopJobs.has(id))
   const stopAgent = lifecycle.stopAgent
   const stopTerminalAgent = createStopRequest({ byAgent: (id) => registry.byAgent(id), stop: stopAgent })
   backend.stopProvider = (payload) => cloud.stop(String(payload.agentId ?? payload.sessionId ?? '')) ?? stopTerminalAgent(payload)
   backend.purgeAgentService = lifecycle.purgeAgentService
+  backend.savedHomeProvider = createSavedHomeRequest({ live: (id) => registry.byAgent(id), stopped: stoppedAgents, standard: defaultHome })
   backend.purgeProvider = createPurgeRequest({ purgeAgentService: () => lifecycle.purgeAgentService, invalidateStorage: () => { void (ports.monitor ?? MONITOR_OFF).storage([], true) } })
   // Closing agents no window shows, and the cleanup preview (core/agents/close.ts).
+  const inputUnderWay = (agentId: string): boolean => inputs.underWay(agentId) || terminalStreams.writesUnderWay(agentId)
   const closing = createAgentClosing({
     readScreen: screens.read,
     registry,
@@ -2627,6 +3138,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     announceSession,
     engineReady: (engine, ms) => engineLinks.ready(engine, ms),
     stoppedAgents,
+    backgroundCommands: (s) => backgroundCommands(s),
+    inputUnderWay,
   })
   backend.closeAgentService = closing.closeAgentService
   backend.closeAgentService.start()
@@ -2634,15 +3147,36 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   backend.cleanupPreviewProvider = closeRequests.preview
   backend.closeProvider = closeRequests.close
 
-  // Restarting an agent in its own pane (core/agents/restart.ts).
+  // Restarting an agent in its own pane (core/agents/restart.ts), which hands a restart into another home of its engine
+  // over (core/agents/restartHome.ts).
+  homeRestart = createHomeRestart({
+    native: prepareNativeLaunch,
+    relaunchOverrides,
+    downgradedPermission,
+    liveBypassPermission,
+    syncProfileHome: (engine, folder) => (ports.connectors ?? CONNECTORS_OFF).syncProfileHome(engine, folder),
+    registry,
+    announceSession,
+    refreshGridAssignment: gridAssignments.refresh,
+    paneSwapDeps,
+    agentReconciler,
+    gate: moveGate,
+    idle: closing.idle,
+    inputUnderWay,
+    checkpoints: sessionCheckpoints,
+    attachSession: (session) => attachSession(session),
+    retainExitedSession,
+    startAgain: (agentId) => heldLaunches.startAgain(agentId),
+  })
   const restartAgent = createAgentRestarter({
+    homeRestart,
     native: prepareNativeLaunch,
     restartJobs,
     registry,
     purgeBusy: (agentId) => restorePanes.busy(agentId) || backend.purgeAgentService?.busy(agentId),
     stopJobs,
     pinnedControls,
-    tmuxBackend,
+    terminals,
     sameRestartTarget,
     agentReconciler,
     terminalHintMachineName,
@@ -2650,26 +3184,121 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     announceSession,
     relaunchOverrides,
     downgradedPermission,
-    refreshGridWebSearch,
     liveBypassPermission,
     paneSwapDeps,
     restartHeld: (agentId) => heldLaunches.restartHeld(agentId),
+    startAgain: (agentId) => heldLaunches.startAgain(agentId),
+    moveHeld: (agentId) => moveHeld.has(agentId),
   })
+  // Agents on a drained pty host move, one at a time and only while nobody uses them, to the target host once it can seed
+  // a pane (lib/hostMove/mover.ts). Each move is the agent's lifecycle operation: a restart, stop or delete waits for it
+  // or cancels it, as it would another restart.
+  if (ptyHosts?.drain.length && ptyHostBackend) {
+    const target = ptyHostBackend
+    const moveActivity = (row: RegisteredSession) => activityFrameContextRef?.(row)?.state ?? 'unknown'
+    const moveLookedAt = (agentId: string) => terminalStreams.isLookedAt(agentId) || terminalWatch.isWatched(agentId)
+    const moveOne = createHostMove({
+      registry, terminals, createBackend: () => createBackend,
+      restore: restoreOn, buildLaunch: restoreLaunch, paneSwapDeps,
+      // Every stream open to the agent follows it: the windows' and phones', and Share viewers'.
+      retarget: retargetWindows,
+      gate: moveGate,
+      // What the mover picked the agent for, asked again up to the old engine's stop: still idle, quiet, unwatched.
+      eligible: (agentId) => {
+        // Handing over: a move not yet past the old engine's stop cancels itself (`settleMovesForHandOver`).
+        if (hostMover?.stopped) return false
+        const row = registry.byAgent(agentId)
+        return !!row && moveActivity(row) === 'idle' && hostQuiet.quietFor(agentId) >= QUIET_MS && !moveLookedAt(agentId)
+      },
+      holdRoute: (key, ms) => agentReconciler.holdRoute(key, ms),
+      announce: announceSession,
+      invalidateControl: invalidateTerminalControl,
+      refreshGridAssignment: gridAssignments.refresh,
+      waitingArgv: () => moveWaitingArgv(),
+      log: (line) => console.log(line),
+    })
+    hostMover = new HostMover({
+      list: () => registry.list(),
+      isDrainRow: (row) => row.runtimes.some((runtime) => {
+        const on = terminals.backendFor(runtime)
+        return !!on && isDrainBackend(on)
+      }),
+      // Only while the target's host is the one new panes are made on, and it lists `seed`.
+      targetCanSeed: () => createBackend === target && target.canSeed,
+      target: ptyTarget?.instance ?? target.instanceId.replace(/^ptyhost:/, ''),
+      resumesConversation,
+      activity: moveActivity,
+      quiet: hostQuiet,
+      lookedAt: moveLookedAt,
+      busy: id => runtimeChanging(id) || stopJobs.has(id) || pinnedControls.has(id) || moveHeld.has(id),
+      move: async (row) => {
+        let outcome: MoveOutcome | null = null
+        const reply = await restartJobs.run(row.agentId, async (current) => {
+          outcome = await moveOne(row, current)
+          return outcome.moved
+            ? { ok: true, session: registry.byAgent(row.agentId) ?? row, resumed: outcome.resumed }
+            : { ok: false, error: 'MOVE_FAILED', detail: outcome.reason }
+        }, 'move')
+        if (outcome) return outcome
+        // Another lifecycle operation held the agent: nothing ran, so nothing failed. Anything else counts as a failure.
+        const reason = reply.ok ? 'the move did not run' : reply.detail ?? reply.error
+        return !reply.ok && reply.error === 'AGENT_BUSY'
+          ? { moved: false, reason, fellBack: false, cancelled: true }
+          : { moved: false, reason, fellBack: false }
+      },
+      log: (line) => console.log(line),
+    })
+  }
+  // One host per guest, reached on its first launch and kept: a launch must not open a new pipe connection (and a new
+  // reconnect timer) for a host that is already there.
+  const guestHosts = new Map<string, Promise<ReturnType<typeof createGuestHostBackend> | null>>()
+  const guestBackendFor = (user: string): Promise<ReturnType<typeof createGuestHostBackend> | null> => {
+    const known = guestHosts.get(user)
+    if (known) return known
+    const reached = (async () => {
+      const backend = createGuestHostBackend({ user })
+      try {
+        const prepared = await backend.prepare({ ownedPanes: new Map() })
+        if (prepared.state !== 'ready') { backend.dispose(); return null }
+      } catch (error) {
+        // A task that is gone, or a host that cannot start, is no host: the create says "turn sharing on again"
+        // rather than throwing out of the request.
+        console.warn(`[guest] ${user} host unavailable · ${errorKind(error)}`)
+        backend.dispose()
+        return null
+      }
+      terminals.addBackend(backend)
+      // As the owner's hosts: a title its pane sets is read within the activity period, not at the 30 s backstop.
+      backend.onPaneEvent = () => agentReconciler.activity()
+      return backend
+    })()
+    guestHosts.set(user, reached)
+    void reached.then((backend) => { if (!backend) guestHosts.delete(user) })
+    return reached
+  }
   const guestCreate = createGuestCreate({
     launch: (input) => (ports.sharedMachines ?? SHARED_MACHINES_OFF).guestLaunch(input),
-    tmuxBackend: () => tmuxBackend, registry, announceSession, watchNewPane,
+    tmuxBackend: () => tmuxBackend,
+    // Windows: a guest's panes are made on the guest's own host, which runs as that account; there is no owner
+    // pane to hand over (lib/windows/guestHostBackend.ts).
+    guestBackend: guestBackendFor,
+    registry, announceSession, watchNewPane,
   })
   // The requests that start an agent's process, and the receipts of those asked with a creationId
   // (core/agents/launches.ts). The orchestrator and the cable create and fork through the socket's slots.
   const launches = createLaunchRequests({
-    receipts: new AgentCreationReceipts(join(env.ADAPTER_DATA_DIR, 'agent-creations')),
+    listedHomeOr,
+    underHarnessProfiles,
+    receipts,
     createAgent: () => backend.onCreateAgent, forkAgent: () => backend.onForkAgent,
     prepareCreate: creator.prepare, prepareEngine: prepareNativeLaunch,
     resumeAgent: () => lifecycle.resumeAgent, restartAgent: () => restartAgent,
-    byAgent: (id) => registry.byAgent(id), toProject: (s) => backend.toProject(s),
+    byAgent: (id) => registry.byAgent(id), stoppedAgent: (id) => stoppedAgents.get(id) ?? undefined, toProject: (s) => backend.toProject(s),
     modelTarget: (selection) => (ports.models ?? MODELS_OFF).launchTarget(selection),
     // A guest's New Harness: built by shared machines, as the guest's own OS user (core/agents/guestCreate.ts).
     guestCreate: () => guestCreate,
+    // The folders git makes for a create: workspaces', in the edge host (core/workspacesLink.ts).
+    workspaces: () => ports.workspaces,
   })
   // A cloud agent is made by its service (core/agents/cloud.ts); every other engine launches here.
   // Answered when the service answers, never in the connection's line: the window's next requests go on.
@@ -2695,12 +3324,12 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     if (!sent) { submitAgent(id, content, deliveryId); return }
     if (deliveryId) void sent.then((result) => deliveries.settled({ deliveryId, sessionId: id, state: result.ok ? 'delivered' : 'rejected', ...(result.ok ? {} : { reason: result.error }) }))
   }
-  backend.messageProvider = (payload, receipt) => {
-    const agentId = typeof payload.agentId === 'string' ? payload.agentId : typeof payload.sessionId === 'string' ? payload.sessionId : ''
-    if (cloud.owns(agentId)) { void cloud.deliver(agentId, typeof payload.content === 'string' ? payload.content : ''); return }
-    inputs.messageRequest(payload, receipt)
-  }
+  const cloudMessage = createCloudMessage({ owns: cloud.owns, deliver: cloud.deliver, take: (id, receipt) => input.take(id, receipt), told: inputs.told })
+  backend.messageProvider = (payload, receipt) => { if (!cloudMessage(payload)) inputs.messageRequest(payload, receipt) }
   backend.onCancelOrchestratorMessage = id => input.cancelDelivery(id)
+  backend.inputAckProvider = deliveries.acknowledged
+  backend.keysProvider = createKeyRequest({ resolve: (id) => registry.byAgent(id), held: (id) => input.controlHeld(id), moveGate,
+    key: (id, k) => terminalControl.keyTerminalAction(id, k), alone: (id, until, write) => deviceInput.exclusiveWrite(id, until, write) })
   deliveries.ready() // The input is wired: what was delivered meanwhile (Agent Messages' queue resuming) is written now.
 
   // Keep the log file under its cap. This daemon writes it through an inherited stdout fd, so a size
@@ -2708,7 +3337,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // would let a long-lived, chatty daemon run unbounded between restarts.
   // A core run by harnessd leaves this to its master, which outlives it (harnessd/master.ts).
   const logTrimTimer = coreLink.supervised ? undefined : setInterval(() => {
-    if (trimLogFile(LOG_FILE)) console.log(`[log] ${tildify(LOG_FILE)} hit its size cap — dropped the oldest half`)
+    if (trimLogFile(LOG_FILE)) console.log('[log] the daemon\'s log hit its size cap — dropped the oldest half')
   }, LOG_CHECK_INTERVAL_MS)
   logTrimTimer?.unref?.() // never hold the event loop open for log upkeep
 
@@ -2717,7 +3346,7 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // (`restartDaemonForIdentity`), so nothing here has to watch for one arriving.
   if (session) {
     backend.connect()
-    console.log(`[cli] dialing ${env.BACKEND_WS_URL}/api/adapter-ws · watching registered sessions for ${ENGINES.length} engines`)
+    console.log(`[cli] dialing ${backendName(env.BACKEND_WS_URL)} · watching registered sessions for ${ENGINES.length} engines`)
   } else {
     backend.serveThisComputerOnly()
     console.log(`[cli] not signed in — serving this computer only · watching registered sessions for ${ENGINES.length} engines`)
@@ -2728,19 +3357,23 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // A straight-line assignment, never a wait: if the body never reaches this line the handler stays
   // `bootHandoff`, and the fix still lands.
   const updateTeardown = (): TeardownStep[] => { heldLaunches.close(); installedHooks?.close(); externalResumes?.stop(); launches.stop(); return [
-    ['the registry', () => registry.flush({ exiting: true })], ['the updater', () => daemonBoot.updaterBeside?.()],
+    // First, while every connection is open: whoever sent a message that still waits hears what became of it (#6058).
+    ['the messages waiting', () => inputs.answerWaiting()],
+    ['the updater', () => daemonBoot.updaterBeside?.()],
     ['the reconciler', () => agentReconciler.stop()],
-    ['the timers', () => { clearInterval(logTrimTimer); clearInterval(runtimeReconcileTimer); clearInterval(paneTitleSyncTimer) }],
+    // The connection alone: the host and its panes stay up for the successor to reattach.
+    ['the pty host connection', () => { ptyHostBackend?.dispose(); ptyDrain?.dispose() }],
+    ['the timers', () => { clearInterval(logTrimTimer); clearInterval(runtimeReconcileTimer) }],
     ['the question watchers', () => questionWatcher.stopAll()],
     ['the turn heartbeats', () => { for (const t of heartbeats.values()) clearInterval(t); heartbeats.clear() }],
-    ['the Cursor sub-agents', () => cursorSubagents.stop()], ['the normalizers', () => normalizers.stopPollers()],
+    ['the normalizers', () => { normalizers.stopPollers(); inlineOthers?.clear() }],
     ['Cursor discovery', () => cursorDiscovery.stop()], ['the runtime profiles', () => runtimeProfiles.stop()], ['the transcript watcher', () => watcher.stop()],
     // The FIXED hook port, released before the successor binds it (no fallback → EADDRINUSE otherwise).
     // Process-owned agents stay in the persisted registry and are revalidated by its first discovery passes.
     ['the hook connections', () => (hookServer as unknown as { closeAllConnections?: () => void }).closeAllConnections?.()],
     ['Share', () => ports.sharing?.stop()],
     ['the local websocket', () => localWsServer.close()], ['the hook server', () => hookServer.close()],
-    ['the local socket', () => localSocket?.close()], ['Codex activity', () => nativeControls.close()],
+    ['Codex activity', () => nativeControls.close()],
     // The serial ports, the lane and the voice router's worker: a port held through the handoff makes the
     // next daemon's dial, and esptool, fail as if the hardware had died.
     ['the devices', () => ports.devices?.stop()],
@@ -2749,7 +3382,12 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     ['usage observations', () => { usageLink.port.stop(); ports.usage?.stop() }],
     ['the viewers', () => ports.viewers?.stop()], ['the gateway', () => gateway.stop()],
     // A graceful close releases the backend's one-machine claim, given a moment before the reclaim.
-    ['the backend', () => backend.stop()], ['a grace', () => new Promise((r) => setTimeout(r, 1000))],
+    ['the backend', () => backend.stop()],
+    // Producers have stopped. Seal admission and retain ownership through actual writer cleanup.
+    ['the registry', () => registry.flush({ exiting: true })],
+    // The claim just before the socket: a successor that saw the socket go must find the folder free.
+    ['the data folder claim', () => dataFolderClaim?.release()], ['the local socket', () => localSocket?.close()],
+    ['a grace', () => new Promise((r) => setTimeout(r, 1000))],
   ] }
   daemonBoot.applyStagedUpdate = (v) => updateHandoff.restartForUpdate(v, updateTeardown())
   // A core an older release's own handoff started (it spawned this `cli.js __run` and judged it) has no
@@ -2762,18 +3400,15 @@ async function runForeground(session: AuthSession | null): Promise<void> {
 
   /** Stopping for good — removed from the account, or connected from elsewhere: tell harnessd's master,
    *  which restarts any other exit (harnessd/protocol.ts). */
-  const forGood = (reason: string): boolean => reason === 'revoked' || reason === 'busy'
   const shutdown = async (signal: string): Promise<void> => {
     heldLaunches.close()
     installedHooks?.close()
     externalResumes?.stop()
     launches.stop()
     console.log(`\n[cli] ${signal} — shutting down`)
-    // A slow teardown may exhaust the master's grace. Persist already acknowledged bindings first.
-    registry.flush({ exiting: true })
     const leave = (): never => {
       try { if (readPid() === process.pid) rmSync(PID_FILE, { force: true }) } catch { /* ignore */ }
-      process.exit(coreLink.supervised && forGood(signal) ? CORE_EXIT_STOP : 0)
+      process.exit(coreLink.supervised && stopsForGood(signal) ? CORE_EXIT_STOP : 0)
     }
     // A core with no master keeps the master's grace on itself (core/stopDeadline.ts).
     const deadline = stopDeadline({ supervised: coreLink.supervised, exit: leave, log: (line) => console.log(line) })
@@ -2783,19 +3418,24 @@ async function runForeground(session: AuthSession | null): Promise<void> {
       try { if (readPid() === process.pid) rmSync(PID_FILE, { force: true }) } catch { /* ignore */ }
       process.exit(0)
     }
-    // Release the serial port first. It is exclusive, and a daemon that exits still holding it makes
+    // As in the update's teardown: before anything the answers go through is closed.
+    deadline.at('the messages waiting')
+    try { await inputs.answerWaiting() }
+    catch (error) { console.error(`[inject] the messages waiting were not all answered · ${errorKind(error)}`) }
+    // Then the serial port, before the rest. It is exclusive, and a daemon that exits still holding it makes
     // esptool fail in a way that reads exactly like dead hardware.
     void ports.devices?.stop()
     daemonBoot.updaterBeside?.()
     agentReconciler.stop()
+    ptyHostBackend?.dispose()
+    ptyDrain?.dispose()
     clearInterval(logTrimTimer)
     clearInterval(runtimeReconcileTimer)
-    clearInterval(paneTitleSyncTimer)
     questionWatcher.stopAll()
     for (const t of heartbeats.values()) clearInterval(t)
     heartbeats.clear()
-    cursorSubagents.stop()
     normalizers.stopPollers()
+    inlineOthers?.clear()
     deadline.at('Cursor discovery')
     await cursorDiscovery.stop()
     deadline.at('the transcript watcher')
@@ -2803,10 +3443,6 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     runtimeProfiles.stop()
     deadline.at('Share')
     await ports.sharing?.stop()
-    // The data folder's socket first: a successor waiting for this core to leave (lib/localSocket.ts) can
-    // start as soon as it is gone, whatever the clients below take to close.
-    deadline.at('the local socket')
-    await localSocket?.close()
     deadline.at('the local websocket')
     await localWsServer.close()
     hookServer.close()
@@ -2819,28 +3455,44 @@ async function runForeground(session: AuthSession | null): Promise<void> {
     await gateway.stop()
     deadline.at('the backend')
     await backend.stop()
+    // Stop producers before sealing, then retain the claim/socket until actual I/O settlement.
+    deadline.at('the registry')
+    try { await registry.flush({ exiting: true }) }
+    catch (error) { console.error(`[registry] shutdown flush failed · ${errorKind(error)}`) }
+    deadline.at('the local socket')
+    dataFolderClaim?.release()
+    await localSocket?.close()
     leave()
   }
+  daemonBoot.stopHere = (why) => void shutdown(why)
   process.on('SIGINT', () => void shutdown('SIGINT'))
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
   // A core whose master is gone stops, so nothing is left holding the port for a master that is not
   // there to restart it.
   coreLink.onMasterGone(() => void shutdown('the harnessd master is gone'))
+  // Windows: the master's stop is a message (harnessd/protocol.ts `harnessd:shutdown`), never a signal.
+  coreLink.onShutdown(() => void shutdown('the harnessd master asked this core to stop'))
 
-  // A machine revocation or invalid SSO refresh ends this adapter session permanently.
+  // A machine revocation, a 401/403 on the backend link, or a refused SSO refresh ends this signed-in
+  // session: the daemon stops and comes back signed out. The sign-in is kept, marked signed out, and nothing
+  // reads it again until a new sign-in replaces it. 10-27: a sign-out nobody asked for stalled a whole Mac;
+  // only a person deletes it (lib/signOut.ts).
   backend.onRevoked = () => {
-    console.log('[cli] this computer was removed from the machine — clearing credentials and stopping')
-    clearAuthSession()
+    console.log('[cli] this computer\'s sign-in was revoked or refused — signed out, keeping it until a new sign-in, and stopping')
     // The web-tools cache lives exactly as long as the sign-in. `harness logout` and `reset` stop
     // the daemon outright; this is the one sign-out the daemon learns of from inside.
     ports.models?.signedOut()
-    void shutdown('revoked')
+    // Marked before the stop: the core that comes back must read it as signed out. The mark waits for a
+    // refresh another process has under way, so that refresh's save cannot write over it.
+    void markSignedOut('revoked')
+      .catch((error: unknown) => console.log(`[cli] could not mark the sign-in signed out (${errorKind(error)})`))
+      .finally(() => void shutdown('revoked'))
   }
 
   // Mirror the machine's display name to disk so `harness status` (a separate process) can print it.
   backend.onMachineMeta = (name) => {
     try {
-      if (name) writeFileSync(MACHINE_NAME_FILE, name + '\n')
+      if (name) atomicWriteFile(MACHINE_NAME_FILE, name + '\n', 'cache')
       else rmSync(MACHINE_NAME_FILE, { force: true })
     } catch { /* best effort */ }
   }
@@ -2859,10 +3511,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // (⌘K's too) with the lane to the owner's other machines, the voice router and the Devices tab. Behind
   // their port: a device that fails costs the devices, never a session. Deliberately not fatal and not
   // blocking: an unplugged cable is this daemon's ordinary state.
-  // In their own process they are told everything the windows said as they connect (core/devicesLink.ts):
-  // said here too, it reached a dial still opening its port, before its greeting.
-  if (outOfProcess.has('devices')) ports.devices = devicesLink.port
-  else {
+  // In their own process their port is set as its link is made, and they are told everything the windows said as they
+  // connect (core/devicesLink.ts).
+  if (!outOfProcess.has('devices')) {
     serviceHost.start('devices', (core, started) => inline!.startDevices(core, started, {
       logsDir: env.HARNESS_LOGS_DIR, testDialPort: harnessd.HARNESSD_TEST_DIAL_PORT,
       dialSerials: process.env.HARNESS_DIAL_SERIALS?.split(',').map((serial) => serial.trim()).filter(Boolean),
@@ -2875,16 +3526,9 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // The Wi-Fi device (services/wifi.ts), with the dials: in their process by default (core/wifiLink.ts,
   // resumed there as its link connects), or here.
   if (!outOfProcess.has('wifi')) {
-    serviceHost.start('wifi', inline!.startWifi, coreApi, WIFI_FALLBACKS)
+    serviceHost.start('wifi', inline!.startWifi, coreApi, WIFI_FALLBACKS, WIFI_REQUESTS)
     if (ports.wifi) wifiCore.started(appVoiceFocus ?? null)
   }
-  devicePartsBuilt = true
-
-  // Worktrees Harness made that no live or stopped harness uses and nothing would miss
-  // (services/workspaces.ts): a few minutes after start, once restored agents are back in the
-  // registry, then twice a day. Only the end-to-end harness shortens the first wait.
-  setTimeout(() => ports.workspaces?.sweepUnused(), Number(harnessd.HARNESSD_TEST_SWEEP_AFTER_MS) || 5 * 60_000).unref()
-  setInterval(() => ports.workspaces?.sweepUnused(), 12 * 3600_000).unref()
 
 
   // Every card bound for the Wi-Fi device goes to the devices too: the dial is told what the Wi-Fi device is,
@@ -2908,10 +3552,19 @@ async function runForeground(session: AuthSession | null): Promise<void> {
   // answered now, in order, by the handlers meant to answer them (see BackendSocket.openRequests).
   // Only the end-to-end harness sets this: a start-up that hangs after binding, for the master's deadline.
   if (harnessd.HARNESSD_TEST_HOLD_READY === '1') await new Promise<never>(() => {})
+  // A terminal host on probation is judged by this ready: a host whose version answers may still fail to serve (its
+  // conpty.dll, its endpoint), and kept, every new pane would fail on it. Not ready until the create backend is attached
+  // to the target's host; never, if it cannot be, and the master's ready timeout rolls the host back (lib/ptyHost/drain.ts).
+  if (ptyHosts && coreLink.supervised && ptyHostOnProbation(env.ADAPTER_RUNTIME_DIR)) {
+    const create = ptyHosts.create
+    await untilHostAttached(() => ptyTarget !== null && createBackend === create && create.attached, ptyTarget?.instance ?? null, (line) => console.log(line))
+  }
   backend.openRequests()
   daemonBoot.openRequests = null
   coreLink.ready()
   console.log('[cli] ready')
+  // In the background, never before a request: the rows the start never checked (Windows) get their real path.
+  void checkListedFolders(registry.list().map((row) => row.cwd))
   // Each launch confirms its own hooks. Startup never waits on any vendor's disk or probe.
   installedHooks = env.DISABLE_HOOK_INSTALL ? undefined
     : installEngineHooks(hookPort, { only: env.HOOK_INSTALL_ENGINES, loginShell: loginShellEnvPromise })
@@ -2934,7 +3587,8 @@ async function runForeground(session: AuthSession | null): Promise<void> {
  * Three ways it earns its keep, in order: the bound control port answers `discoveryReady: false`, so
  * the app reads the machine as not-ready instead of dead and STOPS respawning; the pid file stays
  * ours, so `harness start` is a cheap no-op rather than a zombie factory; and the marker file lets
- * `harness status` say what happened. `harness stop` still works throughout — it kills by pid.
+ * `harness status` say what happened. `harness stop` still works throughout: by signal on a Mac or Linux; on Windows
+ * over its pipe (`daemonBoot.stopHere`, or its master's `harnessd:shutdown`), then by verified pid (lib/daemonStop.ts).
  */
 const enterSafeMode = (err: unknown): void => {
   const disposition = safeModeDisposition(err, { selfPid: process.pid, masterPid: coreLink.masterPid, readPid, isAlive })
@@ -2943,10 +3597,11 @@ const enterSafeMode = (err: unknown): void => {
     // Under harnessd, said for good: any other exit, the master restarts, and a core that another daemon
     // keeps from running was restarted for as long as its master lived (e2e/twodaemons.e2e.ts). Except
     // what stands in the way is leaving too: then the master starts this core again.
-    onError(err, coreLink.supervised && !disposition.retry ? CORE_EXIT_STOP : 1)
+    failForegroundStart(err, coreLink.supervised && !disposition.retry ? CORE_EXIT_STOP : 1)
   }
+  // The marker keeps the stack, for `harness status`; the log, which Export logs sends, gets only the kind.
   const detail = err instanceof Error ? (err.stack ?? err.message) : String(err)
-  console.error('Failed to start adapter:', err)
+  console.error(`Failed to start adapter: ${errorKind(err)}`)
   console.error(`[safe-mode] staying up on v${VERSION} — a published fix will be applied on its own.`
     + ' Nothing else on this machine works until then.')
   writeSafeModeMarker(env.ADAPTER_DATA_DIR, { pid: process.pid, version: VERSION, at: Date.now(), error: detail })
@@ -2963,6 +3618,8 @@ const enterSafeMode = (err: unknown): void => {
   }
   process.on('SIGINT', () => leave('SIGINT — leaving safe mode', 0))
   process.on('SIGTERM', () => leave('SIGTERM — leaving safe mode', 0))
+  // `harness stop` on Windows, for a core no master runs: safe mode's own leave, which clears its marker too.
+  daemonBoot.stopHere = (why) => leave(`${why} — leaving safe mode`, 0)
   // Up, though not ready: the master must neither give up waiting for a bind nor take it for hung, or the
   // fix its updater stages would find no core to hand over. It hears why, and rolls back an
   // update whose first core ends up here.
@@ -2970,6 +3627,7 @@ const enterSafeMode = (err: unknown): void => {
   coreLink.ready(disposition.reason)
   coreLink.startHeartbeat()
   coreLink.onMasterGone(() => leave('the harnessd master is gone — leaving safe mode', 0))
+  coreLink.onShutdown(() => leave('the harnessd master asked this core to stop — leaving safe mode', 0))
 
   // The bound control port is a ref'd handle and holds the loop on its own. Without one — the bind
   // itself was what failed, or we never got that far — take the port for the status alone, so the app
@@ -2987,7 +3645,7 @@ const enterSafeMode = (err: unknown): void => {
       res.end(JSON.stringify(body))
     })
     status.on('error', (e) => {
-      console.error(`[safe-mode] could not serve status on ${port}: ${e instanceof Error ? e.message : e}`)
+      console.error(`[safe-mode] could not serve status on ${port}: ${errorKind(e)}`)
       // A ref'd timer: something has to hold the event loop open.
       setInterval(() => console.log(`[safe-mode] still waiting for a fixed build · v${VERSION}`), 10 * 60_000)
     })
@@ -3020,8 +3678,13 @@ export function runCore(scriptPath: string): void {
 
 /** `harness start -f` with `HARNESS_NO_MASTER=1`, and a start under tsx: the core alone, in the process of the command that asked for it. */
 export function runCoreInForeground(session: AuthSession | null, scriptPath: string): Promise<void> {
+  // The core with no master (HARNESS_NO_MASTER=1, a start from the sources) works in the home too: started in a folder
+  // deleted since (the firmware flash's worktree), it failed every read of its folder (lib/workingFolder.ts).
+  const homeLine = enterHome()
+  if (homeLine) console.log(`${ts()} ${homeLine}`)
   holdHarnessdEnv()
   dropAgentSessionEnv()
   SCRIPT_PATH = scriptPath
-  return runForeground(session)
+  // How a daemon's start fails, not the command's `onError`: this process is the daemon, and what it prints is its log.
+  return runForeground(session).catch((err: unknown) => failForegroundStart(err))
 }

@@ -5,14 +5,16 @@
  * Moved from lib/claudeTrust.ts, whose every write it reproduces (engines/launchPrep.golden.spec.ts).
  *
  * ⚠️ Never for a folder with content the person has not been asked about (a clone, their own repo, a worktree
- * of one): that answer is theirs. The callers decide (core/agents/create.ts, launches.ts). A worktree only
- * inherits the answer its source repo already has.
+ * of one): that answer is theirs. The callers decide (core/agents/create.ts, launches.ts). A worktree only inherits the
+ * answer its source repo already has.
  *
- * Only ever ADDS trust, never removes anything, and does nothing when the engine has never run here (no
- * file), when the file does not parse, or when it already says yes.
+ * Recording only ever ADDS trust, and does nothing when the engine has never run here (no file), when the file does not
+ * parse, or when it already says yes.
  */
 import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { posix, win32 } from 'node:path'
 import type { TrustContract } from '../facets/launch.js'
+import { settingsText } from '../../lib/settingsText.js'
 
 type JsonTrust = Extract<TrustContract, { format: 'json' }>
 type TomlTrust = Extract<TrustContract, { format: 'toml' }>
@@ -22,9 +24,32 @@ export function trustsIn(trust: TrustContract, file: string, path: string): bool
   return trust.format === 'json' ? jsonTrusts(trust, file, path) : tomlTrusts(trust, file, path)
 }
 
-/** Record trust in `cwd` in `file`. */
+/** Record trust in `cwd` in `file`. A missing file is left missing: the engine writes it on its first run. */
 export function recordTrustIn(trust: TrustContract, file: string, cwd: string): 'trusted' | 'already' | 'skipped' {
   return trust.format === 'json' ? recordJson(trust, file, cwd) : recordToml(trust, file, cwd)
+}
+
+/** A folder as this platform compares it. DESKTOP-0TFH0OJ, 2026-10-23: a worktree's source came as `C:\…\<tab>/<project>`
+ *  (joined with "/") and its trust was recorded as `C:\…\<tab>\<project>`; compared as text, every start there on Windows
+ *  stopped at the engine's trust prompt. On Windows any separator and any case is the
+ *  same folder; elsewhere the text is compared as it always was. Never resolved: an engine looks up keys as written. */
+const windows = (): boolean => process.platform === 'win32'
+const folderText = (path: string): string => windows() ? path.replace(/\//g, '\\').toLowerCase() : path
+const sameFolder = (key: string, path: string): boolean => folderText(key) === folderText(path)
+/** `path` is `base` or a folder under it. */
+function within(base: string, path: string): boolean {
+  const separator = windows() ? '\\' : '/', folder = folderText(base).replace(windows() ? /\\+$/ : /\/+$/, ''), target = folderText(path)
+  return target === folder || target.startsWith(`${folder}${separator}`)
+}
+/** The root of the Git repository `path` is in, or null outside one: where Claude Code stops looking for an accepted folder
+ *  above it (2.1.309 walks up to the root its `$_` finds, no further), so a repository cloned under an accepted folder asks
+ *  again. */
+function repositoryRoot(path: string): string | null {
+  const paths = windows() ? win32 : posix
+  for (let folder = path; ; folder = paths.dirname(folder)) {
+    if (existsSync(paths.join(folder, '.git'))) return folder
+    if (paths.dirname(folder) === folder) return null
+  }
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -47,7 +72,7 @@ function recordJson(trust: JsonTrust, file: string, cwd: string): 'trusted' | 'a
   if (!existsSync(file)) return 'skipped'
   let config: unknown
   try {
-    config = JSON.parse(readFileSync(file, 'utf8'))
+    config = JSON.parse(settingsText(readFileSync(file)))
   } catch {
     return 'skipped'
   }
@@ -65,17 +90,16 @@ function recordJson(trust: JsonTrust, file: string, cwd: string): 'trusted' | 'a
   return 'trusted'
 }
 
-/** Its own entry, or a folder above it, says yes: the inheritance Claude Code applies. Unreadable or absent
+/** Its own entry, or a folder above it in the same Git repository, says yes: the inheritance Claude Code applies. Unreadable or absent
  *  settings read as no. */
 function jsonTrusts(trust: JsonTrust, file: string, path: string): boolean {
   if (!existsSync(file)) return false
   let config: unknown
-  try { config = JSON.parse(readFileSync(file, 'utf8')) } catch { return false }
+  try { config = JSON.parse(settingsText(readFileSync(file))) } catch { return false }
   if (!isPlainObject(config) || !isPlainObject(config[trust.projects])) return false
+  const root = repositoryRoot(path)
   for (const [key, entry] of Object.entries(config[trust.projects] as Record<string, unknown>)) {
-    if (!isPlainObject(entry) || entry[trust.accepted] !== true) continue
-    const base = key.replace(/\/+$/, '')
-    if (path === base || path.startsWith(`${base}/`)) return true
+    if (isPlainObject(entry) && entry[trust.accepted] === true && within(key, path) && (root === null || within(root, key))) return true
   }
   return false
 }
@@ -95,12 +119,21 @@ function tomlKey(quoted: string): string | null {
   try { return JSON.parse(quoted) as string } catch { return null }
 }
 
+/** The config's text, or null for a missing file or one that is not UTF-8: no trust is read from, or appended to, text
+ *  that could be mojibake. */
+function tomlText(file: string): string | null {
+  if (!existsSync(file)) return null
+  const bytes = readFileSync(file)
+  try { return settingsText(bytes) } catch { return null }
+}
+
 /** Exactly `path`, by its own table's value, which runs to the next header. */
 function tomlTrusts(trust: TomlTrust, file: string, path: string): boolean {
-  if (!existsSync(file)) return false
-  const text = readFileSync(file, 'utf8')
+  const text = tomlText(file)
+  if (text === null) return false
   for (const match of text.matchAll(headerPattern(trust))) {
-    if (tomlKey(match[1]) !== path) continue
+    const key = tomlKey(match[1])
+    if (key === null || !sameFolder(key, path)) continue
     const rest = text.slice((match.index ?? 0) + match[0].length)
     const body = rest.split(/^[ \t]*\[/m)[0]
     return new RegExp(String.raw`^[ \t]*${escape(trust.key)}[ \t]*=[ \t]*["']${escape(trust.value)}["']`, 'm').test(body)
@@ -115,8 +148,8 @@ function tomlTrusts(trust: TomlTrust, file: string, path: string): boolean {
  * Those are left alone.
  */
 function recordToml(trust: TomlTrust, file: string, cwd: string): 'trusted' | 'already' | 'skipped' {
-  if (!existsSync(file)) return 'skipped'
-  const text = readFileSync(file, 'utf8')
+  const text = tomlText(file)
+  if (text === null) return 'skipped'
   const keys = [...text.matchAll(headerPattern(trust))].map((match) => tomlKey(match[1]))
   if (keys.includes(cwd)) return 'already'
   // A key this cannot read might be this folder spelled another way: not safe to append after.

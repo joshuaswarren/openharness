@@ -1,19 +1,24 @@
 import { spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { GUEST_HELPER_PATH, type GuestRunner } from './guestAccounts.js'
+import { GUEST_HELPER_PATH } from './guestAccounts.js'
+import { type GuestRunner } from './guestRunner.js'
 import { guestHelperScript, helperScriptVersion } from './guestHelperAssets.js'
 import {
   adminAppleScript, buildInstallScript, GUEST_HELPER_PROMPT, GUEST_HELPER_VERSION, GUEST_HOOK_DIR, GUEST_NODE_DIR,
   GUEST_SUDOERS_PATH, guestHelperStatus, installGuestHelper, sudoersFor,
 } from './guestHelperInstall.js'
 
+// Spy-able, for a removal that fails.
+vi.mock('node:fs', async (original) => ({ ...await original<object>() }))
+
 const temps: string[] = []
 const temp = () => { const dir = mkdtempSync(join(tmpdir(), 'guest-install-')); temps.push(dir); return dir }
-afterEach(() => { for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+afterEach(() => { vi.restoreAllMocks(); for (const dir of temps.splice(0)) rmSync(dir, { recursive: true, force: true }) })
 
 describe('the sudoers drop-in', () => {
   it('lets the owner, and only the owner, run the helper without a password', () => {
@@ -119,6 +124,25 @@ describe('installing the helper', () => {
     expect(existsSync(staged)).toBe(false)
   })
 
+  it('answers with the install\'s outcome when its staging folder cannot be removed', async () => {
+    // A file root left in the staging folder: this account cannot remove it.
+    const rm = fs.rmSync
+    vi.spyOn(fs, 'rmSync').mockImplementation((path, options) => {
+      if (String(path).includes('harness-guest-')) throw Object.assign(new Error('EACCES: fixture'), { code: 'EACCES' })
+      rm(path, options)
+    })
+    const staging = (args: readonly string[]) => { temps.push(join(/quoted form of "([^"]+)"/.exec(args[1])![1], '..')) }
+    const done = vi.fn<GuestRunner>(async (_command, args) => { staging(args); return ok })
+    expect(await installGuestHelper({ owner: 'ann', runner: done, platform: 'darwin', nodeRuntimeDir: null, hookScript: null }))
+      .toEqual({ ok: true })
+    const failed = vi.fn<GuestRunner>(async (_command, args) => {
+      staging(args)
+      return { code: 1, stdout: '', stderr: 'harness: /usr/local is not owned by root (6)' }
+    })
+    expect(await installGuestHelper({ owner: 'ann', runner: failed, platform: 'darwin', nodeRuntimeDir: null, hookScript: null }))
+      .toEqual({ ok: false, code: 'FAILED', message: '/usr/local is not owned by root (6)' })
+  })
+
   it('tells a cancelled prompt from a failure, and says what failed', async () => {
     const cancelled = vi.fn<GuestRunner>(async () => ({ code: 1, stdout: '', stderr: '0:200: execution error: User canceled. (-128)' }))
     expect(await installGuestHelper({ owner: 'ann', runner: cancelled, platform: 'darwin', nodeRuntimeDir: null, hookScript: null }))
@@ -129,6 +153,15 @@ describe('installing the helper', () => {
     const silent = vi.fn<GuestRunner>(async () => ({ code: 1, stdout: '', stderr: '' }))
     expect(await installGuestHelper({ owner: 'ann', runner: silent, platform: 'darwin', nodeRuntimeDir: null, hookScript: null }))
       .toEqual({ ok: false, code: 'FAILED', message: 'Sharing could not be set up on this computer.' })
+  })
+
+  it('finds the script\'s reason after earlier lines, which osascript ends with CR', async () => {
+    // As macOS hands `do shell script`'s stderr back (seen in the VM rig, 24 Oct 2026): every line but the last ends in CR.
+    const stderr = '0:120: execution error: cp: /usr/local/lib/harness/x: Operation not permitted\r'
+      + 'harness: /usr/local is not owned by root (6)\n'
+    const failed = vi.fn<GuestRunner>(async () => ({ code: 1, stdout: '', stderr }))
+    expect(await installGuestHelper({ owner: 'ann', runner: failed, platform: 'darwin', nodeRuntimeDir: null, hookScript: null }))
+      .toEqual({ ok: false, code: 'FAILED', message: '/usr/local is not owned by root (6)' })
   })
 
   it('uses pkexec on a Linux desktop and sudo in a terminal', async () => {
@@ -146,7 +179,7 @@ describe('installing the helper', () => {
 
   it('refuses a platform with no sudo, and an owner name it cannot write into the drop-in', async () => {
     const runner = vi.fn<GuestRunner>(async () => ok)
-    expect(await installGuestHelper({ owner: 'ann', runner, platform: 'win32' })).toMatchObject({ ok: false, code: 'UNSUPPORTED' })
+    expect(await installGuestHelper({ owner: 'ann', runner, platform: 'freebsd' })).toMatchObject({ ok: false, code: 'UNSUPPORTED' })
     expect(await installGuestHelper({ owner: 'root', runner, platform: 'darwin' })).toMatchObject({ ok: false, code: 'FAILED' })
     expect(runner).not.toHaveBeenCalled()
   })

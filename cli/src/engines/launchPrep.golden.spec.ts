@@ -17,7 +17,7 @@
  * lands in a person's files, and say so in that change.
  */
 import { createHash } from 'node:crypto'
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,10 +25,11 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { env } from '../config/env.js'
 import type { InstalledDsh } from '../dsh/installed.js'
 import { prepareHarnessLaunch } from '../dsh/runtime.js'
-import type { ApiConnections } from '../lib/apiConnections.js'
+import type { ApiConnectionMetadata } from '../lib/apiConnectionMetadata.js'
 import { prepareApiInstructions } from '../lib/apiInstructions.js'
 import { resetEngineHomes } from '../lib/engineHomes.js'
-import { folderTrust, prepareResume, type ResumeSource } from './launchPrep.js'
+import { folderTrust } from './launchPrep.js'
+import { prepareResume, type ResumeSource } from './resumePreparation.js'
 import { PROCESS_ENGINES, type AgentEngine } from './types.js'
 
 const GOLDEN = fileURLToPath(new URL('./__fixtures__/launch-prep.golden.json', import.meta.url))
@@ -43,6 +44,8 @@ let root = ''
 let savedUmask: number | null = null
 const savedEnv: Record<string, string | undefined> = {}
 const saved: { dataDir?: string; codexHome?: string } = {}
+/** The throwaway profile: HOME and USERPROFILE both point here, so the default-home cases never touch the real one. */
+let testHome = ''
 
 beforeAll(() => {
   // Files the code writes without a mode take the process's umask: the usual one, on every machine.
@@ -53,6 +56,10 @@ beforeAll(() => {
   env.ADAPTER_DATA_DIR = join(root, 'data')
   mkdirSync(env.ADAPTER_DATA_DIR)
   for (const name of ['CLAUDE_CONFIG_DIR', 'CODEX_HOME']) { savedEnv[name] = process.env[name]; delete process.env[name] }
+  testHome = join(root, 'home')
+  mkdirSync(testHome)
+  for (const name of ['HOME', 'USERPROFILE']) { savedEnv[name] = process.env[name]; process.env[name] = testHome }
+  resetEngineHomes()
 })
 
 afterAll(() => {
@@ -64,8 +71,12 @@ afterAll(() => {
   }
   resetEngineHomes()
   if (savedUmask !== null) process.umask(savedUmask)
+  // A hook removing every case's folder at once, about 1,900 entries in one synchronous call, took 1.5 s alone at load
+  // 25 and past the hook's 10 s in a full core gate (#4961): each case's folder goes when the next case starts.
+  const left = readdirSync(root).filter((name) => name.startsWith('case-'))
   chmodTree(root)
   rmSync(root, { recursive: true, force: true })
+  if (left.length > 1) throw new Error(`${left.length} case folders were left for the end, not the last case's alone`)
 })
 
 /** Undo the permission cases, so the folder can be read and removed. */
@@ -79,6 +90,7 @@ function chmodTree(path: string): void {
 }
 
 const normalize = (text: string): string => text
+  .split(testHome).join('<home>')
   .split(root).join('<root>')
   .split(homedir()).join('<home>')
   .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<uuid>')
@@ -112,16 +124,28 @@ function attempt<T>(run: () => T): { value: T } | { threw: string } {
   try { return { value: run() } } catch (error) { return { threw: normalize(error instanceof Error ? error.message : String(error)) } }
 }
 
+/** The same, for a preparation that settles later: what it settled with, or the message it was refused with. */
+async function settled<T>(run: () => Promise<T>): Promise<{ value: T } | { threw: string }> {
+  try { return { value: await run() } } catch (error) { return { threw: normalize(error instanceof Error ? error.message : String(error)) } }
+}
+
 const write = (path: string, text: string | Buffer, mode = 0o644): void => {
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(path, text)
   chmodSync(path, mode)
 }
 
+/** The folder of the case running, which the next case's `fresh` removes: every case has recorded its files by then. */
+let lastCase = ''
+
 /** A fresh folder for one case, named by the case alone: a case left out (root skips the permission cases)
  *  changes no other case's paths. */
 const fresh = (name: string): string => {
-  const dir = join(root, `case-${createHash('sha256').update(name).digest('hex').slice(0, 10)}`)
+  if (lastCase) {
+    chmodTree(lastCase)
+    rmSync(lastCase, { recursive: true, force: true })
+  }
+  const dir = lastCase = join(root, `case-${createHash('sha256').update(name).digest('hex').slice(0, 10)}`)
   mkdirSync(dir, { recursive: true })
   return dir
 }
@@ -219,7 +243,13 @@ type Where = 'moved' | 'default' | 'profile'
 const homeFolderFiles = (): Snapshot => Object.fromEntries(Object.entries(snapshot(homedir()))
   .filter(([name]) => name.startsWith('.claude.json')).map(([name, value]) => [`<home>/${name}`, value]))
 const clearHomeFolder = (): void => {
-  for (const name of readdirSync(homedir())) if (name.startsWith('.claude.json')) rmSync(join(homedir(), name), { recursive: true, force: true })
+  for (const name of readdirSync(homedir())) {
+    if (!name.startsWith('.claude.json')) continue
+    const path = join(homedir(), name)
+    // rmSync leaves a dangling link in place; a link is removed by itself.
+    if (lstatSync(path).isSymbolicLink()) unlinkSync(path)
+    else rmSync(path, { recursive: true, force: true })
+  }
 }
 
 function trustCase(engine: AgentEngine, scenario: TrustCase, where: Where): unknown {
@@ -369,7 +399,7 @@ const RESUME_CASES: ResumeCase[] = [
 ]
 
 /** Where the agent's Codex home is: its own profile, the daemon's, or one the person moved (remembered). */
-function resumeCase(scenario: ResumeCase, where: Where): unknown {
+async function resumeCase(scenario: ResumeCase, where: Where): Promise<unknown> {
   const dir = fresh(`resume-${where}-${scenario.name}`)
   const home = join(dir, where === 'profile' ? 'profile' : where === 'default' ? 'daemon' : 'moved')
   mkdirSync(join(home, 'sessions'), { recursive: true })
@@ -386,7 +416,7 @@ function resumeCase(scenario: ResumeCase, where: Where): unknown {
     // Only the profile's cases name paths of their own (setup, source); the others run in their own home.
     scenario.setup?.(dir)
     const source: ResumeSource = { engine: 'codex', sessionId: SESSION, transcriptPath: file, codexHome: where === 'profile' ? home : null, ...scenario.source?.(dir) }
-    const result = attempt(() => prepareResume(source))
+    const result = await settled(() => prepareResume(source, () => true))
     return { result: JSON.parse(normalize(JSON.stringify(result))), files: snapshot(dir) }
   } finally {
     env.CODEX_HOME = before
@@ -395,12 +425,12 @@ function resumeCase(scenario: ResumeCase, where: Where): unknown {
   }
 }
 
-function resumeCases(): Record<string, unknown> {
+async function resumeCases(): Promise<Record<string, unknown>> {
   const cases: Record<string, unknown> = {}
-  for (const scenario of RESUME_CASES) cases[`profile · ${scenario.name}`] = resumeCase(scenario, 'profile')
+  for (const scenario of RESUME_CASES) cases[`profile · ${scenario.name}`] = await resumeCase(scenario, 'profile')
   for (const name of ['a reasoning id', 'found by id', 'nothing to repair', 'no rollout at all']) {
     const scenario = RESUME_CASES.find((candidate) => candidate.name === name)!
-    for (const where of ['default', 'moved'] as const) cases[`${where} · ${name}`] = resumeCase(scenario, where)
+    for (const where of ['default', 'moved'] as const) cases[`${where} · ${name}`] = await resumeCase(scenario, where)
   }
   return cases
 }
@@ -466,8 +496,8 @@ function instructionCases(): Record<string, unknown> {
     cases[`harness · ${engine} · a symlinked instruction file`] = { first: attempt(() => prepareHarnessLaunch(harnessPackage(linked), lws, engine, 'runtime-1') && 'prepared'), after: instructionFiles(lws), shared: snapshot(linked)['shared.md'] }
   }
   // The saved APIs' note.
-  const withApis = { list: () => [{ id: 'openrouter' }] } as unknown as ApiConnections
-  const noApis = { list: () => [] } as unknown as ApiConnections
+  const withApis: Pick<ApiConnectionMetadata, 'saved'> = { saved: () => true }
+  const noApis: Pick<ApiConnectionMetadata, 'saved'> = { saved: () => false }
   const states: Record<string, (ws: string, file: string) => void> = {
     'no file': () => undefined,
     'a file of the person\'s': (ws, file) => write(join(ws, file), '# Mine\n\n\n'),
@@ -485,8 +515,8 @@ function instructionCases(): Record<string, unknown> {
         mkdirSync(ws)
         const file = engine === 'claude' ? 'CLAUDE.md' : engine === 'gemini' ? 'GEMINI.md' : 'AGENTS.md'
         setup(ws, file)
-        const first = attempt(() => { prepareApiInstructions(store, ws, engine); return 'done' })
-        const second = attempt(() => { prepareApiInstructions(store, ws, engine); return 'done' })
+        const first = attempt(() => { prepareApiInstructions(store, ws, engine, dir); return 'done' })
+        const second = attempt(() => { prepareApiInstructions(store, ws, engine, dir); return 'done' })
         cases[`apis · ${engine} · ${state} · ${apis}`] = { first, second, files: snapshot(dir) }
       }
     }
@@ -495,8 +525,8 @@ function instructionCases(): Record<string, unknown> {
 }
 
 describe('launch preparation writes what it did before Claude Code and Codex declared it', () => {
-  it('folder trust, resumable history and instruction files match the record', () => {
-    const actual: Golden = { trust: trustCases(), resume: resumeCases(), instructions: instructionCases() }
+  it('folder trust, resumable history and instruction files match the record', async () => {
+    const actual: Golden = { trust: trustCases(), resume: await resumeCases(), instructions: instructionCases() }
     if (RECORD) {
       if (ROOT_USER) throw new Error('record as a user other than root: the permission cases are part of the record')
       const block = (cases: Record<string, unknown>): string => Object.entries(cases).map(([key, value]) => ` ${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(',\n')

@@ -8,6 +8,8 @@ import { clientIpFromHeaders, countryCodeFromHeaders } from '../lib/clientGeo.js
 import { validateBody } from '../middlewares/validation.js'
 import { sendError, sendSuccess } from '../utils/response.js'
 import { logger } from '../utils/logger.js'
+import { createHash } from 'node:crypto'
+import { createRateLimiter } from '../lib/rateLimit.js'
 
 /**
  * Sign a computer in by scanning its QR with a signed-in phone (lib/harnessSession.ts has the flow).
@@ -18,7 +20,7 @@ import { logger } from '../utils/logger.js'
 const start = z.object({
   label: z.string().trim().min(1).max(80),
   kind: z.enum(['computer', 'viewer']),
-  // A computer names the computer it is, so the session it gets is one; an app does not.
+  // The computer it is, sent by every computer client: read by nothing since Team accounts went (2026-11-10), still taken.
   computerId: z.string().regex(/^[0-9a-fA-F-]{16,64}$/).optional(),
   // A device with no screen asks for a code it can say aloud (lib/harnessSession.ts).
   spokenCode: z.boolean().optional(),
@@ -27,23 +29,13 @@ const byCode = z.object({ code: z.string().min(1).max(128) }).strict()
 const byPoll = z.object({ pollToken: z.string().min(1).max(128) }).strict()
 const noBody = z.object({}).strict()
 
-/** Per-process fixed windows: generous for a person, a wall for a loop. */
-function limiter(perMinute: number) {
-  const windows = new Map<string, { start: number; count: number }>()
-  return (key: string, now = Date.now()): boolean => {
-    const w = windows.get(key)
-    if (!w || now - w.start >= 60_000) {
-      if (windows.size >= 20_000) windows.clear()
-      windows.set(key, { start: now, count: 1 })
-      return true
-    }
-    return ++w.count <= perMinute
-  }
-}
-const startLimit = limiter(10)
-const pollLimit = limiter(90)
-const answerLimit = limiter(20)
-const ticketLimit = limiter(10)
+/** Fixed windows every pod counts together (lib/rateLimit.ts): generous for a person, a wall for a loop. */
+const startLimit = createRateLimiter('qr-start', 60_000, 10)
+const pollLimit = createRateLimiter('qr-poll', 60_000, 90)
+const answerLimit = createRateLimiter('qr-answer', 60_000, 20)
+const ticketLimit = createRateLimiter('qr-ticket', 60_000, 10)
+/** A poll token is a credential: it is counted by its digest, never written into a shared key. */
+const pollKey = (pollToken: string): string => createHash('sha256').update(pollToken).digest('hex').slice(0, 32)
 
 const unavailable = (reply: FastifyReply, e: unknown, what: string) => {
   logger.error(`qr sign-in ${what} failed`, e)
@@ -62,10 +54,7 @@ const noSuchCode = async (reply: FastifyReply, userId: string, code: string) => 
 export async function qrSignInRoutes(app: FastifyInstance): Promise<void> {
   app.post<{ Body: z.infer<typeof start> }>('/api/auth/qr/start', { preHandler: validateBody(start) }, async (req, reply) => {
     const ip = clientIpFromHeaders(req.headers, req.socket.remoteAddress)
-    if (!startLimit(ip ?? 'unknown')) return tooMany(reply)
-    if (req.body.kind === 'computer' && !req.body.computerId) {
-      return sendError(reply, 'A computer names itself to sign in.', 'COMPUTER_ID_REQUIRED', 400)
-    }
+    if (!(await startLimit.allows(ip ?? 'unknown'))) return tooMany(reply)
     // A spoken code is for a device with no screen signing itself in; an app always has a screen for a QR.
     if (req.body.spokenCode && req.body.kind !== 'computer') {
       return sendError(reply, 'Only a device signing itself in can ask for a spoken code.', 'SPOKEN_CODE_COMPUTER_ONLY', 400)
@@ -76,12 +65,12 @@ export async function qrSignInRoutes(app: FastifyInstance): Promise<void> {
   })
 
   app.post<{ Body: z.infer<typeof byPoll> }>('/api/auth/qr/poll', { preHandler: validateBody(byPoll) }, async (req, reply) => {
-    if (!pollLimit(req.body.pollToken)) return tooMany(reply)
+    if (!(await pollLimit.allows(pollKey(req.body.pollToken)))) return tooMany(reply)
     try { return sendSuccess(reply, await pollQrSignIn(req.body.pollToken)) } catch (e) { return unavailable(reply, e, 'poll') }
   })
 
   app.post<{ Body: z.infer<typeof byPoll> }>('/api/auth/qr/extend', { preHandler: validateBody(byPoll) }, async (req, reply) => {
-    if (!pollLimit(req.body.pollToken)) return tooMany(reply)
+    if (!(await pollLimit.allows(pollKey(req.body.pollToken)))) return tooMany(reply)
     try {
       const expiresIn = await extendQrSignIn(req.body.pollToken)
       if (expiresIn === null) return sendError(reply, 'This code has expired.', 'QR_EXPIRED', 410)
@@ -90,7 +79,7 @@ export async function qrSignInRoutes(app: FastifyInstance): Promise<void> {
   })
 
   app.post<{ Body: z.infer<typeof byPoll> }>('/api/auth/qr/claim', { preHandler: validateBody(byPoll) }, async (req, reply) => {
-    if (!pollLimit(req.body.pollToken)) return tooMany(reply)
+    if (!(await pollLimit.allows(pollKey(req.body.pollToken)))) return tooMany(reply)
     try {
       const tokens = await claimQrSignIn(req.body.pollToken)
       if (!tokens) return sendError(reply, 'Nothing to claim: scan again.', 'QR_INVALID', 401)
@@ -106,7 +95,7 @@ export async function qrSignInRoutes(app: FastifyInstance): Promise<void> {
   // The phone's half.
   app.post<{ Body: z.infer<typeof byCode> }>('/api/auth/qr/lookup', { preHandler: validateBody(byCode) }, async (req, reply) => {
     const userId = req.user!.sub
-    if (!answerLimit(userId)) return tooMany(reply)
+    if (!(await answerLimit.allows(userId))) return tooMany(reply)
     try {
       if (isSpokenCode(req.body.code) && !(await spokenCodeGuessesLeft(userId))) return tooManyWrongCodes(reply)
       const ip = clientIpFromHeaders(req.headers, req.socket.remoteAddress)
@@ -118,7 +107,7 @@ export async function qrSignInRoutes(app: FastifyInstance): Promise<void> {
 
   const answer = (approve: boolean) => async (req: { body: z.infer<typeof byCode>; user?: { sub: string; email: string } }, reply: FastifyReply) => {
     const user = req.user!
-    if (!answerLimit(user.sub)) return tooMany(reply)
+    if (!(await answerLimit.allows(user.sub))) return tooMany(reply)
     try {
       if (isSpokenCode(req.body.code) && !(await spokenCodeGuessesLeft(user.sub))) return tooManyWrongCodes(reply)
       const out = await answerQrSignIn(req.body.code, approve ? { approve: true, userId: user.sub, email: user.email } : { approve: false })
@@ -134,7 +123,7 @@ export async function qrSignInRoutes(app: FastifyInstance): Promise<void> {
   // A headless box: the phone approves before there is a code to scan, and hands the box the ticket.
   app.post('/api/auth/box/ticket', { preHandler: validateBody(noBody) }, async (req, reply) => {
     const user = req.user!
-    if (!ticketLimit(user.sub)) return tooMany(reply)
+    if (!(await ticketLimit.allows(user.sub))) return tooMany(reply)
     try {
       const out = await issueBoxTicket(user.sub, user.email)
       logger.info('box ticket issued', { userId: user.sub })

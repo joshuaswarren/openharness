@@ -139,9 +139,36 @@ may lack symbolicated stacks until the matching symbols are supplied.
 | `1.0.6 (68)` | 2026-10-16 | TestFlight. Phone tracking: app_start, page opens, phone requests, connect (user/auto) and resume recovery counted; account sign-in sends `app=harness-mobile`; setup sharing on by default. ASC refused it as `1.0.5 (68)`: 1.0.5 had been approved, so it went up as 1.0.6. Built from `feat/mobile-ios-android` at `92152439` |
 | `1.0.7 (69)` | 2026-10-19 | TestFlight. Desktop's harness actions on the phone: clone, fork, change agent, delete with its conversation, stop once its task is done; the New form attaches files, starts a Terminal and says what a held creation waits on; find in terminal; any file sent from the key bar; native-style key caps; hardware-keyboard paste; media previews in the app; remote panes recover after their stream dies; Settings ▸ About links the privacy policy. Went up as 1.0.7 straight away, since 1.0.6 had been submitted. Built from `feat/mobile-ios-android` at `1d2466de` |
 | `1.0.7 (70)` | 2026-10-19 | TestFlight, then submitted for App Store review as 1.0.7. The first set-up step reads "Download and install Harness"; terminal menu rows lose their trailing …. Built from `feat/mobile-ios-android` at `1d4ca45c` |
+| `1.0.8 (71)` | 2026-10-20 | TestFlight. A + after Find's tab chips opens a new harness in a tab of its own; a held New Harness stops asking once Cancel is pressed, and a launch back to work says what it waited on; a locked Harness OS computer set up on its hotspot in one stay; a spoken sign-in code for devices with no screen; parked machines rechecked less often and not in the background; counts flushed on background, first open, new accounts and testers measured. 1.0.7 had been approved, so it went up as 1.0.8. Built (by another session) from `feat/mobile-ios-android` at `7849fd00`. Approved and on sale on the App Store: released 2026-10-20 22:09 UTC (App Store Connect: 1.0.8 `READY_FOR_SALE`, build 71) |
+| `1.0.9 (72)` | 2026-10-21 | TestFlight, then submitted as 1.0.9. The system banner shows while the app is open, and agent questions and turn tiers reach phones over the relay; faster terminal typing over P2P; Change agent hands over the conversation and can switch a busy Claude harness; a Harness OS computer's Version page, its update's restart and Unlock after one; Set up a device under Add computer; a desk tab renamed or closed by holding its chip in Find. Built from `feat/mobile-ios-android` at `9c329760`, the merge of local `main` with origin's #1499 |
+| `1.0.10 (73)` | 2026-10-23 | TestFlight. The phone's first session: task chips, one suggestion with a Send button, the keyboard over its task and a mic that sends the prompt, and Desktop's engine choice; a Harness OS computer signed out, its password changed, SSH turned on; Version lists releases and takes a newer OS release only; a pasted image waits for its transcode before uploading. 1.0.9 had been submitted, so it went up as 1.0.10. Built from `feat/mobile-ios-android` at `3c024672` |
+| `1.0.11 (74)` | 2026-10-26 | TestFlight. Claude Code scroll keeps up with the finger. 1.0.10 is approved, so it went up as 1.0.11 to carry refreshed App Store screenshots. Built from `feat/mobile-ios-android` at `13b9b38b` |
+| `1.0.12 (75)` | 2026-10-30 | TestFlight. A Harness OS computer signs in to GitHub, checks for updates, sets up Intern 3 and offers Computer use; Settings ▸ Experimental with Swarm, off by default; WebSocket reconnects back off; terminal uploads no longer freeze. 1.0.11 had been submitted, so it went up as 1.0.12. Built from `feat/mobile-ios-android` at `3a258bb8` |
+| `1.0.12 (76)` | 2026-10-30 | TestFlight. Set up Intern 3 from Computers goes back to that list when done; in Swarm, a calmer Home, a simpler chat, Not delivered yet and Jump to first unread. Built from `feat/mobile-ios-android` at `3ab12ed5` |
+| `1.0.12 (77)` | 2026-11-02 | TestFlight. Start opens the new computer's harness, with a keep-on warning while updating and a bar while an agent installs; in Swarm, the floating chat composer, invitations, task steps and chat files up to 256 MB. Built from `feat/mobile-ios-android` at `78c63a84` |
+| `1.0.12 (78)` | 2026-11-02 | TestFlight. In Swarm only, nothing else in `mobile/lib` changed since 77: the Buddy tab opens your one Swarm Buddy chat, Home's Sort by and Filter menu and always-on While you were away, a long press on a machine opens its menu. Built from `feat/mobile-ios-android` at `2c6939e6` |
+| `1.0.12 (79)` | 2026-11-03 | TestFlight. In Swarm only, nothing else in `mobile/lib` changed since 78: invitations on Home with Join and Not now, Older chats from Home, a project's number counts only its own chat, the Buddy picker says when a machine is paused. Built from `feat/mobile-ios-android` at `e8620dbe` |
+| `1.0.12 (80)` | 2026-11-03 | TestFlight. The iPhone joins the Intern 3 setup hotspot itself, and Set up Intern 3 reads a computer whose key is not logged yet as connecting, with a bar, on a slow Wi-Fi; in Swarm, the Slack-style Home and chat, Markdown in messages, route rows, terminal notes and proposals drawn as on Desktop, drafts and Not sent kept per account, search, and writes sent with the phone's own sign-in. Signed without its entitlements (see 83), so this build cannot join the setup hotspot itself. Built from `feat/mobile-ios-android` at `7814f059` |
+| `1.0.12 (81)` | 2026-11-04 | TestFlight. Set up Intern 3 tries the hotspot again, checks the Wi-Fi, falls back to Settings, keeps Wi-Fi passwords and says when a setup failed; a stopped agent can be resumed; in Swarm, voice messages, editing and deleting your own message, Mark unread and Remind me, link previews, adding and removing agents, project sharing and settings, and the System, Dark or Light theme. Signed without its entitlements, like 80. Built from `feat/mobile-ios-android` at `4aa17808` |
+| `1.0.12 (82)` | 2026-11-05 | TestFlight. Push notifications (APNs) and fewer repeated question notices. Signed without its entitlements, so it has no push and no setup hotspot: use 83. Built from `feat/mobile-ios-android` at `0c47f4f8` |
+| `1.0.12 (83)` | 2026-11-05 | TestFlight. The same code as 82, the first build signed with its entitlements: `aps-environment` (production) and the setup hotspot. 80 to 82 went up without them because the archive is unsigned and the export signs only what the app carries; `release-ios.sh` now signs them onto the archived app and checks the exported app before it uploads. Built from `feat/mobile-ios-android` at `0c47f4f8` |
+| `1.0.12 (84)` | 2026-11-06 | TestFlight, uploaded from another Mac with `--build-number=84` (#3303). Whether it carries its entitlements was not checked. Built from `main` at `b8b8c8ea` |
+| `1.0.12 (85)`–`(88)` | — | Uploaded outside this record: ASC refused 88 as already used on 2026-11-20. Do not reuse 85–88 on either store |
+| `1.0.12 (89)` | 2026-11-20 | Submitted for App Review as 1.0.12, signed and uploaded with the Xcode account (no API key on that Mac). Change agent moves a conversation between Claude and Codex (#4496); OpenCode 2 delete and the moved-folder engine install on Linux (#4490). Built from `main` at `76871383` |
+| `1.0.13 (90)` | — | Uploaded outside this record: App Store Connect refused 90 as already used on 2026-12-16. Do not reuse 90 on either store |
+| `1.0.13 (91)` | 2026-12-16 | TestFlight. The phone app is **Tim**: its name and logo B on iOS and Android (#5407, #5456). Signed and uploaded with the Xcode account (no API key on this Mac); WebRTC's dSYM missing, as with 49. Built from `main` at `6c238cc7dd` |
+| `1.0.13 (92)` | 2026-12-17 | TestFlight. Tim's framed icon (#5626). Signed and uploaded with the Xcode account (no API key on this Mac); WebRTC's dSYM missing, as with 49 and 91. Built from `main` at `2001bde1c1` |
+| `1.0.14 (93)` | 2026-12-18 | Submitted for App Review as 1.0.14, manual release: it waits after approval until Diego and Ken release it. Same code as TestFlight 1.0.13 (92), only the version bumped; the listing's old Harness-logo screenshot removed (#5611). Built from `main` at `2001bde1c1` |
+| `1.0.15 (94)` | 2026-12-18 | TestFlight only. Shared tabs on the phone (#5627); its phone side needs the new CLI on the owner's computer. Signed and uploaded with the Xcode account. Built from `main` at `6b8a8b9797` |
+| `1.0.15 (95)` | 2026-12-18 | TestFlight only, no App Store submission. A tab holds up to 128 panes (#5642), released with backend v1.5.18 and Tim 1.4.82. Signed and uploaded with the Xcode account; processed `VALID`. Built from `main` at `1dc36c5c54` |
+| `1.0.15 (96)` | 2026-12-20 | TestFlight only, no App Store submission. Phone voice shows the words while you speak, keeps the whole take and retries once through the second transcriber (#5723, #5727, #5734); the emailed sign-in code takes 6 digits (#5739). Signed and uploaded with the Xcode account from the MacBook; Xcode again reported the non-blocking missing WebRTC dSYM. Built from `main` at `3f2f729c55`, with `+96` set only in the release worktree |
+| `1.0.15 (97)` | 2026-12-21 | TestFlight, and the build for App Review on the cancelled 1.0.14 record, as 1.0.15 with MANUAL release (the PM submits). No live words on screen while you speak, the stream kept underneath (#5803, #5805); the phone's Accounts page (#5661, #5802). Signed and uploaded with the Xcode account from the MacBook; Xcode again reported the non-blocking missing WebRTC dSYM. Built from `main` at `11ddcab0e4`, with `+97` set only in the release worktree |
+| `1.0.16 (98)` | 2026-12-22 | TestFlight only, no App Store submission. The phone's Accounts page switches accounts automatically, as the Desktop does, and says how many agents are moving (#5915); Now on a waiting switch stops the turn and switches at once (#5886); a finished switch leaves no row (#5883); an empty usage read says Usage unavailable (#5821). Signed and uploaded with the Xcode account on the Mac Studio. Built from `main` at `a984f0aef7` |
+| `1.0.16 (99)` | 2026-12-22 | TestFlight only, no App Store submission. The phone switches an agent to another account from its page's menu, as a pane does on the Desktop (#5919, needs CLI 0.7.83); it adds, signs in to and removes accounts as the Desktop does, with the Desktop's checked sign-in page (#5942); a new Codex agent picks its account by name, with no folders (#5958). Signed and uploaded with the Xcode account on the Mac Studio. Built from `main` at `80e8e7dc99` |
 
-`pubspec.yaml` is now at `1.0.7+71`, the next build number. Build 70 (1.0.7) is the last upload, to both
-TestFlight and Play (54 went up outside this record, 53 went to Play only); do not upload any of them again. 1.0.1 to 1.0.6 are approved or submitted and 1.0.7 is in review: builds still go up as 1.0.7 until it is approved, then as 1.0.8. Check App Store Connect before uploading if another release has happened meanwhile.
+`pubspec.yaml` is at `1.0.15+95`, but build 98 (1.0.16) is the last uploaded to App Store Connect: **bump the `+N` past 98 before the next upload.**
+Build 99 (1.0.16) is the last build in App Store Connect; 90 was used outside this record. Do not upload 99 or anything below
+it again. Check App Store Connect before uploading if another release has happened meanwhile.
 
 ### Why the app is iPhone-only
 
@@ -163,10 +190,16 @@ version's **Build** section.
 Fill these on *Distribution ▸ iOS App 1.0.0*. Apple will not accept the version while Description,
 Privacy Policy URL, App Privacy, age rating or pricing are blank.
 
+**Name** (30 max)
+
+```
+TIM — Tmux IMproved
+```
+
 **Subtitle** (30 max)
 
 ```
-Your coding agents, anywhere
+Manage AI agents from anywhere
 ```
 
 **Promotional Text** (170 max — editable later without a new build)
@@ -178,33 +211,7 @@ Attach to the coding agents already running on your machines. Same panes, same s
 **Description**
 
 ```
-Harness puts the coding agents running on your own computers in your pocket.
-
-Claude Code, Codex, Cursor and a dozen others already run on your Mac or Linux box. Harness keeps
-each one in a live session on the machine it runs on, and this app attaches to those sessions from
-your phone — the same panes, the same scrollback, exactly where you left them.
-
-WHAT YOU CAN DO
-• Read what an agent is doing right now, from anywhere
-• Type back: answer a prompt, approve a step, send a new instruction
-• Send a photo or screenshot straight into a session
-• Switch between machines and between agents in one list
-• Rename, restart or delete an agent without opening your laptop
-
-HOW IT WORKS
-Sessions live on your machine, not in this app and not on a server. Closing the app, losing signal or
-switching devices changes nothing about what the agent is doing — you reattach and the work is where
-it was.
-
-Everything between your phone and your machine is end-to-end encrypted. Where the network allows it
-the connection is peer-to-peer; where it does not, the relay carries ciphertext it cannot read.
-
-WHAT YOU NEED
-• An Autonomous account
-• At least one Mac or Linux machine running the free Harness CLI, paired to that account
-
-Harness for iPhone is a companion to that setup, not a standalone editor or a general-purpose SSH
-client. Without a paired machine there is nothing for it to attach to.
+At the beach. In a taxi. Away from your desk. Your agents keep working—and you can check progress, answer questions, and give them their next task, right from your phone.
 ```
 
 **Keywords** (100 max, commas, no spaces)
@@ -225,14 +232,17 @@ terminal,tmux,ssh,claude,codex,cursor,coding,agent,developer,remote,shell,devops
 
 ## App Privacy
 
-Answer these from what the code actually does, not from habit. The app has **no third-party SDK**:
-analytics go to Autonomous's own `event_tracking` endpoint (`lib/analytics/`), and crash records are
-written to a local `errors.log` and never leave the device (`lib/core/crash_log.dart`).
+Answer these from what the code actually does, not from habit. Swarm remote notifications have
+been removed: the app no longer registers APNs or FCM tokens and Android no longer bundles the
+Firebase Messaging SDK. Local agent and device notifications remain. Analytics go to Autonomous's own
+`event_tracking` endpoint (`lib/analytics/`), and crash records are written to a local `errors.log`
+and never leave the device (`lib/core/crash_log.dart`).
 
 | Data type | Collected | Linked to the user | Purpose |
 | --- | --- | --- | --- |
 | Contact Info ▸ Email Address | Yes | Yes | App Functionality, Analytics |
 | Identifiers ▸ User ID | Yes | Yes | App Functionality, Analytics |
+| Identifiers ▸ Device ID | Yes | Yes | App Functionality: the device public key identifies an authorized app in the account device log (`lib/viewer/device_log_sync.dart`) |
 | Usage Data ▸ Product Interaction | Yes | Yes | Analytics |
 | Diagnostics | No | — | crash log stays on device |
 
@@ -291,7 +301,7 @@ until someone answers it.
 
 ## Android — Google Play
 
-The Play app is **OpenHarness**, package **`ai.autonomous.harness.android`**. ⚠️ That id is permanent
+The Play app is **TIM — Tmux IMproved**, package **`ai.autonomous.harness.android`**. ⚠️ That id is permanent
 from the first upload on: Play keys the app on it and there is no renaming it afterwards.
 
 ### Build
@@ -301,7 +311,7 @@ bash mobile/scripts/release-android.sh   # -> build/app/outputs/bundle/release/a
 ```
 
 It builds and checks the bundle is signed with the upload key; it does not upload. Play takes the
-`.aab` by hand: Play Console ▸ OpenHarness ▸ *Test and release* ▸ a track ▸ **Create new release**.
+`.aab` by hand: Play Console ▸ TIM — Tmux IMproved ▸ *Test and release* ▸ a track ▸ **Create new release**.
 
 The versionCode is the same `+N` as the iOS build number. Each store keeps its own count, so one `+N`
 can go to both — but Play refuses a versionCode it has seen, exactly as App Store Connect does, so the
@@ -325,7 +335,7 @@ team's password manager.**
 
 ### First release — once
 
-1. **Create app** (Play Console ▸ *Create app*): name `OpenHarness`, default language, *App*, *Free*.
+1. **Create app** (Play Console ▸ *Create app*): name `TIM — Tmux IMproved`, default language, *App*, *Free*.
 2. **App content** — Play will not publish anything to production while one of these is open:
    - *Privacy policy*: required (the app asks for the camera and microphone). Same URL as iOS:
      `https://www.autonomous.ai/privacy`.
@@ -334,15 +344,18 @@ team's password manager.**
    - *Ads*: no. *Content rating*: fill the questionnaire (a utility, no user-generated content shown
      to others). *Target audience*: 18+.
    - *Data safety*: the [App Privacy](#app-privacy) table above, restated — email address and user ID
-     (app functionality, analytics), app interactions (analytics); all encrypted in transit; no data
-     shared with third parties; crash logs stay on the device.
+     (app functionality, analytics), app interactions (analytics), device or other IDs (the device
+     public key: app functionality); all encrypted in transit; no data shared with third parties;
+     crash logs stay on the device.
      ⚠️ **Plus Audio ▸ Voice or sound recordings (app functionality)**, which that table leaves out:
      voice input uploads the recording to the backend's `/api/voice/stt` to be transcribed. Declare it
      *processed ephemerally* only if the backend keeps nothing — TODO(BE): confirm. The same gap is on
      the iOS side (App Privacy ▸ Audio Data). Pictures sent to an agent are not collected: they go end
      to end to the user's own machine, where we cannot read them.
-3. **Store listing**: the iOS subtitle and description fit the short (80) and full (4000) fields;
-   plus a 512×512 icon, a 1024×500 feature graphic, and at least two phone screenshots.
+3. **Store listing**: the same as the App Store's ([Metadata](#metadata--what-goes-in-each-field)): its name, its
+   subtitle as the short description (80 max), its description as the full one (4000 max). Plus the 512×512 icon and
+   the 1024×500 feature graphic in `store/google-play/`, which `scripts/build_play_graphics.py` draws, and at least
+   two phone screenshots.
 4. **Internal testing** first: *Create new release* ▸ upload the `.aab` ▸ add testers by email ▸ share
    the opt-in link. Live for testers within minutes, no review.
 5. **Production**: *Create new release* ▸ same `.aab` (or *Promote release*) ▸ **Send for review**.
@@ -367,3 +380,12 @@ account (Autonomous Inc.) is exempt — check which kind the account is before p
 | `67` (1.0.5) | 2026-10-15 | Built, same code as iOS 1.0.5 (67), with the pubspec briefly set back to `+67`; uploaded by hand, the track it went to is not recorded |
 | `68` (1.0.6) | 2026-10-16 | Built, same code as iOS 1.0.6 (68); to be uploaded by hand |
 | `70` (1.0.7) | 2026-10-19 | Production, sent for review. Same code as iOS 1.0.7 (70): desktop's harness actions (clone, fork, change agent, delete), files in the New form and from the key bar, find in terminal, hardware-keyboard paste, panes that recover after their stream dies |
+| `71` (1.0.8) | 2026-10-20 | Built by another session, same code as iOS 1.0.8 (71); uploaded by hand to Production (reported by the release owner on 2026-10-21) |
+| `72` (1.0.9) | 2026-10-21 | Built, same code as iOS 1.0.9 (72); uploaded by hand, the track it went to is not recorded |
+| `73` (1.0.10) | 2026-10-23 | Built, same code as iOS 1.0.10 (73); to be uploaded by hand |
+| `74` (1.0.11) | 2026-10-26 | Built at a pulled-back pubspec number, same `mobile/` code as iOS 1.0.11 (74); whether it was uploaded is not recorded, so do not reuse 74 |
+| `75` (1.0.12) | 2026-10-30 | Built, same code as iOS 1.0.12 (75); to be uploaded by hand |
+| `78` (1.0.12) | 2026-11-02 | Built, same code as iOS 1.0.12 (78); to be uploaded by hand |
+| `79` (1.0.12) | 2026-11-03 | Built, same code as iOS 1.0.12 (79), from `e8620dbe`; to be uploaded by hand |
+| `86` (1.0.12) | 2026-11-11 | Production, uploaded outside this record (seen in Play Console on 2026-11-20) |
+| `89` (1.0.12) | 2026-11-20 | Production, sent for review. Same code as iOS 1.0.12 (89). Play warned that `ACCESS_WIFI_STATE` made `android.hardware.wifi` required; ignored for 89, declared optional from 90 on |

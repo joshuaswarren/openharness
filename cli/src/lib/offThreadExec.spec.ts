@@ -1,4 +1,7 @@
-import { execFile, execFileSync, spawn } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -6,7 +9,6 @@ import {
   stopProbeWorkerForTest, type ProbeOptions,
 } from './offThreadExec.js'
 import { launchEnvironment, clearLaunchEnvironmentCache } from '../engines/kit/launchExecutable.js'
-import { clearProcessEnvCache, readProcessEnv } from './processEnv.js'
 
 // The real execFile, watched: a probe the route sends to the worker must never reach it on this thread.
 // The worker's own child_process is its thread's, untouched by this mock.
@@ -42,6 +44,27 @@ describe('probes spawned from a worker thread', () => {
     const { error, killed } = await call('sleep', ['5'], { timeout: 100, killSignal: 'SIGKILL' })
     expect(error).toMatchObject({ killed: true, signal: 'SIGKILL' })
     expect(killed).toBe(true)
+  })
+
+  it('fails a probe whose output another process holds at its deadline, with nothing read (#5749)', async () => {
+    // probeExecFile's callers read the error and the output alone. The child answers and exits 0 while a process it
+    // started holds its stdout, so what it printed may not all have arrived.
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const pidFile = join(mkdtempSync(join(tmpdir(), 'held-')), 'holder')
+    const script = `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); require('node:fs').writeFileSync(process.argv[1], String(c.pid)); c.unref(); console.log('answer')`
+    try {
+      const reply = await new Promise<unknown[]>((resolve, reject) => {
+        const bound = setTimeout(() => reject(new Error('still waiting after 3000 ms')), 3_000)
+        execFileOffThread(process.execPath, ['-e', script, pidFile], { timeout: 1_000 }, (...given) => { clearTimeout(bound); resolve(given) })
+      })
+      expect(reply).toEqual([expect.objectContaining({ code: 'ETIMEDOUT', killed: true }), '', '', { timedOut: true, outputHeld: true }])
+      expect(warn.mock.calls).toEqual([['[probe] node: output held open by another process']])
+    } finally {
+      let pid = 0
+      try { pid = Number.parseInt(readFileSync(pidFile, 'utf8'), 10) } catch {}
+      if (pid > 0) try { process.kill(pid) } catch {}
+      warn.mockRestore()
+    }
   })
 
   it('kills a child from the main thread', async () => {
@@ -131,18 +154,7 @@ describe('the route the core turns on', () => {
 })
 
 describe('the probes that called execFile directly', () => {
-  afterEach(() => { clearProcessEnvCache(); clearLaunchEnvironmentCache() })
-
-  it.runIf(process.platform === 'darwin')('reads a process environment through the worker', async () => {
-    enableOffThreadExec()
-    // A Node child with a mark of its own: `ps eww` shows a process's environment as it started, and Apple's
-    // platform binaries (sleep, sh) refuse to show theirs at all.
-    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10_000)'], { env: { ...process.env, HARNESS_PROBE_MARK: 'marked' }, stdio: 'ignore' })
-    try {
-      const env = await readProcessEnv({ pid: child.pid!, startMarker: 'x', executable: process.execPath } as never)
-      expect(env?.HARNESS_PROBE_MARK).toBe('marked')
-    } finally { child.kill() }
-  })
+  afterEach(() => { clearLaunchEnvironmentCache() })
 
   it('captures the launch environment through the worker', async () => {
     enableOffThreadExec()
@@ -154,7 +166,6 @@ describe('the probes that called execFile directly', () => {
     enableOffThreadExec()
     vi.mocked(execFile).mockClear()
     await launchEnvironment('/bin/sh')
-    if (process.platform === 'darwin') await readProcessEnv({ pid: process.pid, startMarker: 'y', executable: process.execPath } as never)
     expect(execFile).not.toHaveBeenCalled()
   })
 })

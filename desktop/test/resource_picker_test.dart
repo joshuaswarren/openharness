@@ -1,5 +1,9 @@
 import 'support/open_harness.dart';
 
+import 'package:harness/usage/remote_usage.dart';
+import 'package:harness/usage/usage_accounts.dart';
+import 'package:harness/usage/usage_window.dart';
+
 import 'dart:io';
 import 'dart:async';
 import 'dart:ui' as ui;
@@ -27,6 +31,7 @@ import 'package:harness/widgets/machine_picker_form.dart';
 import 'package:harness/widgets/swarm_switcher.dart';
 import 'package:harness/widgets/search_result_text.dart';
 import 'package:harness/ws/local_cli_discovery.dart';
+import 'package:harness/widgets/laid_out_list.dart';
 import 'package:xterm/xterm.dart' show TerminalStyle;
 
 import 'keymap_host_test.dart' show MemoryKeymap, key;
@@ -59,8 +64,28 @@ Future<void> tabTo(
   fail('Tab could not reach $target');
 }
 
+/// Explicit CLI reports keep model-search fixtures independent of Desktop defaults.
+class _ReportedModelApp extends ModelManagerTestApp {
+  _ReportedModelApp() : super(ModelManagerConnection());
+
+  @override
+  Future<MachineUsageRead> readMachineUsage(String machineId) async =>
+      MachineUsageRead(
+        MachineUsageOutcome.answered,
+        MachineUsage(
+          machineName: 'This computer',
+          isLocal: true,
+          readings: [
+            for (final provider in UsageProvider.values)
+              ProviderUsage(provider: provider, status: UsageStatus.failed),
+          ],
+        ),
+      );
+}
+
 Future<ModelManagerTestApp> fixture({ModelManagerTestApp? provided}) async {
-  final app = provided ?? ModelManagerTestApp(ModelManagerConnection());
+  final app = provided ?? _ReportedModelApp();
+  await app.modelsMenu.refresh();
   await seedPreviews(app);
   app.adoptSessionForTest(terminal('a69', []));
   app.machineStates['m']!.dsh.replace(const [
@@ -165,8 +190,7 @@ class _MachineApp extends ModelManagerTestApp {
   Future<String?> clearRemotePassword() => change('clear', 'm', '');
 }
 
-class _ModelSelectionApp extends ModelManagerTestApp {
-  _ModelSelectionApp() : super(ModelManagerConnection());
+class _ModelSelectionApp extends _ReportedModelApp {
   bool completeStarts = false;
 
   @override
@@ -1585,7 +1609,7 @@ void main() {
           .widget<ListView>(
             find.descendant(
               of: find.byType(SwarmResourcePreview),
-              matching: find.byType(ListView),
+              matching: find.byType(LaidOutListView),
             ),
           )
           .controller!

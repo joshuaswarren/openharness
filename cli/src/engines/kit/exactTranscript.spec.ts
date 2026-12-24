@@ -1,12 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { linkSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync, type Dirent } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, opendirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, type BigIntStats, type Dirent, type Stats } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { removeLink } from '../../lib/removePath.js'
+import { inoHandle, LARGE_INO, NEAR_INO, withIno } from '../../testing/largeFileId.js'
 
 const clock = vi.hoisted(() => ({ now: 0 }))
 vi.mock('node:perf_hooks', async original => ({ ...await original<object>(), performance: { now: () => clock.now } }))
+vi.mock('node:fs', async original => {
+  const actual = await original<typeof import('node:fs')>()
+  return { ...actual, statSync: vi.fn(actual.statSync), opendirSync: vi.fn(actual.opendirSync) }
+})
 vi.mock('node:fs/promises', async original => {
   const actual = await original<typeof import('node:fs/promises')>()
   return { ...actual, lstat: vi.fn(actual.lstat), opendir: vi.fn(actual.opendir), open: vi.fn(actual.open), realpath: vi.fn(actual.realpath) }
@@ -27,6 +33,23 @@ function file(name: string, body = '{}\n'): string {
 const claude = (folder = 'work', home = path('claude')) => file(join(home, 'projects', folder, `${ID}.jsonl`))
 const codex = (folder = 'day', id = ID) => file(path('codex', 'sessions', folder, `rollout-${ID}.jsonl`),
   JSON.stringify({ type: 'session_meta', payload: { id, cwd: path('work'), source: 'cli' } }) + '\n')
+/** Each named file answers its id in every stat the lookup takes: lstat, statSync and its opened handle (#5007). */
+async function fakeIds(ids: Map<string, bigint>) {
+  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+  const actualSync = await vi.importActual<typeof import('node:fs')>('node:fs')
+  vi.mocked(fs.lstat).mockImplementation((async (...args: Parameters<typeof actual.lstat>) => {
+    const info = await actual.lstat(...args), ino = ids.get(String(args[0]))
+    return ino === undefined ? info : withIno(info, ino)
+  }) as never)
+  vi.mocked(statSync).mockImplementation(((...args: Parameters<typeof actualSync.statSync>) => {
+    const info = actualSync.statSync(...args), ino = ids.get(String(args[0]))
+    return ino === undefined || !info ? info : withIno(info, ino)
+  }) as never)
+  vi.mocked(fs.open).mockImplementation(async (...args) => {
+    const handle = await actual.open(...args), ino = ids.get(String(args[0]))
+    return ino === undefined ? handle : inoHandle(handle, ino)
+  })
+}
 
 beforeEach(async () => {
   clock.now = 0
@@ -35,6 +58,9 @@ beforeEach(async () => {
   vi.mocked(fs.opendir).mockReset().mockImplementation(actual.opendir)
   vi.mocked(fs.open).mockReset().mockImplementation(actual.open)
   vi.mocked(fs.realpath).mockReset().mockImplementation(actual.realpath)
+  const actualSync = await vi.importActual<typeof import('node:fs')>('node:fs')
+  vi.mocked(statSync).mockReset().mockImplementation(actualSync.statSync)
+  vi.mocked(opendirSync).mockReset().mockImplementation(actualSync.opendirSync)
   root = realpathSync(mkdtempSync(join(tmpdir(), 'exact-transcript-')))
   for (const [name, value] of Object.entries({ HOME: path('home'), ADAPTER_DATA_DIR: path('data'),
     ADAPTER_RUNTIME_DIR: path('runtime'), CLAUDE_CONFIG_DIR: path('claude'), CLAUDE_PROJECTS_DIR: path('claude', 'projects'),
@@ -79,6 +105,23 @@ describe('exact resume uses complete native evidence', () => {
     })
     await expect(repair.findResumedTranscript('claude', ID)).rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
   })
+  // A working Claude Code appends to its transcript all the time. The readability check demanded an unchanged size, so a
+  // busy session was held on every pass and Change agent refused it (a lamp-tasks agent, 2026-10-21).
+  it('accepts a transcript its engine appends to while it is checked, but not one replaced by another file', async () => {
+    const transcript = claude()
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    vi.mocked(fs.open).mockImplementation(async (name, flags, mode) => {
+      if (String(name) === transcript) await actual.appendFile(transcript, '{"type":"assistant"}\n')
+      return actual.open(name, flags, mode)
+    })
+    await expect(repair.findResumedTranscript('claude', ID)).resolves.toBe(transcript)
+    vi.mocked(fs.open).mockImplementation(async (name, flags, mode) => {
+      // Moved aside, not deleted: Linux hands a freed inode straight to the next file, which would look like the same one.
+      if (String(name) === transcript) { renameSync(transcript, `${transcript}.old`); writeFileSync(transcript, '{}\n') }
+      return actual.open(name, flags, mode)
+    })
+    await expect(repair.findResumedTranscript('claude', ID)).rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
+  })
   it('uses the Codex header id rather than a coincidental filename substring', async () => {
     codex('wrong', OTHER)
     await expect(repair.findResumedTranscript('codex', ID)).resolves.toBeNull()
@@ -115,6 +158,12 @@ describe('exact resume uses complete native evidence', () => {
     await expect(lookup(Array.from({ length: 65 }, (_, n) => path(String(n))), projects)).rejects.toThrow('session-home limit')
     expect(fs.lstat).not.toHaveBeenCalled()
   })
+  it('refuses two transcripts whose ids round to one Number as ambiguous (#5007)', async () => {
+    const first = claude('first'), second = claude('second')
+    await fakeIds(new Map([[first, LARGE_INO], [second, NEAR_INO]]))
+    await expect(lookup([path('claude', 'projects')], projects))
+      .rejects.toThrow('more than one transcript matches the resumed conversation')
+  })
   it('bounds existing candidates while allowing many proven negative projects', async () => {
     for (let n = 0; n < 80; n++) mkdirSync(path('claude', 'projects', String(n)), { recursive: true })
     const exact = claude()
@@ -144,6 +193,33 @@ describe('exact resume uses complete native evidence', () => {
     await expect(lookup([path('first'), path('second')], projects, { accepts: async () => {
       file(path('first', 'work', `${ID}.jsonl`)); return true
     } })).rejects.toThrow('pool changed')
+  })
+  // A Windows folder's size is 0 and its times move per ~15.6 ms tick, so its stat cannot show an entry added within one
+  // tick (#4924). The folder's first stat answers every later one, as one tick does; the proof was taken by lstat.
+  it('holds a transcript added in an already listed folder in the same tick', async () => {
+    mkdirSync(path('first')); file(path('second', `${ID}.jsonl`))
+    // Dated ahead: an mtime ahead of the clock is always inside the racy window, so a stall cannot age the frozen folder out of it (#4924).
+    const future = new Date(Date.now() + 60_000); utimesSync(path('first'), future, future)
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    const actualSync = await vi.importActual<typeof import('node:fs')>('node:fs')
+    let held: Stats | BigIntStats | undefined
+    vi.mocked(fs.lstat).mockImplementation((async (...args: Parameters<typeof actual.lstat>) => {
+      const info = await actual.lstat(...args)
+      return String(args[0]) === path('first') ? held ??= info : info
+    }) as never)
+    vi.mocked(statSync).mockImplementation(((...args: Parameters<typeof actualSync.statSync>) =>
+      String(args[0]) === path('first') && held ? held : actualSync.statSync(...args)) as never)
+    await expect(lookup([path('first'), path('second')], walk, { accepts: async () => {
+      file(path('first', `${ID}.jsonl`)); return true
+    } })).rejects.toThrow('pool changed')
+  })
+  it('proves a folder older than the racy window without listing it again', async () => {
+    const found = file(path('first', `${ID}.jsonl`))
+    // Its last change is 60 s old, outside the racy window (#4924), so its stamp proves the listing.
+    const past = new Date(Date.now() - 60_000)
+    utimesSync(path('first'), past, past)
+    await expect(lookup([path('first')], walk)).resolves.toBe(found)
+    expect(vi.mocked(opendirSync).mock.calls.filter(([name]) => String(name) === path('first'))).toHaveLength(0)
   })
   it('rechecks a previously absent root', async () => {
     file(path('second', 'work', `${ID}.jsonl`))
@@ -218,9 +294,9 @@ describe('exact resume uses complete native evidence', () => {
     symlinkSync(path('target-a'), path(engine))
     const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
     vi.mocked(fs.open).mockImplementation(async (name, flags, mode) => {
-      rmSync(path(engine)); symlinkSync(path('target-b'), path(engine))
+      removeLink(path(engine)); symlinkSync(path('target-b'), path(engine))
       const handle = await actual.open(name, flags, mode)
-      rmSync(path(engine)); symlinkSync(path('target-a'), path(engine))
+      removeLink(path(engine)); symlinkSync(path('target-a'), path(engine))
       return handle
     })
     await expect(repair.findResumedTranscript(engine, ID, { cwd })).rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
@@ -261,9 +337,9 @@ describe('exact resume uses complete native evidence', () => {
     ;(await import('../../lib/engineHomes.js')).adoptHomes({ CLAUDE_CONFIG_DIR: path('moved') })
     const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
     vi.mocked(fs.opendir).mockImplementationOnce(async (name, options) => {
-      rmSync(alias); symlinkSync(target('target-b'), alias)
+      removeLink(alias); symlinkSync(target('target-b'), alias)
       const directory = await actual.opendir(name, options)
-      rmSync(alias); symlinkSync(target('target-a'), alias)
+      removeLink(alias); symlinkSync(target('target-a'), alias)
       return directory
     })
     await expect(repair.findResumedTranscript('claude', ID)).rejects.toThrow('alias changed during lookup')
@@ -285,7 +361,7 @@ describe('exact resume uses complete native evidence', () => {
       return { async *[Symbol.asyncIterator]() { yield* entries } } as never
     })
     vi.mocked(fs.open).mockImplementation(async (name, flags, mode) => {
-      if (String(name) === second) { rmSync(alias); symlinkSync(kind === 'accepted' ? other : cwd, alias) }
+      if (String(name) === second) { removeLink(alias); symlinkSync(kind === 'accepted' ? other : cwd, alias) }
       return actual.open(name, flags, mode)
     })
     await expect(repair.findResumedTranscript('pi', ID, { cwd })).rejects.toThrow('workspace identity changed')

@@ -1,4 +1,4 @@
-import { LAUNCH_ERROR_CODES, LAUNCH_ERROR_FAMILIES, PRODUCT_FEEDBACK, PRODUCT_FEEDBACK_REASONS, PRODUCT_FEEDBACK_OUTCOMES, PRODUCT_USAGE_ACTIONS, PRODUCT_USAGE_ADD_PHONE_OPENINGS, PRODUCT_USAGE_AUTOMATIC_ACTIONS, PRODUCT_USAGE_FLOWS, PRODUCT_USAGE_LONG_FLOWS, PRODUCT_USAGE_LONG_MEASURES, PRODUCT_USAGE_ONBOARDING_MARKS, PRODUCT_USAGE_SETUP_FLOWS, PRODUCT_USAGE_SURFACES, PRODUCT_USAGE_UI_SURFACES, PRODUCT_USAGE_USER_OPENED_ACTIONS } from '../types/productUsage.js'
+import { LAUNCH_ERROR_CODES, LAUNCH_ERROR_FAMILIES, PRODUCT_FEEDBACK, PRODUCT_FEEDBACK_REASONS, PRODUCT_FEEDBACK_OUTCOMES, PRODUCT_USAGE_ACTIONS, PRODUCT_USAGE_ADD_PHONE_OPENINGS, PRODUCT_USAGE_AUTOMATIC_ACTIONS, PRODUCT_USAGE_FLOWS, PRODUCT_USAGE_LONG_FLOWS, PRODUCT_USAGE_LONG_MEASURES, PRODUCT_USAGE_ONBOARDING_MARKS, PRODUCT_USAGE_PHONE_OFFER_SKIP_REASONS, PRODUCT_USAGE_SETUP_FLOWS, PRODUCT_USAGE_SIGN_IN_END_REASONS, PRODUCT_USAGE_SURFACES, PRODUCT_USAGE_UI_SURFACES, PRODUCT_USAGE_USER_OPENED_ACTIONS } from '../types/productUsage.js'
 import { DAILY_PRODUCT_METRICS } from './dailyProductUsage.js'
 
 type Row = { dayUtc: Date; metric: string; value: number }
@@ -75,11 +75,15 @@ export function dailyProductReview(rows: Row[], now: Date) {
   const retention = [1, 7, 28].map(lag => {
     const cohorts = Array.from({ length: 7 }, (_, i) => {
       const stamp = today - (lag + 7 - i) * DAY, cohort = byDay.get(dayKey(stamp)) ?? {}
+      const followUp = byDay.get(dayKey(stamp + lag * DAY)) ?? {}
       const denominator = cohort.working_installation_days ?? 0
-      const followUpObserved = (byDay.get(dayKey(stamp + lag * DAY))?.working_installation_days ?? 0) > 0
+      const followUpObserved = (followUp.working_installation_days ?? 0) > 0
       // Older collectors reported work but had no D28 counter. Their missing metric is unknown, not zero retention.
       const measurementAvailable = lag !== 28 || (cohort.measurement_v2_installation_days ?? 0) > 0
-      const returned = denominator && followUpObserved && measurementAvailable ? cohort[`d${lag}_returning_work_installations`] ?? 0 : null
+      // The gateway counts a D7 and a D28 return on the return day: dated on its cohort's, the report would be past
+      // the receipt window. A D1 return stays on its cohort's day.
+      const counted = lag === 1 ? cohort : followUp
+      const returned = denominator && followUpObserved && measurementAvailable ? counted[`d${lag}_returning_work_installations`] ?? 0 : null
       return { day: dayKey(stamp), workingInstallations: denominator || null, returned, measurementAvailable,
         percent: returned === null ? null : rate(returned, denominator) }
     })
@@ -114,9 +118,14 @@ export function dailyProductReview(rows: Row[], now: Date) {
           ...(channel === 'ui' && surface === 'phone' && (PRODUCT_USAGE_LONG_FLOWS as readonly string[]).includes(flow)
             ? { over1mBuckets: Object.fromEntries(PRODUCT_USAGE_LONG_MEASURES.map(bucket => [bucket, c[`${prefix}${bucket}`] ?? (started ? 0 : null)])) } : {}),
           ...(channel === 'ui' ? marksOf(prefix) : {}),
-          // Beside the Desktop's Add Phone card, every way Add Phone was opened: the card's own button is `offer`.
+          // Beside the Desktop's signed-out sign-in: why each one that did not go through ended.
+          ...(channel === 'setup' && surface === 'desktop' && flow === 'sign_in'
+            ? { endReasons: Object.fromEntries(PRODUCT_USAGE_SIGN_IN_END_REASONS.map(reason => [reason, c[`setup_desktop_sign_in_reason_${reason}`] ?? 0])) } : {}),
+          // Beside the Desktop's card: openings, new phones by opening, and reasons a card did not show.
           ...(channel === 'ui' && surface === 'desktop' && flow === 'phone_offer'
-            ? { addPhoneOpenings: Object.fromEntries(PRODUCT_USAGE_ADD_PHONE_OPENINGS.map(opening => [opening, c[`ui_desktop_add_phone_${opening}`] ?? 0])) } : {}),
+            ? { addPhoneOpenings: Object.fromEntries(PRODUCT_USAGE_ADD_PHONE_OPENINGS.map(opening => [opening, c[`ui_desktop_add_phone_${opening}`] ?? 0])),
+              addPhonePaired: Object.fromEntries(PRODUCT_USAGE_ADD_PHONE_OPENINGS.map(opening => [opening, c[`ui_desktop_add_phone_paired_${opening}`] ?? 0])),
+              phoneOfferSkipped: Object.fromEntries(PRODUCT_USAGE_PHONE_OFFER_SKIP_REASONS.map(reason => [reason, c[`ui_desktop_phone_offer_skipped_${reason}`] ?? 0])) } : {}),
           interpretation: channel === 'setup'
             ? 'Optional signed-out app-session counts, untrusted and self-selected. No cross-step linkage, unique people or signup conversion. Web pre-sign-in is not collected.'
             : 'Observed app operations, possibly automatic. Missing outcomes include closed apps, offline reports and choice changes; absence is not failure. Viewer opening is not page rendering; update staging is not successful relaunch.',

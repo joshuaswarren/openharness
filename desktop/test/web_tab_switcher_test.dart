@@ -116,7 +116,9 @@ void main() {
     expect(app.activeSwarmId, first);
 
     final count = app.swarms.length;
-    await tester.tap(find.byKey(const ValueKey('web-new-tab-button')));
+    await tester.tap(find.byKey(const ValueKey('web-new-menu-button')));
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.byKey(const ValueKey('web-menu:swarm.new')));
     await tester.pump(const Duration(milliseconds: 100));
     expect(app.swarms.length, count + 1);
 
@@ -167,11 +169,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
     expect(app.panes.map((pane) => pane.id), [100, 101]);
 
-    await tester.tap(find.byKey(const ValueKey('web-app-menu-button')));
+    await tester.tap(find.byKey(const ValueKey('web-new-menu-button')));
     await tester.pump(const Duration(milliseconds: 100));
-    // The phone menu carries Store (its bar has no Store button), not Add phone.
+    // The phone menu carries Store: its bar has no Store button.
     expect(find.byKey(const ValueKey('web-menu:app.store')), findsOneWidget);
-    expect(find.byKey(const ValueKey('web-menu:app.add_phone')), findsNothing);
     await capture(tester, 'web-phone-app-menu');
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -193,18 +194,17 @@ void main() {
         find.byKey(const ValueKey('workspace-subscription-usage')),
         findsNothing,
       );
-      // Beside it, Download app alone: Share is off until asked for.
-      expect(
-        tester.getRect(find.byKey(footer)).right,
-        lessThanOrEqualTo(tester.getRect(find.byType(WebDownloadButton)).left),
-      );
+      // Nothing beside it: a test runs as Android, a phone, whose download
+      // is the store bar's (a computer's footer: web_footer_bar_test), and
+      // Share is off until asked for.
+      expect(find.byType(WebDownloadButton), findsNothing);
       expect(
         find.byKey(const ValueKey('workspace-share-button')),
         findsNothing,
       );
 
       // One harness drawn alone still has a desk to split: the menu offers it.
-      await tester.tap(find.byKey(const ValueKey('web-app-menu-button')));
+      await tester.tap(find.byKey(const ValueKey('web-new-menu-button')));
       await tester.pump(const Duration(milliseconds: 100));
       expect(
         find.byKey(const ValueKey('web-menu:pane.split_right')),
@@ -236,6 +236,65 @@ void main() {
     },
   );
 
+  const barControls = [
+    'web-tab-switcher',
+    'web-new-menu-button',
+    'swarm-search-button',
+    'workspace-notifications-button',
+  ];
+
+  testWidgets('a phone bar is a finger wide at every control, its icons not', (
+    tester,
+  ) async {
+    final app = await mount(tester, const Size(360, 740));
+    final bar = tester.getRect(find.byKey(const ValueKey('workspace-tab-bar')));
+    final rects = <Rect>[];
+    for (final key in barControls) {
+      final control = find.byKey(ValueKey(key));
+      final rect = tester.getRect(control);
+      expect(rect.width, greaterThanOrEqualTo(44), reason: key);
+      expect(rect.height, greaterThanOrEqualTo(44), reason: key);
+      // Inside the bar: a bigger target never reaches into the pane below.
+      expect(bar.contains(rect.topLeft), isTrue, reason: key);
+      expect(bar.contains(rect.bottomRight - const Offset(1, 1)), isTrue);
+      for (final other in rects) {
+        expect(rect.overlaps(other), isFalse, reason: key);
+      }
+      rects.add(rect);
+    }
+    for (final key in ['swarm-search-button']) {
+      final icon = tester.widget<Icon>(
+        find.descendant(
+          of: find.byKey(ValueKey(key)),
+          matching: find.byType(Icon),
+        ),
+      );
+      // The phone bar's one icon size (Huy, 2026-11-02), still well under the target.
+      expect(icon.size, 20, reason: key);
+    }
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
+  testWidgets('a wide window keeps the mouse-sized bar controls', (
+    tester,
+  ) async {
+    final app = await mount(tester, const Size(1280, 800));
+    for (final key in ['swarm-search-button']) {
+      expect(tester.getSize(find.byKey(ValueKey(key))).height, 28);
+      final icon = tester.widget<Icon>(
+        find.descendant(
+          of: find.byKey(ValueKey(key)),
+          matching: find.byType(Icon),
+        ),
+      );
+      expect(icon.size, 16, reason: key);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    app.dispose();
+  });
+
   testWidgets('a wide window keeps the grid of harnesses', (tester) async {
     final app = await mount(tester, const Size(1280, 800), harnesses: 3);
     expect(find.text('Agent 0').hitTestable(), findsOneWidget);
@@ -248,10 +307,12 @@ void main() {
   testWidgets('a wide window keeps the row of tabs', (tester) async {
     final app = await mount(tester, const Size(1280, 800));
     expect(find.byKey(const ValueKey('web-tab-switcher')), findsNothing);
-    expect(find.byKey(const ValueKey('swarm-store-button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('swarm-search-button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('swarm-store-button')), findsNothing);
     expect(
       find.byKey(const ValueKey('workspace-subscription-usage')),
-      findsOneWidget,
+      findsNothing,
+      reason: 'No CLI usage report was supplied by this fixture',
     );
     expect(
       find.byKey(const ValueKey('workspace-machine-resources')),

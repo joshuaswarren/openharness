@@ -4,17 +4,27 @@ import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installedDsh } from '../../dsh/installed.js'
 import { createAndRegisterPane } from '../../lib/createAgentPane.js'
+import { WindowsBatchLaunchRefused } from '../../lib/windows/launch.js'
 import { enginePathOverride } from '../../lib/engineBin.js'
-import { buildEngineLaunchArgv, refusePermissionFlagIfUnsupported, supportsNamedAgent } from '../../lib/engineLaunch.js'
+import { windowsAfterExit } from '../../lib/windows/engineStart.js'
+import { buildEngineLaunchArgv, engineLaunchEnv, launchAttempts, refusePermissionFlagIfUnsupported, supportsNamedAgent } from '../../lib/engineLaunch.js'
 import { planFork } from '../../lib/forkAgent.js'
-import { prepareInstructionWrites } from '../../scm/scmProjects.js'
+import { prepareInstructionWrites } from '../../scm/launch.js'
 import type { RegisteredSession } from '../../lib/registry.js'
 import { createAgentForker, type ForkAgentDeps } from './fork.js'
 import type { NativeLaunch } from '../../engines/nativeLaunch.js'
 import { createLaunchHelpers } from './launch.js'
 import { GUEST_HARNESS_REFUSAL } from '../guestPolicy.js'
+import { missingHookScript } from '../../engines/kit/notifyHooks.js'
+import { FOLDER_NOT_ANSWERING, folderNotAnswering } from '../../lib/workspaceCheck.js'
 
+// Real native preparation asks the fixture engine for its help: answered in this process (testing/engineHelpInProcess.ts).
+vi.mock('node:child_process', async (real) => (await import('../../testing/engineHelpInProcess.js')).withEngineHelp(await real<typeof import('node:child_process')>()))
 vi.mock('../../dsh/installed.js', () => ({ installedDsh: vi.fn(() => undefined) }))
+vi.mock('../../lib/workspaceCheck.js', async real => {
+  const actual = await real<typeof import('../../lib/workspaceCheck.js')>()
+  return { ...actual, folderNotAnswering: vi.fn(actual.folderNotAnswering) }
+})
 
 // OpenCode's version probe is its own code, loaded for an OpenCode launch alone; a test may say it could not be.
 vi.mock('../../engines/inProcess.js', async (real) => {
@@ -29,14 +39,17 @@ vi.mock('../../lib/engineLaunch.js', async (real) => ({
   ...await real<object>(),
   buildEngineCommandArgv: vi.fn(() => ['claude']),
   buildEngineLaunchArgv: vi.fn(() => ['zsh', '-lc', 'claude']),
+  engineLaunchEnv: vi.fn(() => undefined),
+  launchAttempts: vi.fn((first: string[]) => () => first),
   namedAgentArgs: vi.fn((_engine: string, agent: string) => ['--agent', agent]),
   refusePermissionFlagIfUnsupported: vi.fn(async () => null),
   supportsNamedAgent: vi.fn(() => true),
 }))
-vi.mock('../../scm/scmProjects.js', async (real) => {
-  const actual = await real<typeof import('../../scm/scmProjects.js')>()
+vi.mock('../../scm/launch.js', async (real) => {
+  const actual = await real<typeof import('../../scm/launch.js')>()
   return { ...actual, prepareInstructionWrites: vi.fn(actual.prepareInstructionWrites) }
 })
+vi.mock('../../engines/kit/notifyHooks.js', async (real) => ({ ...await real<object>(), missingHookScript: vi.fn(() => null) }))
 vi.mock('../../lib/forkAgent.js', async (real) => ({ ...await real<object>(), planFork: vi.fn(() => ({ ok: true, level: 'native', forkSessionId: 's1' })) }))
 
 const launchDsh = vi.fn<ForkAgentDeps['dshLaunch']['launch']>(async () => ({ ok: true, launch: { env: { HARNESS_DSH: 'blender' }, args: ['--dsh'] } }))
@@ -53,7 +66,7 @@ const pending = { agentId: 'f1', sessionId: '', engine: 'claude' } as Registered
 
 function setup(row: RegisteredSession | null = source(), over: Partial<ForkAgentDeps> = {}) {
   const deps: ForkAgentDeps = {
-    tmuxBackend: {} as ForkAgentDeps['tmuxBackend'],
+    createBackend: {} as ForkAgentDeps['createBackend'],
     registry: { byAgent: vi.fn(() => row ?? undefined) } as unknown as ForkAgentDeps['registry'],
     mirror: {
       isBusy: vi.fn(() => false),
@@ -64,7 +77,7 @@ function setup(row: RegisteredSession | null = source(), over: Partial<ForkAgent
     pendingForkInherit: new Map(),
     watchNewPane: vi.fn(async () => {}),
     announceSession: vi.fn(),
-    attachDsh: vi.fn(),
+    attach: vi.fn(),
     prepareApiTools: vi.fn(),
     // What a restart or a resume relaunches the row with (launch.ts): a Codex profile's CODEX_HOME here.
     relaunchOverrides: vi.fn(async (session: RegisteredSession) => ({
@@ -83,7 +96,8 @@ describe('forking an agent', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {})
     vi.mocked(createAndRegisterPane).mockReset().mockResolvedValue({ ok: true, spawned: { runtime: { paneId: '%3' } }, pending } as never)
   })
-  afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks() })
+  // A launch or an installed harness one test queued and never used answers no other test.
+  afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); launchDsh.mockReset(); vi.mocked(installedDsh).mockReset(); vi.mocked(folderNotAnswering).mockReset() })
 
   it.each(['initial', 'source', 'inspect', 'harness', 'overrides', 'hooks', 'permission', 'instructions'] as const)(
     'cannot dispatch a fork whose original owner is revoked during %s', async stage => {
@@ -125,6 +139,23 @@ describe('forking an agent', () => {
     expect(createAndRegisterPane).not.toHaveBeenCalled()
   })
 
+  // Review of #3954: a fork held by a missing notify.mjs said "Waiting to confirm…", which waiting never changes.
+  it('names a missing notify.mjs, and what to do, where a held fork says why', async () => {
+    vi.mocked(missingHookScript).mockReturnValue('/opt/harness/hook/notify.mjs')
+    try {
+      const launch = { current: () => true, environment: { HOME: root }, opencodeMajor: 1 } as unknown as NativeLaunch
+      const run = setup(source(), {
+        native: async () => ({ ok: true, launch }),
+        relaunchOverrides: async () => ({ ok: true, overrides: { native: launch, env: {}, extraArgs: [], clearEnv: [] } }),
+        prepareNative: async () => false,
+      })
+      expect(await run.fork({ agentId: 'a1', name: null, prompt: null })).toEqual({ ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native',
+        detail: 'Harness’s hook script is missing (/opt/harness/hook/notify.mjs). Reinstall Harness, then start the agent again.' })
+      expect(missingHookScript).toHaveBeenLastCalledWith('claude')
+      expect(createAndRegisterPane).not.toHaveBeenCalled()
+    } finally { vi.mocked(missingHookScript).mockReturnValue(null) }
+  })
+
   it('holds unavailable native preparation without touching the source or opening a pane', async () => {
     const native = vi.fn(async () => ({ ok: false as const, error: 'NATIVE_LAUNCH_HELD' as const, unavailable: 'native' as const, detail: 'Installing' }))
     const run = setup(source(), { native })
@@ -156,29 +187,74 @@ describe('forking an agent', () => {
 
   it.each(['claude', 'codex'] as const)('keeps real %s launch preparation authorized and records its final harness-selected home', async engine => {
     const executable = await import('../../engines/kit/launchExecutable.js')
+    // An engine that runs (the child_process mock above): a launch that names no mode still asks for its help.
     vi.spyOn(executable, 'captureLaunchExecutable').mockResolvedValue({ state: 'ready',
       executable: { command: '/fixture/engine', identity: 'fixture', current: () => true },
       environment: { HOME: root, PATH: '/fixture/bin' },
     })
     const { inspectNativeLaunch } = await import('../../engines/nativeLaunch.js')
     const prepareNative = (native: NativeLaunch, current: () => boolean, environment?: Readonly<Record<string, string>>, clear?: readonly string[]) => native.prepareHooks(0, current, environment, clear)
-    const helpers = createLaunchHelpers({ authority: () => () => true, prepareApiTools: vi.fn(), setGridLaunch: vi.fn(), setTail: vi.fn(),
+    const helpers = createLaunchHelpers({ authority: () => () => true, prepareApiTools: vi.fn(), setGridLaunch: vi.fn(), prepareResume: async () => ({ repairedItems: 0 }), readRunning: async () => null, runningHosted: () => false,
       launchOverridesDeps: { native: (engine, source) => inspectNativeLaunch(engine, source), prepareNative,
         machine: () => ({ hermesSystemManaged: false }), gridLaunch: vi.fn(), writeGridConfigDir: vi.fn(),
-        tmuxSupportsSessionEnv: async () => true, installCodexHooks: async () => true,
+        capabilities: async () => ({ sessionEnv: true }), installCodexHooks: async () => true,
       },
     })
     const finalHome = join(root, 'harness-codex')
     vi.mocked(installedDsh).mockReturnValueOnce({ manifest: { name: 'Fixture' } } as never)
     launchDsh.mockResolvedValueOnce({ ok: true, launch: { env: { CODEX_HOME: finalHome }, args: [] } })
     const run = setup(source({ engine, codexHome: join(root, 'selected-codex'), dsh: 'fixture/tools' }), { native: (engine, source) => inspectNativeLaunch(engine, source), prepareNative, relaunchOverrides: helpers.relaunchOverrides })
-    expect(await run.fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    const forked = await run.fork({ agentId: 'a1', name: null, prompt: null })
+    expect(forked, JSON.stringify(forked)).toMatchObject({ ok: true })
     expect(executable.captureLaunchExecutable).toHaveBeenCalledOnce()
     const request = vi.mocked(createAndRegisterPane).mock.calls[0]![0]
     expect(request.current?.()).toBe(true)
     expect(request.env?.HOME).toBe(root)
     expect(request.env?.CODEX_HOME).toBe(finalHome)
     if (engine === 'codex') expect(request.codexHome).toBe(finalHome)
+  })
+
+  it('builds a retry pane\'s launch again with the same options, as the first pane\'s shell removed its one-time file', async () => {
+    expect(await setup().fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0].argv).toBe(vi.mocked(launchAttempts).mock.results.at(-1)!.value)
+    const [first, build] = vi.mocked(launchAttempts).mock.calls.at(-1)!
+    const built = vi.mocked(buildEngineLaunchArgv).mock.results.length
+    expect(first).toBe(vi.mocked(buildEngineLaunchArgv).mock.results[built - 1]!.value)
+    expect(build()).toBe(vi.mocked(buildEngineLaunchArgv).mock.results[built]!.value)
+    expect(vi.mocked(buildEngineLaunchArgv).mock.calls[built]).toEqual(vi.mocked(buildEngineLaunchArgv).mock.calls[built - 1])
+  })
+
+  it('keeps its source\'s Claude account on its row', async () => {
+    expect(await setup(source({ claudeHome: '/profiles/work' })).fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0].claudeHome).toBe('/profiles/work')
+  })
+
+  // A fork launches with its source's flags (relaunchOverrides): its row records them, so its effort is read as launched
+  // and a restart of the fork launches with them again (review of #4090).
+  it('records the model and effort its source was launched with on the fork\'s row', async () => {
+    expect(await setup(source({ launchModel: { model: 'opus', effort: 'xhigh' } })).fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0].launchModel).toEqual({ model: 'opus', effort: 'xhigh' })
+    vi.mocked(createAndRegisterPane).mockClear()
+    expect(await setup(source()).fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0]).not.toHaveProperty('launchModel')
+  })
+
+  // The receipt a launch the native guard holds is recovered from (registry.ts `creationId`).
+  it('records the fork receipt\'s id on the fork\'s row', async () => {
+    const prepared = await setup().fork.prepare({ agentId: 'a1', name: null, prompt: null, creationId: 'fork-0123456789abcdef' },
+      { id: 'harness-claude-fixture', label: 'harness-claude-fixture', current: () => true, hold: vi.fn() })
+    expect(prepared.ok && await prepared.dispatch()).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0].creationId).toBe('fork-0123456789abcdef')
+  })
+
+  it('records none for a fork asked without one', async () => {
+    expect(await setup().fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    const prepared = await setup().fork.prepare({ agentId: 'a1', name: null, prompt: null },
+      { id: 'receipt-like-authority-id', label: 'harness-claude-fixture', current: () => true, hold: vi.fn() })
+    expect(prepared.ok && await prepared.dispatch()).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls.map(([request]) => request)).toEqual([
+      expect.not.objectContaining({ creationId: expect.anything() }), expect.not.objectContaining({ creationId: expect.anything() }),
+    ])
   })
 
   it('does not open instruction files or install API notes while its harness waits for the Store', async () => {
@@ -191,8 +267,55 @@ describe('forking an agent', () => {
     expect(createAndRegisterPane).not.toHaveBeenCalled()
   })
 
+  it('sends the launch\'s Windows variables (no /usr/bin/env there) with the pane env', async () => {
+    vi.mocked(engineLaunchEnv).mockReturnValueOnce({ HARNESS_NATIVE_FIXTURE: 'token' })
+    expect(await setup(source()).fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0].env).toMatchObject({ HARNESS_NATIVE_FIXTURE: 'token' })
+  })
+
+  it('starts a Windows fork in the source\'s folder, its pane becoming the person\'s shell after it', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+      expect(await setup(source()).fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ ok: true })
+    } finally { Object.defineProperty(process, 'platform', platform) }
+    const cleared = (vi.mocked(buildEngineLaunchArgv).mock.calls.at(-1)![1] as { clearEnv?: string[] }).clearEnv ?? []
+    expect(vi.mocked(createAndRegisterPane).mock.calls[0]![0].paneLaunch).toMatchObject({ cwd: work, afterExit: windowsAfterExit('claude'),
+      ...(cleared.length ? { clearInherited: cleared } : {}), env: { GRID_NO_UPDATE_CHECK: '1' } })
+  })
+
+  it('refuses a batch-file engine on Windows whose first message cmd.exe would read, by name', async () => {
+    vi.mocked(buildEngineLaunchArgv).mockImplementationOnce(() => { throw new WindowsBatchLaunchRefused('claude', 'C:\\tools\\claude.cmd') })
+    expect(await setup(source()).fork({ agentId: 'a1', name: null, prompt: 'a & b' })).toMatchObject({ ok: false, error: 'ENGINE_LAUNCH_REFUSED', detail: expect.stringContaining('claude.cmd') })
+    expect(createAndRegisterPane).not.toHaveBeenCalled()
+    vi.mocked(buildEngineLaunchArgv).mockImplementationOnce(() => { throw new Error('fixture') })
+    await expect(setup(source()).fork({ agentId: 'a1', name: null, prompt: null })).rejects.toThrow('fixture')
+  })
+
+  it('a source folder whose computer does not answer is refused before the fork is planned', async () => {
+    const dead = join(root, 'dead')
+    vi.mocked(folderNotAnswering).mockImplementation(async path => path === dead
+      ? { ok: false, error: 'CWD_NOT_FOUND', detail: FOLDER_NOT_ANSWERING } : null)
+    vi.mocked(installedDsh).mockReturnValue({ manifest: { name: 'Fixture' } } as never)
+    expect(await setup(source({ cwd: dead, dsh: 'fixture/tools' })).fork({ agentId: 'a1', name: null, prompt: null }))
+      .toEqual({ ok: false, error: 'CWD_NOT_FOUND', detail: FOLDER_NOT_ANSWERING })
+    expect(planFork).not.toHaveBeenCalled()
+    expect(launchDsh).not.toHaveBeenCalled()
+    expect(createAndRegisterPane).not.toHaveBeenCalled()
+  })
+
+  it('the source changed while its folder was asked', async () => {
+    let owns = true
+    vi.mocked(folderNotAnswering).mockImplementation(async path => { if (path === work) owns = false; return null })
+    expect(await setup(source(), { authority: () => () => owns }).fork({ agentId: 'a1', name: null, prompt: null }))
+      .toMatchObject({ ok: false, error: 'AGENT_CHANGED' })
+    expect(planFork).not.toHaveBeenCalled()
+    expect(createAndRegisterPane).not.toHaveBeenCalled()
+  })
+
   it('refuses without tmux, an agent, a folder, or with a grid or a turn in progress', async () => {
-    expect(await setup(source(), { tmuxBackend: null }).fork({ agentId: 'a1', name: null, prompt: null })).toEqual({ ok: false, error: 'TMUX_UNAVAILABLE' })
+    expect(await setup(source(), { createBackend: null }).fork({ agentId: 'a1', name: null, prompt: null })).toEqual({ ok: false, error: 'TMUX_UNAVAILABLE' })
+    expect(await setup(source(), { createBackend: null, noBackendCode: 'PTY_HOST_UNAVAILABLE' }).fork({ agentId: 'a1', name: null, prompt: null })).toEqual({ ok: false, error: 'PTY_HOST_UNAVAILABLE' })
     expect(await setup(null).fork({ agentId: 'a1', name: null, prompt: null })).toEqual({ ok: false, error: 'AGENT_NOT_FOUND' })
     // A guest's harness: a fork would start as the owner, with the guest's conversation.
     expect(await setup(source({ guest: 'kim@acme.io' })).fork({ agentId: 'a1', name: null, prompt: null })).toEqual(GUEST_HARNESS_REFUSAL)
@@ -204,6 +327,16 @@ describe('forking an agent', () => {
     const busy = setup()
     vi.mocked(busy.deps.mirror.isBusy).mockReturnValue(true)
     expect(await busy.fork({ agentId: 'a1', name: null, prompt: null })).toMatchObject({ error: 'AGENT_BUSY' })
+    expect(createAndRegisterPane).not.toHaveBeenCalled()
+  })
+
+  it('a local run is not forked', async () => {
+    const native = vi.fn()
+    const { deps, fork } = setup(source({ engine: 'openclaw', openclawLocal: work }), { native })
+    expect(await fork.prepare({ agentId: 'a1', name: null, prompt: null }, { id: 'fixture', label: 'harness-openclaw-fixture', current: () => true, hold: vi.fn() }))
+      .toEqual({ ok: false, error: 'FORK_UNSUPPORTED', detail: 'This run cannot be forked.' })
+    expect(native).not.toHaveBeenCalled()
+    expect(deps.relaunchOverrides).not.toHaveBeenCalled()
     expect(createAndRegisterPane).not.toHaveBeenCalled()
   })
 
@@ -248,6 +381,19 @@ describe('forking an agent', () => {
     expect(options).toMatchObject({ firstPrompt: 'You are continuing…' })
     expect(options).not.toHaveProperty('forkSessionId')
     expect(vi.mocked(createAndRegisterPane).mock.calls[0][0]).toMatchObject({ defaultName: 'Builder 2' })
+  })
+
+  it('a fork of an OpenClaw agent keeps its handoff for typing', async () => {
+    const realPlan = await vi.importActual<typeof import('../../lib/forkAgent.js')>('../../lib/forkAgent.js')
+    const realLaunch = await vi.importActual<typeof import('../../lib/engineLaunch.js')>('../../lib/engineLaunch.js')
+    vi.mocked(planFork).mockImplementationOnce(realPlan.planFork)
+    // The argv the pane really gets, without the install step whose recipe this spec stubs.
+    vi.mocked(buildEngineLaunchArgv).mockImplementationOnce((engine, options) => realLaunch.buildEngineLaunchArgv(engine, { ...options, installIfMissing: undefined }))
+    const { fork } = setup(source({ engine: 'openclaw', sessionId: 'agent:main:harness-a1' }))
+    expect(await fork({ agentId: 'a1', name: null, prompt: 'next' })).toMatchObject({ level: 'handoff' })
+    const pane = vi.mocked(createAndRegisterPane).mock.calls[0]![0]
+    expect(pane.firstTask).toEqual(expect.stringContaining('next'))
+    expect(pane.argv(1).some(arg => arg.includes(pane.firstTask!))).toBe(false)
   })
 
   it('forks an agent with no session from what little it has, and opens a native fork with no first prompt', async () => {
@@ -310,7 +456,7 @@ describe('forking an agent', () => {
     await fork({ agentId: 'a1', name: null, prompt: null })
     expect(vi.mocked(buildEngineLaunchArgv).mock.calls[0][1]).toMatchObject({ extraArgs: ['--dsh', '--agent', 'reviewer'], harnessNode: true, installIfMissing: undefined })
     expect(vi.mocked(createAndRegisterPane).mock.calls[0][0]).toMatchObject({ dsh: 'blender', agent: 'reviewer', label: 'Blender', env: { HARNESS_DSH: 'blender' } })
-    expect(deps.attachDsh).toHaveBeenCalled()
+    expect(deps.attach).toHaveBeenCalled()
     vi.mocked(supportsNamedAgent).mockReturnValueOnce(false)
     await setup(source({ agent: 'reviewer' } as Partial<RegisteredSession>)).fork({ agentId: 'a1', name: null, prompt: null })
     expect(vi.mocked(buildEngineLaunchArgv).mock.calls[1][1]).toMatchObject({ extraArgs: undefined })

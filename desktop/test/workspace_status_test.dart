@@ -10,7 +10,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:harness/core/models.dart';
-import 'package:harness/models/model_search_catalog.dart';
 import 'package:harness/state/app_state.dart';
 import 'package:harness/shared/theme/appearance_prefs_store.dart';
 import 'package:harness/shared/theme/app_theme.dart' as grid;
@@ -22,6 +21,7 @@ import 'package:harness/state/pane_preset.dart';
 import 'package:harness/state/terminal_pane.dart';
 import 'package:harness/state/workspace_status.dart';
 import 'package:harness/screens/swarm_screen.dart';
+import 'package:harness/settings/sections/accounts/accounts_section.dart';
 import 'package:harness/usage/models_menu_controller.dart';
 import 'package:harness/widgets/workspace_subscription_usage.dart';
 import 'package:harness/widgets/desktop_search_panel.dart';
@@ -35,6 +35,7 @@ import 'package:harness/widgets/agent_drag.dart';
 import 'package:harness/widgets/status_line.dart';
 import 'package:harness/widgets/workspace_pull_request_label.dart';
 import 'package:harness/shared/theme/pull_request_icon.dart';
+import 'package:harness/shared/theme/workspace_bar_style.dart';
 import 'package:harness/widgets/pull_request_badge.dart';
 import 'package:harness/ws/ws_conn.dart';
 
@@ -54,18 +55,21 @@ class _FooterSubscriptions extends ModelsMenuController {
   }
 }
 
+/// A subscription's row with [left] percent of it left, as ⌘K ▸ Models says it.
 Map<String, Object?> subscription(
   String engine,
   String account,
-  num? remaining, {
+  num? left, {
   String? status,
 }) => {
   'engine': engine,
   'title': engine == 'claude' ? 'Anthropic' : 'OpenAI',
   'account': account,
-  'remainingPercent': remaining,
-  'status': status ?? '$remaining% remaining',
-  'details': ['Weekly limit'],
+  'remainingPercent': left,
+  'usedPercent': left == null ? null : 100 - left,
+  'status': status ?? '$left% remaining',
+  'details': ['Weekly — $left% remaining'],
+  'usedDetails': ['Weekly limit'],
 };
 
 class _PRConnection extends WsConn {
@@ -440,67 +444,81 @@ void main() {
     );
   }
 
-  test(
-    'footer distinguishes exhausted, unknown and separate subscriptions',
-    () {
-      expect(
-        WorkspaceSubscriptionUsage.fromRows([
-          subscription('claude', 'aaaaaa', 0),
-          subscription('codex', 'bbbbbb', 50),
-        ]).text,
-        'Claude Code 0%   Codex 50%',
-      );
-      final all = WorkspaceSubscriptionUsage.fromRows([
+  test('footer says what is used, and tells full, unknown and separate subscriptions apart', () {
+    expect(
+      WorkspaceSubscriptionUsage.fromRows([
         subscription('claude', 'aaaaaa', 0),
-        subscription('claude', 'cccccc', .3, status: '<1% remaining'),
-        subscription('codex', 'bbbbbb', null, status: 'Usage unavailable'),
-      ]);
-      expect(all.text, 'Claude Code 0%   Claude Code <1%   Codex —');
-      expect(all.accounts, hasLength(3));
-      expect(all.accounts[1].detail, contains('Account: cccccc'));
-      expect(all.accounts.last.detail, contains('Usage unavailable'));
-      expect(all.segments.map((part) => part.tone), [
-        WorkspaceUsageTone.normal,
-        WorkspaceUsageTone.exhausted,
-        WorkspaceUsageTone.normal,
-        WorkspaceUsageTone.exhausted,
-        WorkspaceUsageTone.normal,
-        WorkspaceUsageTone.normal,
-      ]);
-      expect(all.detail, contains('Weekly limit'));
-      expect(
-        WorkspaceSubscriptionUsage.fromRows([
-          subscription('claude', '', null, status: 'Not signed in'),
-        ]).text,
-        'Subscriptions',
-      );
-    },
-  );
+        subscription('codex', 'bbbbbb', 27),
+      ]).text,
+      'Claude Code 100%   Codex 73%',
+    );
+    final all = WorkspaceSubscriptionUsage.fromRows([
+      subscription('claude', 'aaaaaa', 0),
+      subscription('claude', 'cccccc', .3, status: '<1% remaining'),
+      subscription('codex', 'bbbbbb', null, status: 'Usage unavailable'),
+      subscription('codex', 'dddddd', 99.6),
+    ]);
+    expect(
+      all.text,
+      'Claude Code 100%   Claude Code 99%   Codex —   Codex <1%',
+    );
+    expect(all.accounts, hasLength(4));
+    expect(all.accounts[1].detail, contains('Account: cccccc'));
+    expect(all.accounts[2].detail, contains('Usage unavailable'));
+    expect(all.segments.map((part) => part.tone), [
+      WorkspaceUsageTone.normal,
+      WorkspaceUsageTone.exhausted,
+      WorkspaceUsageTone.normal,
+      WorkspaceUsageTone.exhausted,
+      WorkspaceUsageTone.normal,
+      WorkspaceUsageTone.normal,
+      WorkspaceUsageTone.normal,
+      WorkspaceUsageTone.normal,
+    ]);
+    expect(all.detail, contains('Weekly limit'));
+    expect(all.detail, contains('100% used · Limit reached'));
+    expect(
+      '${all.text} ${all.detail} ${all.segments}',
+      isNot(contains(RegExp('left|remaining|allowance'))),
+    );
+    expect(
+      WorkspaceSubscriptionUsage.fromRows([
+        subscription('claude', '', null, status: 'Not signed in'),
+      ]).text,
+      'Subscriptions',
+    );
+  });
 
-  test(
-    'rounded allowance thresholds and account identities stay consistent',
-    () {
-      final usage = WorkspaceSubscriptionUsage.fromRows([
-        {
-          ...subscription('claude', 'aaaaaa', 20.9),
-          'accountKey': 'aaaaaa0000000001',
-        },
-        {
-          ...subscription('claude', 'aaaaaa', 5.9),
-          'accountKey': 'aaaaaa0000000002',
-        },
-        subscription('codex', 'b', double.nan),
-      ]);
-      expect(usage.accounts.map((a) => a.figure), ['20%', '5%', '—']);
-      expect(usage.accounts.map((a) => a.tone), [
-        WorkspaceUsageTone.low,
-        WorkspaceUsageTone.exhausted,
-        WorkspaceUsageTone.normal,
-      ]);
-      expect(usage.accounts.map((a) => a.searchId).toSet(), hasLength(3));
-      expect(usage.detail, isNot(contains('aaaaaa0000000001')));
-    },
-  );
+  test('its tones start at 80% and 95% used, and no id names anybody', () {
+    final usage = WorkspaceSubscriptionUsage.fromRows([
+      {
+        ...subscription('claude', 'ada@example.invalid', 21),
+        'accountKey': 'aaaaaa0000000001',
+      },
+      {
+        ...subscription('claude', 'ada@example.invalid', 20),
+        'accountKey': 'aaaaaa0000000002',
+      },
+      subscription('claude', 'c', 6),
+      subscription('claude', 'd', 5),
+      subscription('codex', 'b', double.nan),
+    ]);
+    expect(usage.accounts.map((a) => (a.figure, a.tone)), [
+      ('79%', WorkspaceUsageTone.normal),
+      ('80%', WorkspaceUsageTone.low),
+      ('94%', WorkspaceUsageTone.low),
+      ('95%', WorkspaceUsageTone.exhausted),
+      ('—', WorkspaceUsageTone.normal),
+    ]);
+    expect(usage.accounts.map((a) => a.id), [
+      'claude:0',
+      'claude:1',
+      'claude:2',
+      'claude:3',
+      'codex:0',
+    ]);
+    expect(usage.detail, isNot(contains('aaaaaa0000000001')));
+  });
 
   test(
     'only low and critical percentages change ink, with readable contrast',
@@ -541,7 +559,7 @@ void main() {
 
   for (final native in [false, true]) {
     testWidgets(
-      'footer shows inventory and remaining accounts beside focused work (native=$native)',
+      'footer shows inventory and what is used beside focused work (native=$native)',
       (tester) async {
         final updates = <Map>[];
         const channel = MethodChannel('harness/swarm_tabs');
@@ -581,7 +599,7 @@ void main() {
             expect(updates.last['subscriptionUsage']['fields'], hasLength(3));
             expect(
               updates.last['subscriptionUsage']['fields'][0]['text'],
-              '68%',
+              '32%',
             );
             expect(
               updates.last['subscriptionUsage']['fields'][1]['detail'],
@@ -623,6 +641,30 @@ void main() {
               lessThan(tester.getRect(context).left),
             );
             if (width == 1280) {
+              final cellWidth = workspaceBarCellSizeOf(tester.element(monitor))
+                  .width;
+              for (final (control, wordLength) in [
+                (monitor, 9),
+                (find.byKey(const ValueKey('workspace-machines')), 8),
+              ]) {
+                final paragraph = tester.renderObject<RenderParagraph>(
+                  find.descendant(of: control, matching: find.byType(RichText)),
+                );
+                final word = paragraph
+                    .getBoxesForSelection(
+                      TextSelection(baseOffset: 0, extentOffset: wordLength),
+                    )
+                    .last;
+                final count = paragraph
+                    .getBoxesForSelection(
+                      TextSelection(
+                        baseOffset: wordLength + 1,
+                        extentOffset: wordLength + 2,
+                      ),
+                    )
+                    .first;
+                expect(count.left - word.right, greaterThan(cellWidth));
+              }
               await captureControls(tester, 'inventory-allowance-footer');
             }
           }
@@ -652,30 +694,37 @@ void main() {
             find.byKey(const ValueKey('workspace-subscriptions-overflow')),
           );
           await tester.pumpAndSettle();
-          expect(picker().search.query, ':');
+          // Every one, with what is used of it: no list of accounts says whose to use.
+          expect(find.byType(DesktopSearchPanel), findsNothing);
+          final menu = find.byKey(const ValueKey('accounts-menu'));
+          Finder says(String text) =>
+              find.descendant(of: menu, matching: find.text(text));
+          expect(says('32% used'), findsOneWidget);
+          expect(says('82% used · Running low'), findsOneWidget);
+          expect(says('96% used · Nearly at limit'), findsOneWidget);
           expect(
-            picker().search.selected?.id,
-            startsWith('model:subscription:'),
+            find.descendant(
+              of: menu,
+              matching: find.textContaining(RegExp('left|remaining')),
+            ),
+            findsNothing,
           );
-          expect(
-            picker().search.modelSection(picker().search.selected!),
-            ModelSearchSection.subscriptions,
-          );
-          picker().onClose();
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+          await tester.pumpAndSettle();
+          expect(menu, findsNothing);
           tester.view.physicalSize = const Size(1280, 800);
           await tester.pumpAndSettle();
           await tester.tap(
-            find.byKey(
-              const ValueKey('workspace-subscription:claude:cccccc:0'),
-            ),
+            find.byKey(const ValueKey('workspace-subscription:codex:0')),
           );
           await tester.pumpAndSettle();
-          expect(
-            picker().search.selected?.id,
-            'model:subscription:claude:Anthropic:cccccc',
-          );
-          expect(picker().search.previewVisible, isTrue);
-          picker().onClose();
+          expect(says('96% used · Nearly at limit'), findsOneWidget);
+          expect(says('32% used'), findsNothing);
+          await tester.tap(says('Manage accounts…'));
+          await tester.pumpAndSettle();
+          expect(menu, findsNothing);
+          expect(find.byType(AccountsSection), findsOneWidget);
+          await tester.sendKeyEvent(LogicalKeyboardKey.escape);
           await tester.pumpAndSettle();
         }
         subscriptions.update([subscription('codex', 'bbbbbb', 27)]);
@@ -683,7 +732,7 @@ void main() {
         if (native) {
           expect(
             updates.last['subscriptionUsage']['fields'].single['text'],
-            '27%',
+            '73%',
           );
         }
         expect(app.focusedPane, same(pane));
@@ -1784,7 +1833,8 @@ void main() {
         reason: 'tabs stop growing at the shared maximum in a roomy window',
       );
       expect(find.byKey(const ValueKey('swarm-search-button')), findsOneWidget);
-      expect(find.byKey(const ValueKey('swarm-store-button')), findsOneWidget);
+      // In the avatar's menu (Quiet Swarm, screen 0).
+      expect(find.byKey(const ValueKey('swarm-store-button')), findsNothing);
       for (final old in ['harnesses', 'machines', 'models', 'help']) {
         expect(find.byKey(ValueKey('swarm-$old-button')), findsNothing);
       }
@@ -1833,18 +1883,12 @@ void main() {
           ),
         );
         await tester.pump(const Duration(milliseconds: 100));
-        final store = find.byKey(const ValueKey('swarm-store-button'));
+        // The row's one word is Sign in, which follows the window's text size.
+        final signIn = find.byKey(const ValueKey('swarm-sign-in-button'));
         expect(
-          MediaQuery.textScalerOf(tester.element(store)).scale(13),
+          MediaQuery.textScalerOf(tester.element(signIn)).scale(13),
           13 * scale,
         );
-        // Store is its mark alone (2026-10-11); the row's one word is Sign
-        // in, which follows the window's text size as Store's name did.
-        expect(
-          find.descendant(of: store, matching: find.byType(Text)),
-          findsNothing,
-        );
-        final signIn = find.byKey(const ValueKey('swarm-sign-in-button'));
         final label = find.descendant(
           of: signIn,
           matching: find.text('Sign in'),

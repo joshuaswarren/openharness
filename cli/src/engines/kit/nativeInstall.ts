@@ -6,9 +6,11 @@ import { basename, dirname, isAbsolute, join } from 'node:path'
 import { buildEngineInstallationArgv } from '../../lib/engineLaunch.js'
 import type { EngineInstallRecipe } from '../../lib/engineInstall.js'
 import { failureReason } from '../../lib/failureReason.js'
+import { errorKind } from '../../lib/log.js'
 import { managedNodePath } from '../../lib/nodeRuntime.js'
 import { secureStateDirectory } from '../../lib/secureState.js'
 import type { AgentEngine } from '../types.js'
+import { listingHeldSync, mtimeMsUp } from './identityScan.js'
 import { LAUNCH_LOCATION_VARIABLES } from './nativeLocations.js'
 import { NativeEvidenceBudget } from './nativeEvidence.js'
 import { NativeFiles } from './nativeFiles.js'
@@ -122,7 +124,7 @@ function publish(value){
   current();fs.linkSync(temporary,result);
   if(id(fs.lstatSync(result,{bigint:true}))!==id(fs.fstatSync(fd,{bigint:true}))||read(result)!==bytes)throw Error('Changed published result');
   if(id(fs.lstatSync(temporary,{bigint:true}))!==id(fs.fstatSync(fd,{bigint:true})))throw Error('Changed result staging file');
-  fs.unlinkSync(temporary);fs.fsyncSync(directoryFd);
+  fs.unlinkSync(temporary);if(process.platform!=='win32')fs.fsyncSync(directoryFd);
   if(id(fs.lstatSync(result,{bigint:true}))!==id(fs.fstatSync(fd,{bigint:true}))||read(result)!==bytes)throw Error('Changed confirmed result');
  }finally{fs.closeSync(fd)}
 }
@@ -200,7 +202,7 @@ export function createNativeInstallations({ directory, node = managedNodePath, d
       }
       const genesis = JSON.parse(authority.text) as Authority
       if (genesis.version !== 1 || withoutDevice(genesis.directory) !== withoutDevice(directoryId)) return hold('The engine installation history was replaced; its previous owner is still unconfirmed.')
-      const stamp = directoryStamp(directory)
+      const stampedAt = Date.now(), history = lstatSync(directory, { bigint: true }), stamp = version(history)
       // NativeFiles retains iterator acquisition and ancestor evidence, including ABA route swaps.
       const entries = new NativeFiles().entries(directory), names = entries.filter(name => /^\d{8}\.json$/.test(name)).sort()
       if (names.length > MAX_INSTALLATIONS) return hold('The engine installation history exceeds the automatic recovery limit. Its saved records need review before another installation.')
@@ -229,12 +231,25 @@ export function createNativeInstallations({ directory, node = managedNodePath, d
         const file = join(directory, name), record = readRecord(file), hash = digest(record.text), claim = JSON.parse(record.text) as Claim
         retain(record)
         if (claim.version !== 1 || typeof claim.token !== 'string' || !claim.token || typeof claim.request !== 'string'
-          || claim.authority !== authorityFile || claim.witness !== witness(index) || JSON.stringify(claim.previous) !== JSON.stringify(previous)) throw Error('Invalid installation claim')
+          || typeof claim.authority !== 'string' || !claim.authority.endsWith('.authority') || typeof claim.witness !== 'string'
+          || !Array.isArray(claim.previous)) throw Error('Invalid installation claim')
+        // A claim names its history by the path it was written at. Linux's move of Harness's folder to the XDG paths
+        // (#4469) renames the history whole, its authority and dispatch witnesses with it, so every claim named the old
+        // path and every launch on an MSI held on "Invalid installation claim", its engine already installed
+        // (2026-11-19). The chain is checked as before, the old path read as this one.
+        const written = claim.authority.slice(0, -'.authority'.length)
+        const here = (path: string) => path === written || path.startsWith(`${written}.`) || path.startsWith(`${written}/`)
+          ? directory + path.slice(written.length) : path
+        if (here(claim.authority) !== authorityFile || here(claim.witness) !== witness(index)
+          || JSON.stringify(claim.previous.map(link => ({ ...link, file: here(link.file) }))) !== JSON.stringify(previous)) throw Error('Invalid installation claim')
         if (claim.request === request && (claim.engine !== engine || (!query && claim.recipe !== wantedRecipe))) return hold('The saved request’s installation choices changed.')
-        const resultRecord = maybe(`${file}.result`), slot = maybe(claim.witness)
+        const resultRecord = maybe(`${file}.result`), slot = maybe(witness(index))
         if (slot) retain(slot)
         if (!resultRecord) {
           if (index !== names.length - 1) throw Error('Unfinished installation predecessor')
+          // Its installer, and the steps below, read the claim's own paths: a moved history's last installer is left
+          // to settle where it began, never replayed.
+          if (written !== directory) return hold('An installer from before Harness’s folder moved is still unsettled; it is never replayed.')
           pending = { file, record, claim, slot }; break
         }
         if (!slot) throw Error('Missing installation dispatch witness')
@@ -265,15 +280,18 @@ export function createNativeInstallations({ directory, node = managedNodePath, d
       }
       const historyOwner = () => {
         try {
-          const began = performance.now()
           verifyNativePathFacts([...routesByPath.values()])
-          for (const [file, stamp] of leaves) {
-            if (performance.now() - began > 20 || version(lstatSync(file, { bigint: true })) !== stamp) return false
-          }
+          // No clock here: MAX_INSTALLATIONS bounds this loop, and a time window only misread a process that lost
+          // the CPU for 21 ms on a busy machine as a change of owner, which held every launch of the engine (#4889).
+          for (const [file, stamp] of leaves) if (version(lstatSync(file, { bigint: true })) !== stamp) return false
           return physical()
         } catch { return false }
       }
+      // The folder's stamp cannot prove no record was added while its time is inside the racy window: Linux's coarse
+      // folder times can hold still while a record is added (#4924). There the history is listed again and compared
+      // with the names this examination used; a history older than the window is proven by its stamp.
       const historyCurrent = () => historyOwner() && directoryStamp(directory) === stamp
+        && listingHeldSync(directory, entries, mtimeMsUp(history), stampedAt)
       if (!current() || !historyCurrent()) return hold('Waiting to confirm current installation ownership.')
       // A helper may have linked its result just before its final directory sync failed.
       if (lastResult) await confirm(lastResult.file, lastResult.record, historyCurrent)
@@ -340,9 +358,9 @@ export function createNativeInstallations({ directory, node = managedNodePath, d
       dispatch(runtime, file, hash)
       return running('Installing the required engine. The saved launch continues after installation is confirmed.')
     } catch (error) {
-      // Any failed check lands here, and the person sees only this line. Without the reason in the log, a hold
+      // Any failed check lands here, and the person sees only this line. Without what failed in the log, a hold
       // that never cleared could only be traced by hand over many round trips with the user (2026-10-19).
-      console.warn(`[native-install] ${engine} held:`, error instanceof Error ? error.message : error)
+      console.warn(`[native-install] ${engine} held:`, errorKind(error))
       return hold('Waiting to confirm durable engine installation ownership.')
     }
   }

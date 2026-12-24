@@ -2,13 +2,17 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { loadEngine } from '../../engines/inProcess.js'
 import { engineHooks } from '../../engines/hooks.js'
 import { buildEngineCommandArgv, refusePermissionFlagIfUnsupported } from '../../lib/engineLaunch.js'
-import { workspaceMissing } from '../../lib/workspaceCheck.js'
+import { folderNotAnswering, workspaceMissing } from '../../lib/workspaceCheck.js'
+import { checkFolder, checkFolderAgain } from '../../lib/folderCheck.js'
 import { createExternalPreflight } from './externalPreflight.js'
 import type { NativeLaunch } from '../../engines/nativeLaunch.js'
+import { WindowsBatchLaunchRefused } from '../../lib/windows/launch.js'
+import { missingHookScript } from '../../engines/kit/notifyHooks.js'
 vi.mock('../../engines/inProcess.js', () => ({ loadEngine: vi.fn(async () => ({})) }))
 vi.mock('../../engines/hooks.js', () => ({ engineHooks: { codex: { installIn: vi.fn(async () => true) } } }))
 vi.mock('../../lib/engineLaunch.js', () => ({ buildEngineCommandArgv: vi.fn(() => []), refusePermissionFlagIfUnsupported: vi.fn(async () => null) }))
-vi.mock('../../lib/workspaceCheck.js', () => ({ workspaceMissing: vi.fn(() => null) }))
+vi.mock('../../lib/workspaceCheck.js', () => ({ workspaceMissing: vi.fn(() => null), folderNotAnswering: vi.fn(async () => null) }))
+vi.mock('../../engines/kit/notifyHooks.js', async (real) => ({ ...await real<object>(), missingHookScript: vi.fn(() => null) }))
 afterEach(() => { vi.clearAllMocks(); vi.mocked(refusePermissionFlagIfUnsupported).mockReset().mockResolvedValue(null) })
 const session = { sessionId: 'conversation', cwd: '/fixture/work', launchArgs: ['-p', 'work'] } as never
 const row = (engine = 'claude', extra = {}) => ({ engine, permissionMode: 'ask', bypassPermission: false, ...extra }) as never
@@ -24,6 +28,33 @@ it('refuses a missing or changing folder or unsupported permissions before engin
   vi.mocked(refusePermissionFlagIfUnsupported).mockResolvedValueOnce({ error: 'PERMISSION_MODE_UNSUPPORTED', detail: 'permission unsupported' } as never)
   expect(await setup().prepare(row(), session)).toMatchObject({ detail: 'permission unsupported' })
   expect(buildEngineCommandArgv).not.toHaveBeenCalled()
+})
+it('a conversation whose folder’s computer does not answer is refused with the words before the worktree guard or the engine is asked', async () => {
+  const refusal = { ok: false, error: 'CWD_NOT_FOUND', detail: 'The network folder this agent works in is unavailable. Try again when it is back.' } as const
+  vi.mocked(folderNotAnswering).mockResolvedValueOnce(refusal)
+  const native = vi.fn()
+  const run = setup({ native })
+  expect(await run.prepare(row(), session)).toEqual(refusal)
+  expect(folderNotAnswering).toHaveBeenCalledWith('/fixture/work', checkFolder)
+  expect(run.deps.blocksFolder).not.toHaveBeenCalled()
+  expect(native).not.toHaveBeenCalled()
+  expect(workspaceMissing).not.toHaveBeenCalled()
+})
+// The retry loop asks every 2 s: from the memory of a computer that did not answer. The pass a person's adoption started
+// asks with a call, as the person's own request does.
+it('asks the folder from memory, or with a call for the pass a person started', async () => {
+  const run = setup()
+  await run.prepare(row(), session)
+  expect(folderNotAnswering).toHaveBeenLastCalledWith('/fixture/work', checkFolder)
+  await run.prepare(row(), session, () => true, true)
+  expect(folderNotAnswering).toHaveBeenLastCalledWith('/fixture/work', checkFolderAgain)
+  expect(checkFolderAgain).toBeTypeOf('function')
+})
+it('holds a takeover Windows would launch through cmd.exe, saying why, before any owner is stopped', async () => {
+  vi.mocked(buildEngineCommandArgv).mockImplementationOnce(() => { throw new WindowsBatchLaunchRefused('claude', 'C:\\tools\\claude.cmd') })
+  expect(await setup().prepare(row(), session)).toEqual({ detail: expect.stringContaining('claude.cmd is a batch file') })
+  vi.mocked(buildEngineCommandArgv).mockImplementationOnce(() => { throw new Error('fixture') })
+  await expect(setup().prepare(row(), session)).rejects.toThrow('fixture')
 })
 it('requires OpenCode launch support and hooks before any external owner can be stopped', async () => {
   vi.mocked(loadEngine).mockResolvedValueOnce(null)
@@ -97,4 +128,19 @@ it.each(['inspection', 'permission', 'hooks', 'disabled hooks'] as const)('retai
     expect(result).toHaveProperty('current')
     expect(launch.prepareHooks).toHaveBeenCalledWith(0, expect.any(Function))
   } else expect(result).toMatchObject({ detail: expect.stringContaining('authority') })
+})
+
+// Review of #3954: an external resume held by a missing notify.mjs said "Waiting to confirm…", which waiting never changes.
+it('names a missing notify.mjs, and what to do, where a held takeover says why, before any owner is stopped', async () => {
+  vi.mocked(missingHookScript).mockReturnValue('/opt/harness/hook/notify.mjs')
+  try {
+    const named = { detail: 'Harness’s hook script is missing (/opt/harness/hook/notify.mjs). Reinstall Harness, then start the agent again.' }
+    const launch = { current: () => true, prepareHooks: vi.fn(async () => false) } as unknown as NativeLaunch
+    expect(await setup({ native: async () => ({ ok: true, launch }) }).prepare(row(), session)).toEqual(named)
+    expect(missingHookScript).toHaveBeenLastCalledWith('claude')
+    vi.mocked(engineHooks.codex.installIn).mockResolvedValueOnce(false)
+    expect(await setup().prepare(row('codex', { codexHome: '/fixture/profile' }), session)).toEqual(named)
+    expect(missingHookScript).toHaveBeenLastCalledWith('codex')
+    expect(buildEngineCommandArgv).not.toHaveBeenCalled()
+  } finally { vi.mocked(missingHookScript).mockReturnValue(null) }
 })

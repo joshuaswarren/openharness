@@ -9,19 +9,32 @@ import threading
 import time
 import unittest
 
+spec = importlib.util.spec_from_file_location("desktop_publication_fixture",
+                                              Path(__file__).resolve().parents[1] / "desktop_publication_fixture.py")
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+
 SCRIPT = Path(__file__).resolve().parents[1] / "verify-desktop-release.py"
 spec = importlib.util.spec_from_file_location("verify_desktop", SCRIPT)
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
+LINUX = {"tim-linux-x64": "Tim-linux-x64.AppImage", "tim-linux-arm64": "Tim-linux-arm64.AppImage"}
 
 
 class DesktopVerificationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.signer = fixture.FixtureSigner(folder.name)
+
     def setUp(self):
         self.payload = b"release artifact fixture\0" * 100
         self.requests = []
         self.active = 0
         self.peak = 0
         self.delay = 0.03
+        self.drops_left = 0
         self.lock = threading.Lock()
         test = self
 
@@ -36,6 +49,15 @@ class DesktopVerificationTests(unittest.TestCase):
                 elif self.path == "/missing":
                     self.send_error(404)
                     return
+                elif self.path == "/flaky":
+                    # The connection dropped with no answer, as Harness-macos.zip's did in 1.3.65's publish.
+                    with test.lock:
+                        test.drops_left -= 1
+                        drop = test.drops_left >= 0
+                    if drop:
+                        self.close_connection = True
+                        return
+                    payload = test.payload
                 else:
                     with test.lock:
                         test.active += 1
@@ -61,6 +83,8 @@ class DesktopVerificationTests(unittest.TestCase):
                       size=len(self.payload), sha256=hashlib.sha256(self.payload).hexdigest())
             for key in verify.KEYS
         }
+        for key, file_name in LINUX.items():
+            self.manifest[key]["signature"] = self.signer.sign(self.payload, fixture.desktop_comment(file_name, "1.2.3"))
 
     def tearDown(self):
         self.server.shutdown()
@@ -68,14 +92,14 @@ class DesktopVerificationTests(unittest.TestCase):
         self.thread.join()
 
     def run_verification(self, **kwargs):
-        return verify.verify("1.2.3", self.base + "/metadata.json", **kwargs)
+        return verify.verify("1.2.3", self.base + "/metadata.json", **dict(public_key=self.signer.public_key, **kwargs))
 
-    def test_all_six_full_downloads_with_updater_agent_and_bounded_parallelism(self):
+    def test_all_nine_full_downloads_with_updater_agent_and_bounded_parallelism(self):
         receipt = self.run_verification(jobs=2)
         self.assertEqual(receipt["status"], "passed", receipt)
-        self.assertEqual(len(receipt["artifacts"]), 6)
+        self.assertEqual(len(receipt["artifacts"]), 9)
         self.assertEqual(self.peak, 2)
-        self.assertEqual(len(self.requests), 7)
+        self.assertEqual(len(self.requests), 10)
         self.assertTrue(all(agent == verify.USER_AGENT for _, agent in self.requests))
         self.assertTrue(all(item["actual_size"] == len(self.payload) for item in receipt["artifacts"]))
 
@@ -100,6 +124,33 @@ class DesktopVerificationTests(unittest.TestCase):
                 self.assertEqual(len(self.requests), 1)
                 self.manifest[verify.KEYS[0]] = original
 
+    def flaky_first_artifact(self, drops):
+        self.manifest[verify.KEYS[0]]["url"] = f"{self.base}/flaky"
+        self.drops_left = drops
+        return self.run_verification()
+
+    def test_a_dropped_connection_is_tried_again_and_passes(self):
+        receipt = self.flaky_first_artifact(drops=2)
+        self.assertEqual(receipt["status"], "passed")
+        self.assertEqual(sum(path == "/flaky" for path, _ in self.requests), 3)
+
+    def test_a_connection_that_keeps_dropping_fails_naming_the_download(self):
+        receipt = self.flaky_first_artifact(drops=99)
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual(sum(path == "/flaky" for path, _ in self.requests), 3)
+        self.assertIn("download failed", receipt["artifacts"][0]["error"])
+
+    def test_wrong_bytes_and_a_refused_download_are_not_tried_again(self):
+        self.manifest[verify.KEYS[0]]["sha256"] = "0" * 64
+        key = f"/{verify.KEYS[0]}"
+        receipt = self.run_verification()
+        self.assertEqual(receipt["artifacts"][0]["error"], "SHA-256 mismatch")
+        self.assertEqual(sum(path == key for path, _ in self.requests), 1)
+        self.requests.clear()
+        self.manifest[verify.KEYS[0]]["url"] = f"{self.base}/missing"
+        self.assertEqual(self.run_verification()["status"], "failed")
+        self.assertEqual(sum(path == "/missing" for path, _ in self.requests), 1)
+
     def test_hash_size_and_http_failures_are_not_reported_as_passed(self):
         for patch in ({"sha256": "0" * 64}, {"size": len(self.payload) + 1}, {"size": len(self.payload) - 1}, {"url": self.base + "/missing"}):
             with self.subTest(patch=patch):
@@ -108,13 +159,42 @@ class DesktopVerificationTests(unittest.TestCase):
                 receipt = self.run_verification()
                 self.assertEqual(receipt["status"], "failed")
                 self.assertEqual(receipt["artifacts"][0]["status"], "failed")
-                self.assertEqual(sum(item["status"] == "passed" for item in receipt["artifacts"]), 5)
+                self.assertEqual(sum(item["status"] == "passed" for item in receipt["artifacts"]), 8)
                 self.manifest[verify.KEYS[0]] = original
+
+    def test_a_linux_download_whose_signature_does_not_verify_fails_naming_the_reason(self):
+        self.manifest["tim-linux-x64"]["signature"] = self.signer.sign(
+            b"other bytes", fixture.desktop_comment("Tim-linux-x64.AppImage", "1.2.3"))
+        receipt = self.run_verification()
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual([(item["key"], item.get("error")) for item in receipt["artifacts"] if item["status"] != "passed"],
+                         [("tim-linux-x64", "signature refused (file)")])
+
+    def test_a_linux_entry_with_no_signature_fails_before_any_download(self):
+        entry = self.manifest["tim-linux-arm64"]
+        for reason in ("missing", "malformed"):
+            with self.subTest(reason=reason):
+                if reason == "missing":
+                    del entry["signature"]
+                else:
+                    entry["signature"] = "bm90IGEgc2lnbmF0dXJl"  # base64 of "not a signature"
+                self.requests.clear()
+                receipt = self.run_verification()
+                self.assertEqual(receipt["status"], "failed")
+                self.assertEqual(receipt["error"], f"tim-linux-arm64: signature refused ({reason})")
+                self.assertEqual([path for path, _ in self.requests], ["/metadata.json"])
+
+    def test_without_a_key_argument_the_pinned_key_decides(self):
+        receipt = verify.verify("1.2.3", self.base + "/metadata.json")
+        self.assertEqual(receipt["status"], "failed")
+        self.assertEqual({item["key"]: item.get("error") for item in receipt["artifacts"] if item["status"] != "passed"},
+                         {"tim-linux-x64": "signature refused (key)", "tim-linux-arm64": "signature refused (key)"})
 
     def test_transfer_deadline_fails_in_bounded_time(self):
         self.delay = 1.5
         start = time.monotonic()
-        receipt = self.run_verification(timeout=0.1, jobs=6)
+        # One wave, as with six downloads: two waves of nine sat at the 1.3 s bound on a loaded Mac.
+        receipt = self.run_verification(timeout=0.1, jobs=len(verify.KEYS))
         self.assertEqual(receipt["status"], "failed")
         self.assertLess(time.monotonic() - start, 1.3)
 
@@ -126,8 +206,50 @@ class DesktopVerificationTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertEqual(json.loads(receipt.read_text())["status"], "failed")
 
-    def test_internal_macos_scope_keeps_all_four_and_release_still_requires_six(self):
-        macos = tuple(key for key in verify.KEYS if key.startswith("desktop-macos"))
+    def frozen_old_keys(self, version="1.2.0"):
+        """The desktop-* keys the bridge release left frozen, beside Tim's."""
+        for key in verify.KEYS:
+            old = key.replace("tim-", "desktop-", 1)
+            self.manifest[old] = dict(self.manifest[key], version=version, url=f"{self.base}/{old}")
+
+    def test_a_release_publishes_tims_nine_keys_and_nothing_of_the_bridge(self):
+        self.assertEqual(verify.KEYS, (
+            "tim-macos", "tim-macos-dmg", "tim-macos-arm64", "tim-macos-arm64-dmg", "tim-linux-x64", "tim-linux-arm64",
+            "tim-windows-x64", "tim-windows-arm64", "tim-windows-installer"))
+        self.assertEqual(verify.SIGNED, LINUX)
+        for name in ("BRIDGE_KEYS", "keys_for"):
+            self.assertFalse(hasattr(verify, name), name)
+
+    def test_tims_nine_downloads_are_checked_and_the_frozen_old_keys_are_not(self):
+        self.frozen_old_keys()
+        receipt = self.run_verification()
+        self.assertEqual(receipt["status"], "passed", receipt)
+        self.assertEqual([item["key"] for item in receipt["artifacts"]], list(verify.KEYS))
+        self.assertFalse([path for path, _ in self.requests if path.startswith("/desktop-")])
+
+    def test_the_bridge_flag_is_gone(self):
+        with self.assertRaises(SystemExit):
+            verify.main(["1.2.3", "--manifest-url", self.base + "/metadata.json", "--bridge"])
+        self.assertEqual(self.requests, [])
+
+    def test_signed_takes_tims_appimages_and_nothing_else(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("Tim-linux-x64.AppImage", "Harness-linux-arm64.AppImage"):
+                path = Path(folder) / name
+                path.write_bytes(self.payload)
+                path.with_name(name + ".sig").write_text(self.signer.sign(self.payload, fixture.desktop_comment(name, "1.2.3")))
+            original = verify.pinned_public_key
+            verify.pinned_public_key = lambda: self.signer.public_key
+            try:
+                self.assertEqual(verify.main(["1.2.3", "--signed", f"{folder}/Tim-linux-x64.AppImage"]), 0)
+            finally:
+                verify.pinned_public_key = original
+            for name in ("Harness-linux-arm64.AppImage", "Tim.AppImage"):
+                with self.subTest(name=name), self.assertRaises(SystemExit):
+                    verify.main(["1.2.3", "--signed", f"{folder}/{name}"])
+
+    def test_internal_macos_scope_keeps_all_four_and_release_still_requires_nine(self):
+        macos = tuple(key for key in verify.KEYS if key.startswith("tim-macos"))
         manifest = {key: self.manifest[key] for key in macos}
         self.assertEqual(len(verify.entries_for_version(manifest, "1.2.3", keys=macos)), 4)
         with self.assertRaises(ValueError):

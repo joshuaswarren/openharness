@@ -13,6 +13,9 @@ import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:xterm/xterm.dart' show TerminalTheme;
 
+import '../core/web_build_version.dart' show webPageVersion;
+import '../ws/ws_conn.dart' show declaredAppVersion;
+import '../accounts/accounts_controller.dart';
 import '../agent_messages/agent_messages_view.dart';
 import '../agent_messages/shared_tab_dialogs.dart';
 import '../agent_messages/shared_tab_placement.dart' show plainSharedText;
@@ -31,8 +34,10 @@ import '../logging/debug_surface.dart';
 import '../models/api_connections_controller.dart' show agentOnApiModel;
 import '../models/models_panel.dart';
 import '../models/model_search_catalog.dart';
+import '../widgets/close_children_dialog.dart';
 import '../widgets/resting_section.dart'
     show confirmStopInUse, confirmSwitchAnyway;
+import '../widgets/finger_target.dart';
 import '../widgets/session_close_dialog.dart';
 import '../notify/system_notifications.dart';
 import '../widgets/account_device_detail.dart';
@@ -57,11 +62,17 @@ import '../shortcuts/keymap_native.dart';
 import '../shortcuts/keymap_settings.dart';
 import '../state/account_phones.dart';
 import '../state/app_state.dart';
+import '../state/harness_share_status.dart';
 import '../state/notification_inbox.dart';
-import '../state/status_menu.dart';
-import '../widgets/linux_menu_bar.dart'
-    show LinuxTitleBar, linuxTitleBarActions;
+import '../widgets/in_window_menu_bar.dart'
+    show
+        InWindowMenuBar,
+        LinuxTitleBar,
+        appMenuButtonWidth,
+        linuxTitleBarActions;
 import '../widgets/account_menu.dart';
+import '../settings/sections/accounts/account_menu.dart' show MoveWay, askUse;
+import '../widgets/account_profile_sheet.dart';
 import '../widgets/notification_inbox.dart';
 import '../widgets/workspace_notifications_button.dart';
 import '../state/harness_sessions.dart';
@@ -70,10 +81,6 @@ import '../state/harness_activity.dart';
 import '../state/harness_attachments.dart';
 import '../state/harness_placement.dart';
 import '../state/new_harness.dart';
-import '../state/harness_launch_integration.dart';
-import '../super_tabs/launch.dart';
-import '../super_tabs/workspace.dart';
-import '../super_tabs/actions.dart';
 import 'swarm_menu_bus.dart';
 import '../state/device_form.dart';
 import '../state/device_finder.dart';
@@ -89,6 +96,7 @@ import '../state/swarm_search.dart';
 import '../state/swarm.dart';
 import '../state/workspace_status.dart';
 import '../state/workspace_pull_request.dart';
+import '../state/workspace_pane_account.dart';
 import '../state/terminal_pane.dart';
 import '../widgets/transient_menus.dart';
 import '../widgets/add_phone_dialog.dart';
@@ -104,9 +112,11 @@ import '../widgets/session_work_dialog.dart';
 import '../widgets/web_download_button.dart';
 import '../widgets/workspace_share_button.dart';
 import '../widgets/workspace_account_button.dart';
-import '../widgets/workspace_store_button.dart';
 import '../widgets/grid_model_picker.dart';
 import '../widgets/workspace_subscription_usage.dart';
+import '../widgets/workspace_accounts_menu.dart';
+import '../widgets/pane_list.dart' show paneListClock;
+import '../widgets/pane_menu.dart';
 import '../store/store_mark.dart';
 import '../store/store_screen.dart';
 import '../devices/devices_screen.dart';
@@ -118,6 +128,7 @@ import '../widgets/machine_actions.dart';
 import '../widgets/rename_agent_dialog.dart';
 import '../widgets/delete_agent_dialog.dart';
 import '../widgets/delete_harness_dialog.dart';
+import '../widgets/desk_sync_snack_bar.dart';
 import '../widgets/fork_agent_dialog.dart';
 import '../widgets/restart_agent_action.dart';
 import '../measurement/product_measurement.dart' show AddPhoneOpening;
@@ -126,6 +137,7 @@ import '../widgets/new_agent_dialog.dart';
 import '../widgets/box_chrome.dart';
 import '../widgets/new_harness_form.dart';
 import '../widgets/desktop_chrome.dart';
+import '../widgets/window_chrome.dart';
 import '../widgets/account_device_history.dart';
 import '../widgets/desktop_search_panel.dart';
 import '../widgets/machine_picker_extras.dart';
@@ -148,6 +160,7 @@ import '../orchestrator/orchestrator_launcher.dart';
 import '../orchestrator/orchestrator_workspace.dart';
 import '../state/workspace_learning.dart';
 import '../state/workspace_onboarding.dart';
+import '../state/first_arrival.dart';
 import '../state/workspace_chrome.dart';
 import '../widgets/key_hints.dart';
 import '../daemons/daemon_brain.dart';
@@ -191,6 +204,7 @@ class SwarmScreen extends StatefulWidget {
     this.daemonsPreview,
     this.experimentalFeatures,
     this.chrome,
+    this.appMenuButton,
   });
   final AppNotifier notifier;
   final bool? nativeTabs;
@@ -216,6 +230,13 @@ class SwarmScreen extends StatefulWidget {
 
   /// Extra tab-bar controls from a host composition (the web build's menu).
   final WorkspaceChrome? chrome;
+
+  /// Draws the compact app menu at the strip's left. Defaults to following the
+  /// host: Windows, where the menu strip above the workspace is gone
+  /// (desktop/design/windows-app-menu.md). A test seam, like [chrome], because
+  /// a widget test cannot make \`RuntimePlatform.isWindows\` true.
+  final bool? appMenuButton;
+
   @override
   State<SwarmScreen> createState() => _SwarmScreenState();
 }
@@ -245,18 +266,32 @@ class _SwarmScreenState extends State<SwarmScreen> {
       ? SwarmMenuBus.forChannel()
       : swarmMenuBus;
 
+  /// Whether the strip draws the compact app menu's ☰: Windows, where no menu
+  /// row sits above the workspace, or a test that asked for it.
+  bool get _appMenuButton =>
+      widget.appMenuButton ??
+      (RuntimePlatform.isWindows && !kIsWeb && !kUnderTest);
+
+  /// Whether this host hides the system caption and lets the tab strip be the
+  /// title row (Windows). The window's own buttons join the strip's end, and
+  /// its empty space drags the window (`widgets/window_chrome.dart`).
+  bool get _windowsCaption =>
+      RuntimePlatform.isWindows && !kIsWeb && !kUnderTest;
+
   /// The tab the middle button went down on, so an up that slid onto another
   /// tab closes nothing. Null between presses.
   String? _middleDownTab;
   late final bool _native =
       widget.nativeTabs ?? (RuntimePlatform.isMacOS && !kUnderTest);
 
-  /// A menu bar is listening: AppKit's on macOS, the in-window bar on Linux.
-  /// Not the same as [_native], which is whether AppKit also draws the tab
-  /// strip and the title-bar buttons. On Linux Flutter still draws those, so
-  /// the strip stays and only the menu state and actions cross the bus.
+  /// A menu bar is listening: AppKit's on macOS, the in-window bar on Linux
+  /// and Windows. Not the same as [_native], which is
+  /// whether AppKit also draws the tab strip and the title-bar buttons. On
+  /// Linux and Windows Flutter still draws those, so the strip stays and only
+  /// the menu state and actions cross the bus.
   late final bool _menuHost =
-      _native || (RuntimePlatform.isLinux && !kUnderTest);
+      _native ||
+      ((RuntimePlatform.isLinux || RuntimePlatform.isWindows) && !kUnderTest);
 
   /// On Linux the in-window menu bar is the title bar, and search,
   /// notifications and Store sit at its right end instead of the tab strip's
@@ -271,15 +306,10 @@ class _SwarmScreenState extends State<SwarmScreen> {
       SwarmProjectStore(storage: kUnderTest ? null : HarnessFileStore.shared);
   StreamSubscription<SpokenTaskRequest>? _spokenTasks;
   StreamSubscription<void>? _deviceWindowRequests;
+  StreamSubscription<void>? _deskRefusals;
   Timer? _deviceRevealCooldown;
   bool _deviceRevealInFlight = false;
   StreamSubscription<void>? _modelsRequests;
-  StreamSubscription<String>? _superTabClosures;
-  // The one Swarm notice: whether it exists (queued or shown), whether it
-  // is on screen, and the closed tab its Reopen restores.
-  int _superTabNoticeSerial = 0;
-  bool _superTabNoticeLive = false, _superTabNoticeShowing = false;
-  String? _superTabReopenId;
   final _shellFocus = FocusNode(debugLabel: 'Tab shell');
 
   /// Where the keyboard waits after the active tab closes
@@ -293,6 +323,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
   OverlayEntry? _modelsOverlay;
   VoidCallback? _unregisterModels;
   late final WorkspacePullRequest _pullRequest;
+
+  /// The account the focused pane runs on, first in its context.
+  late final WorkspacePaneAccount _paneAccount;
   final _toolbarNotices = ToolbarNotices();
   late final _onboarding =
       widget.onboarding ??
@@ -341,6 +374,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       _experimentalFeatures.enabled(ExperimentalFeature.focusBarCreature);
   late final _brain = DaemonBrain(
     send: _sendDaemonFrame,
+    trustedConnectionMissing: () => app.daemonTrustedConnectionMissing,
     storage: kUnderTest ? null : HarnessFileStore.shared,
     now: widget.daemonClock,
   );
@@ -466,6 +500,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
   /// titlebar action of its button, and its closer. That button closes it.
   (String, void Function())? _titlebarDropdown;
   final _accountButtonKey = GlobalKey();
+  final _subscriptionsKey = GlobalKey();
   final _notificationsButtonKey = GlobalKey();
   bool _footerPreviewCurrent = false;
   String? _linkDialogMachineId;
@@ -491,8 +526,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
       WorkspaceLearning(storage: kUnderTest ? null : HarnessFileStore.shared);
   final _newTabSources = <String, TerminalPane>{};
 
-  Widget _startGuide() => WorkspaceWelcome(
-    key: ValueKey('welcome:${app.activeSwarmId}:${app.activeSwarm.isSuperTab}'),
+  Widget _welcome() => WorkspaceWelcome(
+    key: ValueKey('welcome:${app.activeSwarmId}'),
     onCommand: _runShortcut,
     composerBuilder: newHarnessOpensInBox
         ? (recent) => _newHarnessEmbedded && _newHarness != null
@@ -510,9 +545,26 @@ class _SwarmScreenState extends State<SwarmScreen> {
                             loading: app.machinesLoading,
                             preparing: _hasNewHarnessMachine,
                             preparingText: app.firstArrival.running
-                                ? 'Opening your agents…'
+                                ? 'Opening your harness…'
                                 : 'Preparing your harness…',
-                            onChoose: () => unawaited(_openMachines()),
+                            recovery: app.firstArrival.error,
+                            checkingStatus: app.firstArrival.checkingStatus,
+                            onRetry: app.firstArrival.canRetry
+                                ? _retryFirstArrival
+                                : null,
+                            onStartNew:
+                                app.firstArrival.canRetry &&
+                                    !app.firstArrival.checkingStatus
+                                ? _startFreshAfterArrival
+                                : null,
+                            onChoose: () {
+                              if (app.firstArrival.needsRecovery) {
+                                app.firstArrival.dismiss();
+                                _runShortcut('harnesses.list');
+                              } else {
+                                unawaited(_openMachines());
+                              }
+                            },
                           ),
                           if (recent != null) ...[
                             const SizedBox(height: 56),
@@ -526,12 +578,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         : null,
     // What to pick up, opened into this tab the way Cmd-P opens it: a harness
     // as itself, a conversation Harness did not start as a harness resuming it.
-    // Swarm creation uses the same form as Cmd-N, without recent sessions.
-    app: app.activeSwarm.isSuperTab ? null : app,
-    // The palette lists the same getter. A Swarm draft has no recents but
-    // still offers these.
-    closedSuperTabs: app.closedSuperTabs,
-    onOpenSuperTab: _openClosedSuperTab,
+    app: app,
     projects: _projects.projects,
     onOpen: (row) {
       if (_newHarness?.requestDismiss() == false) return;
@@ -554,9 +601,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
       !app.activeSwarm.isStore &&
       !app.activeSwarm.isDevices &&
       !app.activeSwarm.isOrchestrator &&
-      (!app.activeSwarm.isSuperTab || app.activeSwarm.superTabId == null) &&
       _newHarness == null &&
       _search == null &&
+      !app.firstArrival.needsRecovery &&
       !_pickingFolder &&
       _hasNewHarnessMachine;
 
@@ -565,6 +612,37 @@ class _SwarmScreenState extends State<SwarmScreen> {
   bool get _hasNewHarnessMachine =>
       app.localMachineState != null ||
       widget.chrome?.newHarnessMachine?.call() != null;
+
+  Future<void> _retryFirstArrival() async {
+    final tab = app.activeSwarmId;
+    final work = app.firstArrival.retry(
+      app,
+      stillCurrent: () =>
+          mounted &&
+          app.activeSwarmId == tab &&
+          _newHarness == null &&
+          _search == null &&
+          !_pickingFolder,
+    );
+    setState(() {});
+    await work;
+    if (mounted) setState(() {});
+  }
+
+  void _startFreshAfterArrival() {
+    final arrival = app.firstArrival;
+    final session = arrival.selectedSession;
+    final engine = arrival.selectedEngine;
+    arrival.dismiss();
+    unawaited(
+      _newAgent(
+        machineId: app.localMachineState?.machine.machineId,
+        folder: session?.cwd,
+        engine: engine,
+        task: session == null ? FirstArrival.starterTask : null,
+      ),
+    );
+  }
 
   void _scheduleWelcomeComposer() {
     if (_welcomeEntryScheduled || !_canShowWelcomeComposer) return;
@@ -584,7 +662,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
                 _search == null &&
                 !_pickingFolder,
           );
-          // Says "Opening your agents…" while it works.
+          // Says "Opening your harness…" while it works.
           if (mounted) setState(() {});
           if (await arriving) return;
           if (!_canShowWelcomeComposer || app.activeSwarmId != tab) return;
@@ -595,6 +673,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         );
       } finally {
         _welcomeEntryScheduled = false;
+        if (mounted) setState(() {});
         // Switching tabs while defaults load must schedule the new page too.
         if (mounted && app.activeSwarmId != tab) _scheduleWelcomeComposer();
       }
@@ -619,6 +698,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     app.deviceNavigationAllowed = _allowDeviceNavigation;
     app.deviceFormCommand = _deviceFormCommand;
     _pullRequest = WorkspacePullRequest(app)..addListener(_statusPrefsChanged);
+    _paneAccount = WorkspacePaneAccount(app)..addListener(_statusPrefsChanged);
     _harnessMonitor = HarnessMonitor(app, sampleResources: false)
       ..addListener(_monitorChanged);
     _accountPhones = AccountPhones(app)..addListener(_accountPhonesChanged);
@@ -626,6 +706,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     app.changeCompanionAgent = _changeCompanionAgent;
     app.canChangeCompanionAgent = _canChangeCompanionAgent;
     app.openAgentPicker = _openPaneAgents;
+    app.openAccounts = _openAccounts;
     app.agentChangeNotice = _showPaneActionHint;
     app.notificationOffer = _offerNotifications;
     _keymap.addListener(_keymapChanged);
@@ -665,6 +746,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
     app.systemNotifications.onTap = (machineId, agentId) async {
       await revealWindow();
       if (!mounted) return;
+      // A notice of the removed Swarm names no agent: the window came forward, and that is all.
+      if (SystemNotifications.swarmNoticeMachines.contains(machineId)) return;
       // A device notice puts its marker where an agent's machine goes and the device's key where the
       // agent goes: the click opens that device.
       if (machineId == SystemNotifications.deviceNoticeMachine) {
@@ -756,9 +839,15 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _deviceWindowRequests = app.deviceWindowRequests.listen(
       (_) => unawaited(_revealForDevice()),
     );
+    _deskRefusals = app.deskWriteRefusals.listen((_) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(deskSyncSnackBar);
+    });
     // The app's shared controller, so this menu and every pane's model picker show one reading.
     _modelsMenu = widget.modelsMenu ?? app.modelsMenu;
     _modelsMenu!.addListener(_subscriptionUsageChanged);
+    app.accounts.addListener(_subscriptionUsageChanged);
+    paneListClock.addListener(_usageAged);
     _pickerModels = ModelSearchCatalog(
       app.modelManager,
       _modelsMenu!,
@@ -767,10 +856,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
     app.modelManager.addListener(_modelManagerChanged);
     _modelsRequests = app.modelsRequests.listen((_) {
       if (mounted && !_modelsVisible) {
-        _toggleModels(initialTab: ModelsTab.local);
+        _toggleModels(section: ModelSearchSection.local);
       }
     });
-    _superTabClosures = app.superTabClosures.listen(_offerSuperTabReopen);
     if (!kUnderTest) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
@@ -778,6 +866,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         _pickerModels!.watchInstalled();
         // Subscription usage is read ahead, so opening a menu shows it without waiting.
         _modelsMenu!.start();
+        unawaited(app.accounts.refreshAll());
         _harnessMonitor.start();
         // Agent Messages between harnesses on other machines, which their
         // daemons tell only their own computer's windows.
@@ -793,6 +882,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       app.addListener(_syncNative);
       app.agentMessages.addListener(_syncNative);
       app.sharedTabs.addListener(_syncNative);
+      app.shareStatus.addListener(_syncNative);
       _tabActivity.addListener(_syncNative);
       _syncNative();
     }
@@ -865,6 +955,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       app.canChangeCompanionAgent = null;
     }
     if (app.openAgentPicker == _openPaneAgents) app.openAgentPicker = null;
+    if (app.openAccounts == _openAccounts) app.openAccounts = null;
     if (app.notificationOffer == _offerNotifications) {
       app.notificationOffer = null;
     }
@@ -915,13 +1006,16 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _unregisterModels?.call();
     _modelsOverlay?.remove();
     _modelsOverlay?.dispose();
+    // Cleared, or the open titlebar dropdown below removes it a second time.
+    _modelsOverlay = null;
     _onboarding.removeListener(_onboardingChanged);
     if (widget.onboarding == null) _onboarding.dispose();
     app.modelManager.removeListener(_modelManagerChanged);
     _modelsMenu?.removeListener(_subscriptionUsageChanged);
+    app.accounts.removeListener(_subscriptionUsageChanged);
+    paneListClock.removeListener(_usageAged);
     app.modelManager.setPanelVisible(false);
     _modelsRequests?.cancel();
-    _superTabClosures?.cancel();
     _keymap.removeListener(_keymapChanged);
     _defaultKeymap.dispose();
     grid.AppTheme.palette.removeListener(_paletteChanged);
@@ -929,6 +1023,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
     appearancePrefsStore.removeListener(_statusPrefsChanged);
     _pullRequest.removeListener(_statusPrefsChanged);
     _pullRequest.dispose();
+    _paneAccount.removeListener(_statusPrefsChanged);
+    _paneAccount.dispose();
     terminalFontStore.removeListener(_fontChanged);
     app.removeListener(_recordNavigation);
     app.removeListener(_observeLearning);
@@ -943,7 +1039,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _searchOverlay?.remove();
     _searchOverlay?.dispose();
     _searchDevice?.close();
-    _stopSuperTabPickerWatch?.call();
     _search?.dispose();
     _pickerModels?.dispose();
     _previewControls.dispose();
@@ -961,13 +1056,18 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _startSearchFocus.dispose();
     unawaited(_spokenTasks?.cancel());
     unawaited(_deviceWindowRequests?.cancel());
+    unawaited(_deskRefusals?.cancel());
     _deviceRevealCooldown?.cancel();
     app.systemNotifications.onTap = null;
+    // It sits in the page's overlay, above this screen: name and email must not
+    // outlive the session that drew them.
+    _titlebarDropdown?.$2();
     if (_menuHost) {
       unawaited(_menuBus.send('machinesState', {'machines': []}));
       app.removeListener(_syncNative);
       app.agentMessages.removeListener(_syncNative);
       app.sharedTabs.removeListener(_syncNative);
+      app.shareStatus.removeListener(_syncNative);
       _menuBus.setHandler(null);
       unawaited(_menuBus.send('update', {'tabs': [], 'enabled': false}));
     }
@@ -1593,7 +1693,22 @@ class _SwarmScreenState extends State<SwarmScreen> {
   }
 
   WorkspaceSubscriptionUsage get _subscriptionUsage =>
-      WorkspaceSubscriptionUsage.fromRows(_modelsMenu?.rows ?? const []);
+      WorkspaceSubscriptionUsage.of(
+        app.accounts,
+        _modelsMenu?.rows ?? const [],
+        paneListClock.now(),
+      );
+
+  /// What the bar said of the subscriptions at the last minute.
+  String? _usageSaid;
+
+  /// Its ages move, and a figure goes at its reset, with nothing read.
+  void _usageAged() {
+    final said = '${_subscriptionUsage.text}\n${_focusedAccount?.label}';
+    if (said == _usageSaid) return;
+    _usageSaid = said;
+    _subscriptionUsageChanged();
+  }
 
   List<MachineState> get _footerMachines => app.machineStates.values
       .where(
@@ -1612,7 +1727,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
               !machine.isOffline,
         )
         .length;
-    return '${machines.length} linked machines · $online online · ${machines.length - online} offline.\n'
+    final linked = machines.length == 1 ? 'machine' : 'machines';
+    return '${machines.length} linked $linked · $online online · ${machines.length - online} offline.\n'
         '${_commandTooltip('Open Machines', 'machines.list')}';
   }
 
@@ -1759,11 +1875,26 @@ class _SwarmScreenState extends State<SwarmScreen> {
     ],
   };
 
+  /// What the footer shows of the focused pane's account, or null for nothing.
+  PaneAccount? get _focusedAccount => _paneAccount.value(paneListClock.now());
+
   Map<StatusLineField, StatusLineLink> _contextLinks(
-    WorkspacePaneContext focused,
-  ) => {
+    WorkspacePaneContext focused, [
+    PaneAccount? account,
+  ]) => {
+    if (account != null)
+      StatusLineField.account: (
+        label: account.label,
+        tooltip: account.tooltip,
+        // Only where its computer switches it.
+        onPressed: account.opens && _canSwitchFocusedModel(focused)
+            ? () =>
+                  _openContextResource(StatusLineField.account, focused.pane.id)
+            : null,
+      ),
     StatusLineField.machine: (
       label: 'Find harnesses on ${focused.machineName}',
+      tooltip: null,
       // Another account's machine is not this account's to browse (seam 5).
       onPressed:
           _shortcutsEnabled &&
@@ -1776,6 +1907,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       StatusLineField.project: (
         label:
             'Find harnesses in ${focused.projectName}\n${focused.project!.cwd}',
+        tooltip: null,
         onPressed: _shortcutsEnabled
             ? () =>
                   _openContextResource(StatusLineField.project, focused.pane.id)
@@ -1786,6 +1918,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         label: focused.agent?.gitContext == null
             ? 'Find harnesses on ${focused.branch} in ${focused.projectName}'
             : 'Branches and pull requests · ${focused.branch}\n${focused.detail}',
+        tooltip: null,
         onPressed: _shortcutsEnabled
             ? () =>
                   _openContextResource(StatusLineField.branch, focused.pane.id)
@@ -1797,6 +1930,13 @@ class _SwarmScreenState extends State<SwarmScreen> {
     if (!_shortcutsEnabled) return;
     final focused = WorkspacePaneContext.focused(app);
     if (focused == null || focused.pane.id != expectedPaneId) return;
+    if (field == StatusLineField.account) {
+      // The Models picker for that pane, as its model chip opens it.
+      if (_focusedAccount?.opens == true && _canSwitchFocusedModel(focused)) {
+        _toggleModels(pane: focused);
+      }
+      return;
+    }
     if (field == StatusLineField.branch && focused.branch == null) return;
     if (field == StatusLineField.machine && focused.shared) return;
     if (field == StatusLineField.branch && focused.agent?.gitContext != null) {
@@ -1912,21 +2052,30 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _syncMachines();
     final monitor = _harnessMonitor;
     final focused = WorkspacePaneContext.focused(app);
+    final share = _showShareButton ? _focusedShare(focused) : null;
+    final canShare = _canExecuteCommand('agent.share');
     final prefs = appearancePrefsStore.value.prompt;
-    final parts = focused?.format(prefs);
+    final terminalTheme = terminalThemeFor(
+      grid.AppTheme.palette.value,
+      terminalThemeStore.value,
+    );
+    final account = _focusedAccount;
+    final parts = focused?.format(
+      prefs,
+      account: account?.line(
+        terminalTheme.foreground,
+        grid.AppTheme.palette.value.workspace,
+      ),
+    );
     final links = focused == null
         ? const <StatusLineField, StatusLineLink>{}
-        : _contextLinks(focused);
+        : _contextLinks(focused, account);
     final names = workspaceTabNames(app);
     // Sharing each tab with other accounts (1c): its mark and menu rows.
     final shareMenus = {
       for (final swarm in app.profileSwarms)
         swarm.id: sharedTabMenu(app, swarm.id),
     };
-    final terminalTheme = terminalThemeFor(
-      grid.AppTheme.palette.value,
-      terminalThemeStore.value,
-    );
     final barStyle = workspaceBarTextStyle();
     final usage = _subscriptionUsage;
     int activityInk(HarnessActivity activity) =>
@@ -1941,9 +2090,10 @@ class _SwarmScreenState extends State<SwarmScreen> {
       'searchTooltip': _commandTooltip('Open Harness', 'harnesses.list'),
       'addPhoneTooltip': _addPhoneTooltip,
       // Not once the account has a phone: see `state/account_phones.dart`.
-      'addPhoneVisible': _accountPhones.showsAddPhone,
-      'storeTooltip': _commandTooltip('Explore Harness Store', 'app.store'),
-      'devicesVisible': app.devicesEnabled,
+      // They moved into the avatar menu (Quiet Swarm, screen 0).
+      'addPhoneVisible': false,
+      'storeVisible': false,
+      'devicesVisible': false,
       // The row's last control: Sign in, or whose account this is.
       'account': ?_accountPayload,
       // Native accessibility explains that ⏎ enters the selected tab.
@@ -2003,7 +2153,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
           ],
         },
       'footerCovered':
-          app.activeSwarm.isSuperTab ||
           (!_routeIsCurrent && !_footerPreviewCurrent) ||
           (_newHarnessOverlay != null && !_newHarnessHidden) ||
           _searchOverlay != null,
@@ -2024,7 +2173,12 @@ class _SwarmScreenState extends State<SwarmScreen> {
                     ),
                     'field': component.field?.name,
                     'paneId': focused.pane.id,
-                    'detail': links[component.field]?.label,
+                    // A field whose tooltip says more is named apart.
+                    if (links[component.field]?.tooltip != null)
+                      'label': links[component.field]!.label,
+                    'detail':
+                        links[component.field]?.tooltip ??
+                        links[component.field]?.label,
                     'interactive': links[component.field]?.onPressed != null,
                   },
               ],
@@ -2057,32 +2211,33 @@ class _SwarmScreenState extends State<SwarmScreen> {
       'canClosePane': app.focusedPane != null,
       if (_showShareButton)
         'shareAction': {
-          'text': WorkspaceShareButton.text,
+          'text': WorkspaceShareButton.textFor(share),
           'label': _shareLabel(focused),
           'tooltip': _shareTooltip(focused),
-          'enabled': _canExecuteCommand('agent.share'),
+          'enabled': canShare,
           'paneId': focused?.pane.id,
           'machineId': focused?.pane.machineId,
           'agentId': focused?.agentId,
-          'background': WorkspaceShareButton.backgroundFor(
-            _canExecuteCommand('agent.share'),
-          ).toARGB32(),
-          'foreground': WorkspaceShareButton.foregroundFor(
-            _canExecuteCommand('agent.share'),
-          ).toARGB32(),
+          // Absent colors leave the native bar's own surface and text.
+          'background': ?WorkspaceShareButton.backgroundOf(
+            canShare,
+            share,
+          )?.toARGB32(),
+          'foreground': ?WorkspaceShareButton.foregroundOf(
+            canShare,
+            share,
+          )?.toARGB32(),
+          if (share != null) 'dot': grid.AppPalette.accent.toARGB32(),
         },
       'paneActions': {
         'restartAgent': _canExecuteCommand('agent.restart'),
         'shareAgent': _canExecuteCommand('agent.share'),
         'removeFromTab': _canRemoveFocusedFromTab,
-        'toggleLeader': _focusedLeaderAction != null,
         'toggleViewer': _canExecuteCommand('pane.toggle_viewer'),
         'toggleComposer': _canExecuteCommand('pane.toggle_composer'),
       },
-      // File's Make Leader / Remove Leader title, for the focused pane.
-      'leaderAction': ?_focusedLeaderAction,
-      'canGoBack': _navigation.canGoBack(app),
-      'canGoForward': _navigation.canGoForward(app),
+      'canGoBack': _canStepHistory(-1),
+      'canGoForward': _canStepHistory(1),
       'closedHistory': [
         for (final entry in closedWorkDestinations(app))
           {
@@ -2101,18 +2256,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
           },
       ],
       'attention': _attention,
-      if (_native)
-        'statusMenuEntries': statusMenuEntries(
-          app,
-          colorForActivity: activityInk,
-        ),
-      if (_native)
-        'statusMenuWorkingEntries': statusMenuWorkingEntries(
-          app,
-          colorForActivity: activityInk,
-        ),
-      // The fallback bell and the macOS menu use the same unread ledger.
-      'unread': _unread,
       'sessionsOpen': _harnessesVisible,
       'machinesOpen': _machinesVisible,
       'machineNotices': _toolbarNotices.machineCount,
@@ -2144,20 +2287,13 @@ class _SwarmScreenState extends State<SwarmScreen> {
       // The tabs this window's machine profile shows (all of them under
       // All machines); the rest stay on the account desk, only not drawn here.
       'tabs': [
-        for (final swarm in app.profileSwarms)
+        for (final (index, swarm) in app.profileSwarms.indexed)
           {
             'id': swarm.id,
             'name': swarm.name,
             'label': _tabLabel(names[swarm.id], shareMenus[swarm.id]!),
-            'shortcutHint': _keymap.hint(
-              'swarm.select_${app.profileSwarms.indexOf(swarm) + 1}',
-            ),
+            'shortcutHint': _keymap.hint('swarm.select_${index + 1}'),
             'kind': swarm.kind,
-            if (swarm.superTabId != null &&
-                app.superTabs.peek(swarm.superTabId!)?.canWrite == true)
-              'superTabPaused':
-                  app.superTabs.peek(swarm.superTabId!)?.snapshot?.paused ??
-                  false,
             'agentCount': _tabAgents(swarm).length,
             'engine': swarm.isStore ? 'store' : _tabEngine(swarm),
             'iconAsset': swarm.isStore
@@ -2337,11 +2473,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
       action = MethodCall(method, args['arguments']);
     }
     if (mounted && !_nativeReports.contains(action.method)) {
-      // A dropdown's titlebar button closes it again. Asked to `open` (the
-      // menu bar's "View all … notifications"), an open one just stays.
+      // A dropdown's titlebar button, or its menu row, closes it again.
       if (_titlebarDropdown?.$1 == action.method) {
-        final wanted = action.arguments is Map ? action.arguments as Map : {};
-        if (wanted['open'] != true) _closeTitlebarDropdown(action.method);
+        _closeTitlebarDropdown(action.method);
         return;
       }
       if (!_nativeKeys.contains(action.method)) dismissTransientMenus();
@@ -2383,7 +2517,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
       }
     }
     if (call.method == 'subscriptions') {
-      if (_shortcutsEnabled) _openSubscription(args['id'] as String?);
+      if (_shortcutsEnabled) {
+        unawaited(_openSubscriptions(args['id'] as String?));
+      }
       return;
     }
     if (call.method == 'focusedContext') {
@@ -2443,7 +2579,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       return;
     }
     if (call.method == 'models') {
-      _togglePaneModels();
+      _toggleModels();
       await WidgetsBinding.instance.endOfFrame;
       return;
     }
@@ -2577,8 +2713,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       // offered.
       case 'invitePeople':
         unawaited(_invitePeople(_nativeTabId(args)));
-      case 'pauseSuperTab':
-        unawaited(_pauseSuperTab(_nativeTabId(args)));
       case 'stopSharingTab':
         unawaited(_stopSharingTab(_nativeTabId(args)));
       case 'moveTabHere':
@@ -2610,8 +2744,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
         if (_canRemoveFocusedFromTab && pane?.agentId != null) {
           unawaited(app.removeFromSharedTab(pane!.machineId, pane.agentId!));
         }
-      case 'toggleLeader':
-        _toggleFocusedLeader();
       case 'toggleTabActivity':
         _toggleTabActivity();
       case 'toggleViewer':
@@ -2621,7 +2753,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
           app.toggleComposer(app.focusedPaneId!);
         }
       case 'runLocalModel':
-        _toggleModels(initialTab: ModelsTab.local);
+        _toggleModels(section: ModelSearchSection.local);
       case 'splitRight':
         unawaited(_splitAgent(PaneResizeAxis.x));
       case 'splitDown':
@@ -2721,12 +2853,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
         unawaited(_notifications());
       case 'notificationInbox':
         unawaited(_showNotificationInbox());
-      case 'openStatusHarness':
-        await _openStatusHarness(args);
-      case 'clearStatusNotifications':
-        if (args['receipts'] case final List receipts) {
-          clearStatusMenuNotifications(app, receipts);
-        }
       case 'settings':
         await _settings();
       case 'addPhone':
@@ -2754,7 +2880,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
           'commands',
           'notifications',
           'notificationInbox',
-          'openStatusHarness',
           'addAgent',
           'newAgent',
           'newTerminal',
@@ -2762,7 +2887,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
           'restartAgent',
           'shareAgent',
           'removeFromTab',
-          'toggleLeader',
           'toggleTabActivity',
           'toggleViewer',
           'toggleComposer',
@@ -2816,7 +2940,63 @@ class _SwarmScreenState extends State<SwarmScreen> {
     if (restoreEntry) await _ensureEmptyEntry();
   }
 
+  /// The dialog hold for a close's prompts, which open once the warning's
+  /// count is in (#5704), so the terminal keeps its keys while it is asked.
+  /// A hold refused meanwhile says so: nothing was closed.
+  Future<void> _promptHold(
+    Future<void> Function() prompts, {
+    bool restoreEntry = true,
+  }) async {
+    var opened = false;
+    await _dialog(() {
+      opened = true;
+      return prompts();
+    }, restoreEntry: restoreEntry);
+    if (!opened) {
+      _showPaneActionHint('Another dialog is open. Nothing was closed.');
+    }
+  }
+
+  /// Before a close stops [targets], the harnesses they started are closed
+  /// or kept as the person picks (#5704). The lines for the computers that
+  /// did not keep them, said once the close goes on; null when the person
+  /// cancelled, or when the warning could not open: children never close
+  /// without it.
+  Future<List<String>?> _warnChildren(List<(String, Agent)> targets) async {
+    final warning = await askChildrenWarning(app, targets);
+    if (warning == null) return const [];
+    if (!mounted) return null;
+    var chosen = const CloseChildrenResult(CloseChildren.cancel);
+    await _promptHold(() async {
+      chosen = await showChildrenWarning(
+        context,
+        app,
+        warning,
+        keymap: _keymap,
+      );
+    }, restoreEntry: false);
+    return chosen.choice == CloseChildren.cancel ? null : chosen.notKept;
+  }
+
+  /// The warning first (#5704), then the sessions' own review. A computer
+  /// that did not keep their harnesses is said only once the close goes on.
   Future<bool> _reviewSessionClose(
+    List<(String, Agent)> targets, {
+    String? tabName,
+    bool Function(String machineId, String agentId)? canStop,
+  }) async {
+    final notKept = await _warnChildren(targets);
+    if (notKept == null || !mounted) return false;
+    final closing = await _reviewSessionStop(
+      targets,
+      tabName: tabName,
+      canStop: canStop,
+    );
+    if (closing && notKept.isNotEmpty) _showPaneActionHint(notKept.join(' '));
+    return closing;
+  }
+
+  Future<bool> _reviewSessionStop(
     List<(String, Agent)> targets, {
     String? tabName,
     bool Function(String machineId, String agentId)? canStop,
@@ -2960,36 +3140,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
       keymap: _keymap,
     );
     if (name == null) return;
-    if (swarm.superTabId case final tabId?) {
-      final controller = await app.superTabs.open(tabId);
-      final result = await controller.command({
-        'type': 'tab.rename',
-        'name': name,
-      });
-      if (result == null && mounted) {
-        _showPaneActionHint(
-          controller.operationError ?? 'Could not rename the Swarm.',
-        );
-      }
-    } else {
-      app.renameSwarm(id, name);
-    }
+    app.renameSwarm(id, name);
   });
-
-  Future<void> _pauseSuperTab(String swarmId) async {
-    final id = app.swarms.where((s) => s.id == swarmId).firstOrNull?.superTabId;
-    if (id == null) return;
-    final controller = await app.superTabs.open(id);
-    final result = await controller.command({
-      'type': 'tab.pause',
-      'paused': controller.snapshot?.paused != true,
-    });
-    if (result == null && mounted) {
-      _showPaneActionHint(
-        controller.operationError ?? 'Could not change new work.',
-      );
-    }
-  }
 
   /// The tab a native action names, or the active one (File's rows).
   String _nativeTabId(Map args) =>
@@ -3053,14 +3205,16 @@ class _SwarmScreenState extends State<SwarmScreen> {
               .firstOrNull;
   }
 
-  Future<void> _editAgent({bool stop = false}) => _dialog(() async {
+  Future<void> _editAgent({bool stop = false}) async {
+    // Stop asks what the harness started before it holds the screen (#5704).
+    if (_dialogOpen || _spokenPaletteOpen) return;
     final pane = app.focusedPane;
-    if (pane == null) return;
-    final machine = app.stateOf(pane.machineId);
-    final agent = machine?.agents
-        .where((agent) => agent.id == pane.agentId)
-        .firstOrNull;
-    if (agent == null || machine!.machine.isShared) return;
+    final agent = _focusedAgent;
+    if (pane == null ||
+        agent == null ||
+        app.stateOf(pane.machineId)!.machine.isShared) {
+      return;
+    }
     if (stop) {
       await confirmDeleteAgent(
         context,
@@ -3070,44 +3224,49 @@ class _SwarmScreenState extends State<SwarmScreen> {
         agent.displayName,
         engine: agent.engine,
         keymap: _keymap,
+        hold: _promptHold,
       );
       return;
     }
-    await showAgentRenameDialog(
-      context,
-      app,
-      pane.machineId,
-      agent.id,
-      agent.displayName,
-      keymap: _keymap,
+    await _dialog(
+      () => showAgentRenameDialog(
+        context,
+        app,
+        pane.machineId,
+        agent.id,
+        agent.displayName,
+        keymap: _keymap,
+      ),
     );
-  });
+  }
 
   /// Delete Harness: the focused pane's harness, or the row selected in Open
   /// Harness, running or stopped. Stop keeps a conversation to reopen; this
-  /// is how one leaves the list.
-  Future<void> _deleteHarness(String machineId, String agentId) =>
-      _dialog(() async {
-        final machine = app.stateOf(machineId);
-        final agent = machine?.agents
-            .where((agent) => agent.id == agentId)
-            .firstOrNull;
-        if (agent == null || machine!.machine.isShared) return;
-        if (isTerminalEngine(agent.engine)) {
-          _showPaneActionHint(
-            'A terminal keeps no conversation. Stop it instead.',
-          );
-          return;
-        }
-        await confirmDeleteHarness(
-          context,
-          app,
-          machineId,
-          agentId,
-          agent.displayName,
-          keymap: _keymap,
-        );
-      });
+  /// is how one leaves the list. A running terminal has no conversation for
+  /// Delete to add to Stop; a stopped one has only its record, which Delete
+  /// takes out of the list.
+  Future<void> _deleteHarness(String machineId, String agentId) async {
+    if (_dialogOpen || _spokenPaletteOpen) return;
+    final machine = app.stateOf(machineId);
+    final agent = machine?.agents
+        .where((agent) => agent.id == agentId)
+        .firstOrNull;
+    if (agent == null || machine!.machine.isShared) return;
+    if (AppNotifier.purgeRefusal(agent) case final refusal?) {
+      _showPaneActionHint(refusal);
+      return;
+    }
+    // What it started is asked before the screen is held (#5704).
+    await confirmDeleteHarness(
+      context,
+      app,
+      machineId,
+      agentId,
+      agent.displayName,
+      keymap: _keymap,
+      hold: _promptHold,
+    );
+  }
 
   /// ⌘⇧E — the focused pane's harness starts again where it is. Same routing
   /// as [_cloneAgent]: gated everywhere but the native menu's fallback path,
@@ -3157,21 +3316,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
         app.canRemoveFromSharedTab(pane!.machineId, pane.agentId!);
   }
 
-  /// `'make'` or `'remove'` for the focused pane's harness, or null: what
-  /// File's Make Leader / Remove Leader and the palette offer.
-  String? get _focusedLeaderAction {
-    final pane = app.focusedPane;
-    return pane?.agentId == null
-        ? null
-        : app.leaderActionFor(pane!.machineId, pane.agentId!);
-  }
-
-  void _toggleFocusedLeader() {
-    final pane = app.focusedPane;
-    if (pane?.agentId == null) return;
-    unawaited(app.toggleLeaderOf(pane!.machineId, pane.agentId!));
-  }
-
   Future<void> _shareAgent() => _dialog(() async {
     final focused = WorkspacePaneContext.focused(app);
     final agent = focused?.agent;
@@ -3189,8 +3333,39 @@ class _SwarmScreenState extends State<SwarmScreen> {
     );
   });
 
-  String _shareLabel(WorkspacePaneContext? focused) =>
-      focused?.agent == null ? 'Share' : 'Share ${focused!.agent!.displayName}';
+  /// The harness [_focusedShare] last asked about.
+  HarnessShareKey? _shareAsked;
+
+  /// How the focused harness is shared, for its owner. Asked as the owner
+  /// focuses it and as its computer comes back, as a pane's share mark asks
+  /// as it shows: a failed answer is asked again then, never on each build.
+  /// The answer rebuilds the footer.
+  HarnessShare? _focusedShare(WorkspacePaneContext? focused) {
+    final agentId = focused?.agent?.id;
+    final machine = focused == null
+        ? null
+        : app.stateOf(focused.pane.machineId);
+    // Only the owner asks: a computer shared with this account refuses it.
+    final key =
+        agentId == null || machine == null || machine.belongsToOtherAccount
+        ? null
+        : (focused!.pane.machineId, agentId);
+    // A computer that is away fails the ask; ask as it comes back.
+    final ask = key == null || machine!.isOffline ? null : key;
+    if (ask != _shareAsked) {
+      _shareAsked = ask;
+      if (ask != null) app.shareStatus.ensure(ask.$1, ask.$2);
+    }
+    return key == null ? null : app.shareStatus.of(key.$1, key.$2);
+  }
+
+  String _shareLabel(WorkspacePaneContext? focused) {
+    if (focused?.agent == null) return 'Share';
+    return [
+      'Share ${focused!.agent!.displayName}',
+      _focusedShare(focused)?.detail,
+    ].whereType<String>().join(' · ');
+  }
 
   String _shareTooltip(WorkspacePaneContext? focused) {
     if (focused?.agent == null) return 'Focus a harness to share it';
@@ -3207,6 +3382,14 @@ class _SwarmScreenState extends State<SwarmScreen> {
     final focused = WorkspacePaneContext.focused(app);
     if (focused?.agentId case final id?) {
       unawaited(app.toggleViewerPane(focused!.pane.machineId, id));
+    }
+  }
+
+  /// The focused agent's Browser: its terminal or its tile, or a viewer of it.
+  void _toggleFocusedBrowser() {
+    final focused = WorkspacePaneContext.focused(app);
+    if (focused?.agentId case final id?) {
+      unawaited(app.toggleBrowserPane(focused!.pane.machineId, id));
     }
   }
 
@@ -3229,9 +3412,10 @@ class _SwarmScreenState extends State<SwarmScreen> {
   // --- The tab row's last control: Sign in, or the account ----------------
   // Like a browser's toolbar (owner, 2026-10-11): everything before it is an
   // icon, and this is Sign in while this computer holds no account, and whose
-  // account it is afterwards. A viewer build's bar is as it was: it has no
-  // guest, and its own ways to its account.
-  bool get _accountControlShown => app.viewer == null;
+  // account it is afterwards. A viewer build has no guest; its host says
+  // whether it wears the avatar.
+  bool get _accountControlShown =>
+      app.viewer == null || widget.chrome?.showsAccount == true;
 
   /// What the native tab row draws for it. Absent, it draws nothing.
   Map<String, Object?>? get _accountPayload => !_accountControlShown
@@ -3254,10 +3438,10 @@ class _SwarmScreenState extends State<SwarmScreen> {
   }
 
   /// The control and the gap before it, for a row this app draws.
-  List<Widget> _accountControl() => !_accountControlShown
+  List<Widget> _accountControl({bool compact = false}) => !_accountControlShown
       ? const []
       : [
-          const SizedBox(width: DesktopChrome.controlGap),
+          if (!compact) const SizedBox(width: DesktopChrome.controlGap),
           if (app.isGuest)
             WorkspaceSignInButton(
               key: const ValueKey('swarm-sign-in-button'),
@@ -3266,16 +3450,22 @@ class _SwarmScreenState extends State<SwarmScreen> {
           else
             KeyedSubtree(
               key: _accountButtonKey,
-              child: WorkspaceAvatarButton(
-                key: const ValueKey('swarm-account-button'),
-                initial: _accountInitial,
-                tooltip: _accountTooltip,
-                onPressed: _shortcutsEnabled
-                    ? () => unawaited(_showAccountMenu())
-                    : null,
-              ),
+              child: compact
+                  ? phoneBarCell(_avatarButton(size: kPhoneBarIcon))
+                  : _avatarButton(),
             ),
         ];
+
+  Widget _avatarButton({double size = WorkspaceAvatarButton.diameter}) =>
+      WorkspaceAvatarButton(
+        key: const ValueKey('swarm-account-button'),
+        initial: _accountInitial,
+        tooltip: _accountTooltip,
+        size: size,
+        onPressed: _shortcutsEnabled
+            ? () => unawaited(_showAccountMenu())
+            : null,
+      );
 
   double _accountControlWidth(BuildContext context) => !_accountControlShown
       ? 0
@@ -3299,14 +3489,26 @@ class _SwarmScreenState extends State<SwarmScreen> {
         name: user?.name ?? '',
         email: user?.email ?? '',
         topInset: _native ? 0 : _tabBarHeight,
+        // Pairing a phone is for a computer; a phone is already here.
+        forPhone: _compact(context),
+        // The browser says which release this page runs; Desktop's menu
+        // stays as it was.
+        version: kIsWeb ? webPageVersion(declared: declaredAppVersion) : null,
+        devices: app.devicesEnabled,
         onOpen: onOpen,
         ownsPointer: (position) => _owns(_accountButtonKey, position),
       ),
     );
     if (!mounted) return;
     switch (choice) {
+      case AccountMenuChoice.profile:
+        await _dialog(() => showAccountProfileSheet(context, app));
       case AccountMenuChoice.addPhone:
         await _addPhone(from: AddPhoneOpening.account);
+      case AccountMenuChoice.devices:
+        _openDevices();
+      case AccountMenuChoice.store:
+        _openStore();
       case AccountMenuChoice.customize:
         await _customize();
       case AccountMenuChoice.notifications:
@@ -3320,17 +3522,26 @@ class _SwarmScreenState extends State<SwarmScreen> {
     }
   }
 
-  Future<void> _settings([SettingsSection? section]) => _dialog(
+  Future<void> _settings([
+    SettingsSection? section,
+    String? accountsOn,
+    SignInFinder? signInTo,
+  ]) => _dialog(
     () => showSettingsScreen(
       context,
       app,
       initialSection: section,
+      accountsOn: accountsOn,
+      signInTo: signInTo,
       experimentalFeatures: _experimentalFeatures,
       onCustomize: _showCustomizePane,
       source: 'swarm',
       compactBelow: widget.chrome?.compactBelow ?? 0,
     ),
   );
+
+  void _openAccounts(String machineId, {SignInFinder? signInTo}) =>
+      unawaited(_settings(SettingsSection.accounts, machineId, signInTo));
 
   void _titlebarCoverChanged() {
     if (mounted && _menuHost) _syncNative();
@@ -3397,6 +3608,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
           context,
           app,
           keymap: _keymap,
+          from: from,
           onConnectMachine: () => unawaited(_openMachines()),
           // "See your phones": Machines, at its phones, once the dialog has
           // gone. ⚠️ Asked for, not opened here: right after the pop this
@@ -3415,7 +3627,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
   /// Settings ▸ Usage. A palette that finds a setting by name is how an editor
   /// makes a settings screen nobody has to navigate.
   static const _settingsCommand = 'settings:';
-  static const _closedSuperTabCommand = 'super_tab.open:';
 
   Future<void> _manageMachines() async {
     Future<void> open() => app.manageMachines(
@@ -3500,6 +3711,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
   /// A way in from outside the workspace (a device band, a review line under a password prompt)
   /// asked for Machines ([AppNotifier.requestMachines]): opened once nothing else holds the window.
   void _maybeOpenMachinesRequest() {
+    _openHeldTaskLater();
     if (app.newHarnessRequested != null &&
         mounted &&
         !_dialogOpen &&
@@ -3587,17 +3799,22 @@ class _SwarmScreenState extends State<SwarmScreen> {
     },
   );
 
-  void _openResourcePicker(String prefix) {
+  void _openResourcePicker(String prefix, {WorkspacePaneContext? modelsPane}) {
     dismissTransientMenus();
     if (_search?.scopePrefix == prefix) {
       _dismissSearch();
       return;
     }
+    final asks = _search?.modelsPane;
+    if (modelsPane?.agentId != asks?.agentId ||
+        modelsPane?.pane.machineId != asks?.machineId) {
+      _closeSearch();
+    }
     if (_search != null) {
       _search!.setQuery(prefix);
       _focusSearch();
     } else {
-      _openSearch(adding: true, query: prefix);
+      _openSearch(adding: true, query: prefix, modelsPane: modelsPane);
     }
   }
 
@@ -3635,14 +3852,11 @@ class _SwarmScreenState extends State<SwarmScreen> {
     String? engine,
     String? projectName,
     String? task,
-    String? superTabConversationId,
-    bool newSwarmProject = false,
     HarnessPlacement? placement,
     _NewHarnessSource source = _NewHarnessSource.workspace,
     bool Function()? stillCurrent,
   }) async {
-    if (!newSwarmProject &&
-        _newHarnessEmbedded &&
+    if (_newHarnessEmbedded &&
         _newHarness != null &&
         source == _NewHarnessSource.workspace &&
         split == null &&
@@ -3661,16 +3875,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       placement = HarnessPlacement.newTab;
     }
     final target = swarmId ?? search?.targetId ?? app.activeSwarmId;
-    final superTab = app.swarms
-        .where((s) => s.id == target && s.isSuperTab)
-        .firstOrNull;
-    final conversation =
-        superTabConversationId ??
-        (superTab?.superTabId == null
-            ? 'lead'
-            : search != null && _superTabAddTarget?.swarmId == target
-            ? _superTabAddTarget!.groupId
-            : app.superTabs.peek(superTab!.superTabId!)?.selectedId ?? 'lead');
     final requestedSplit = split ?? search?.split;
     if (app.activeSwarmId != target) return;
     _rememberWorkingProject();
@@ -3742,25 +3946,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         app.panes.isEmpty &&
         !app.activeSwarm.isStore &&
         !app.activeSwarm.isDevices &&
-        !app.activeSwarm.isOrchestrator &&
-        (!app.activeSwarm.isSuperTab || app.activeSwarm.superTabId == null);
-    HarnessLaunchIntegration? integration;
-    if (superTab != null &&
-        requestedSplit == null &&
-        placement != HarnessPlacement.newTab) {
-      try {
-        integration = await SuperTabLaunch.open(
-          app,
-          superTab,
-          newSwarmProject ? 'new-project' : conversation,
-          newProject: newSwarmProject,
-        );
-      } catch (failure) {
-        _showPaneActionHint(failure.toString());
-        return;
-      }
-      if (!mounted || app.activeSwarmId != target) return;
-    }
+        !app.activeSwarm.isOrchestrator;
     final welcomeOrigin = embedded
         ? _newHarnessDrafts.keys
               .where((key) => key.welcomeTabId == target)
@@ -3768,7 +3954,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
         : null;
     _openNewHarness(
       machineId: id,
-      integration: integration,
       // ⌘⇧T is how a shell is made; New Harness from a shell means an agent.
       engine: engine ?? (isTerminalEngine(inherited) ? null : inherited),
       harnessId: engine == null ? agent?.dsh : null,
@@ -3821,6 +4006,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         app,
         machineId,
         source: 'swarm',
+        chrome: widget.chrome,
         initialFolder: folder,
         initialProjectFolder: projectFolder,
         initialPermissionMode: permissionMode,
@@ -3871,7 +4057,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     PaneSplitRequest? split,
     HarnessPlacement? placement,
     bool embedded = false,
-    HarnessLaunchIntegration? integration,
   }) {
     // A dialog's pop future can complete before didChangeDependencies refreshes
     // the cached route flag. Its live route already owns the next prompt.
@@ -3902,9 +4087,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
     final current = _newHarness;
     if (current != null) {
       // A pending receipt cannot be retargeted, even by another Store page.
-      if (current.busy || current.checking || current.linkingProfile) {
+      if (current.busy || current.checking) {
         current.warn(
-          current.busy || current.linkingProfile
+          current.busy
               ? 'Finish the current action before opening another harness.'
               : 'Check the pending start before opening another harness.',
         );
@@ -3954,7 +4139,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       split: split,
       placement: placement,
       attachments: HarnessAttachments(onDeliveryProblem: _showPaneActionHint),
-      integration: integration,
     );
     _newHarnessFormKey = GlobalKey<NewHarnessFormState>();
     _newHarnessDevicePort = DeviceFormPort();
@@ -3963,7 +4147,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       return;
     }
     final content = _newHarnessContent();
-    _newHarnessOverlay = OverlayEntry(
+    _newHarnessOverlay = _workspaceOverlay(
       // Hidden, not removed, while a dialog ROUTE is up — see
       // [_withNewHarnessHidden]. The form keeps its State and its draft.
       builder: (context) => Offstage(
@@ -4026,7 +4210,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       },
       onBrowse: () => _browseForNewHarness(box),
       onStore: _openStore,
-      onLinkProfile: () => unawaited(_linkProfileForNewHarness(box)),
       onNeedsForm: () {
         if (box.busy || box.checking) {
           box.warn('Check the pending creation before changing forms.');
@@ -4136,51 +4319,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     }
   }
 
-  Future<void> _linkProfileForNewHarness(NewHarnessController box) async {
-    if (box.locked || !box.supportsProfiles || _pickingFolder) return;
-    final previousFocus = FocusManager.instance.primaryFocus;
-    final machineId = box.machineId;
-    final engine = box.engine;
-    final initialPath = box.draft.profile?.path;
-    final machine = app.stateOf(machineId);
-    _pickingFolder = true;
-    final String? path;
-    try {
-      path = machine?.isLocalMachine == true
-          ? await whileNativePicker(
-              () => getDirectoryPath(
-                initialDirectory: initialPath,
-                confirmButtonText: 'Link profile',
-              ),
-            )
-          : await _withNewHarnessHidden(
-              () => showRemoteFolderPicker(
-                context,
-                notifier: app,
-                machineId: machineId,
-                initialPath: initialPath,
-                desktop: true,
-              ),
-            );
-    } finally {
-      _pickingFolder = false;
-    }
-    if (!mounted ||
-        !identical(_newHarness, box) ||
-        box.machineId != machineId ||
-        box.engine != engine ||
-        box.field != NewHarnessField.profile) {
-      return;
-    }
-    if (path != null) await box.linkProfile(path);
-    if (mounted &&
-        identical(_newHarness, box) &&
-        previousFocus?.context?.mounted == true &&
-        previousFocus!.canRequestFocus) {
-      previousFocus.requestFocus();
-    }
-  }
-
   void _rememberNewHarnessDraft(
     _NewHarnessContext origin,
     NewHarnessDraft draft,
@@ -4233,6 +4371,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       }
     }
     unawaited(_ensureEmptyEntry());
+    _openHeldTaskLater();
   }
 
   /// ⌘⇧N — another agent of the focused pane's kind, fresh conversation.
@@ -4276,61 +4415,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
           onPressed: () => unawaited(app.acceptNotificationOffer()),
         ),
       ),
-    );
-  }
-
-  /// Like the other New Tab page rows: ask a typed New Harness draft first,
-  /// then open into this tab when it is empty.
-  void _openClosedSuperTab(String tabId) {
-    if (_newHarness?.requestDismiss() == false) return;
-    _closeNewHarness(restoreFocus: false);
-    app.openClosedSuperTab(tabId, intoSwarmId: app.activeSwarmId);
-  }
-
-  /// Closing a Swarm asks nothing, so the way back is said right after.
-  /// A second close replaces this notice rather than queueing behind it.
-  void _offerSuperTabReopen(String historyId) {
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.maybeOf(context);
-    if (messenger == null) return;
-    // One notice serves every close: Reopen reads the latest id when pressed.
-    _superTabReopenId = historyId;
-    // Still queued: its text is the same, so it will do.
-    if (_superTabNoticeLive && !_superTabNoticeShowing) return;
-    // On screen and therefore ours: replace it so the 8 s start again.
-    if (_superTabNoticeShowing) messenger.removeCurrentSnackBar();
-    final serial = ++_superTabNoticeSerial;
-    _superTabNoticeLive = true;
-    _superTabNoticeShowing = false;
-    final notice = messenger.showSnackBar(
-      SnackBar(
-        key: const ValueKey('super-tab-closed'),
-        // A snack bar with an action stays until dismissed unless told not to.
-        persist: false,
-        duration: const Duration(seconds: 8),
-        // A queued snack bar is built only once it is current, so this is the
-        // reliable "on screen now" signal.
-        content: _SuperTabClosedText(
-          onShown: () {
-            if (serial == _superTabNoticeSerial) _superTabNoticeShowing = true;
-          },
-        ),
-        action: SnackBarAction(
-          label: 'Reopen',
-          onPressed: () {
-            if (_superTabReopenId case final id?) {
-              app.reopenClosedSwarm(historyId: id);
-            }
-          },
-        ),
-      ),
-    );
-    unawaited(
-      notice.closed.then((_) {
-        if (serial != _superTabNoticeSerial) return;
-        _superTabNoticeLive = false;
-        _superTabNoticeShowing = false;
-      }),
     );
   }
 
@@ -4476,41 +4560,11 @@ class _SwarmScreenState extends State<SwarmScreen> {
     PaneSplitRequest? split,
     HarnessPlacement? placement,
   }) async {
-    final adding = _superTabAddTarget;
-    _superTabAddTarget = null;
-    if (adding != null &&
-        adding.swarmId == target &&
-        selected.destination.agentId != null) {
-      try {
-        final agents = selected.agents.isEmpty
-            ? [selected.destination]
-            : selected.agents;
-        for (final chosen in agents) {
-          if (chosen.machineId == null || chosen.agentId == null) continue;
-          await addSuperTabAgent(
-            app,
-            adding.tabId,
-            adding.groupId,
-            chosen.machineId!,
-            chosen.agentId!,
-          );
-        }
-      } catch (failure) {
-        if (mounted) _showPaneActionHint(failure.toString());
-      }
-      return;
-    }
     final command = selected.destination.commandId;
     if (command != null) {
       // The result list is gone before a dialog or focus-changing command runs.
       // Recheck availability: a machine or pane may have changed while typing.
       FocusManager.instance.applyFocusChangesIfNeeded();
-      if (command.startsWith(_closedSuperTabCommand)) {
-        if (_canExecuteCommand('super_tab.new')) {
-          _openClosedSuperTab(command.substring(_closedSuperTabCommand.length));
-        }
-        return;
-      }
       if (command.startsWith(_settingsCommand)) {
         final section = SettingsSection.values
             .where((s) => s.name == command.substring(_settingsCommand.length))
@@ -4540,6 +4594,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
       );
     } on SwarmResumeFailure catch (failure) {
       _showResumeFailure(failure, target: target, placement: placement);
+      return;
+    } on SwarmFull {
+      // The tab is full and the window has said so; the result is still there.
       return;
     }
     if (!opened && mounted) {
@@ -4574,7 +4631,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
   String? _devicesAttemptedKey;
 
   Widget _devicesViewer(BuildContext context) {
-    final key = '${app.currentUser?.id}:${app.activeSwarmId}';
+    final viewerId = app.panes.where((pane) => pane.isDevices).firstOrNull?.id;
+    final key = '${app.currentUser?.id}:${app.activeSwarmId}:$viewerId';
     if (app.activeSwarm.isDevices &&
         app.devicesEnabled &&
         _devicesAttemptedKey != key) {
@@ -4583,8 +4641,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
         if (mounted &&
             app.activeSwarm.isDevices &&
             app.devicesEnabled &&
-            key == '${app.currentUser?.id}:${app.activeSwarmId}') {
-          unawaited(_devicesHarness.open());
+            key ==
+                '${app.currentUser?.id}:${app.activeSwarmId}:${app.panes.where((pane) => pane.isDevices).firstOrNull?.id}') {
+          unawaited(_devicesHarness.open(swarmId: app.activeSwarmId));
         }
       });
     }
@@ -4601,7 +4660,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
       name: 'Devices',
       opening: _devicesHarness.opening,
       error: _devicesHarness.error,
-      onRetry: () => unawaited(_devicesHarness.open()),
+      onRetry: () =>
+          unawaited(_devicesHarness.open(swarmId: app.activeSwarmId)),
     ),
   );
 
@@ -4622,16 +4682,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _closeSearch(restoreFocus: false);
     dismissTransientMenus();
     app.openDevices();
-    unawaited(_devicesHarness.open());
+    if (app.activeSwarm.isDevices) unawaited(_devicesHarness.open());
   }
-
-  Widget _devicesButton(BuildContext context) => WorkspaceStoreButton(
-    key: const ValueKey('swarm-devices-button'),
-    width: WorkspaceStoreButton.widthOf(context, devices: true),
-    devices: true,
-    tooltip: 'Manage Harness devices',
-    onPressed: _shortcutsEnabled ? _openDevices : null,
-  );
 
   // ── the daemon (daemons/README.md) ─────────────────────────────────────────
 
@@ -4819,7 +4871,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
 
   bool _noteKey(KeyEvent event) {
     // Paint hints only; the keymap still owns every shortcut and input event.
-    _tabShortcutHints.value = HardwareKeyboard.instance.isMetaPressed;
+    _tabShortcutHints.value = showsTabShortcutHints(HardwareKeyboard.instance);
     // Off, this is not here at all: every key goes where it went before.
     if (event is! KeyDownEvent || _zoo.daemons == DaemonsSwitch.off) {
       return false;
@@ -5499,7 +5551,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
         _closeDaemonPreview();
         return;
       }
-      _daemonPreview = OverlayEntry(
+      _daemonPreview = _workspaceOverlay(
         builder: (context) {
           final width = math.min(
             350.0,
@@ -5645,7 +5697,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     if (overlay == null) return false;
     _closeDaemonPreview();
     _closeDaemonHint();
-    _daemonHintOverlay = OverlayEntry(
+    _daemonHintOverlay = _workspaceOverlay(
       builder: (context) {
         final cell = workspaceBarCellSizeOf(context);
         return Positioned(
@@ -5738,7 +5790,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _closeSearch(restoreFocus: false);
     dismissTransientMenus();
     _preparePaneFocus();
-    _daemonOverlay = OverlayEntry(
+    _daemonOverlay = _workspaceOverlay(
       builder: (context) => _anchoredBesideSlot(
         onBarrierTap: _closeDaemon,
         width: 480,
@@ -5854,7 +5906,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _face.beginReveal(kind: egg.kind);
     final result = _zoo.hatch(egg.id);
     _preparePaneFocus();
-    _hatchOverlay = OverlayEntry(
+    _hatchOverlay = _workspaceOverlay(
       builder: (context) => _anchoredBesideSlot(
         onBarrierTap: _closeHatch,
         cells: daemonRevealCells,
@@ -5934,7 +5986,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     app.markModelsOpened();
     unawaited(app.modelManager.refresh());
     unawaited(_modelsMenu!.refresh());
-    _modelsOverlay = OverlayEntry(
+    _modelsOverlay = _workspaceOverlay(
       builder: (context) => LayoutBuilder(
         builder: (context, constraints) => Stack(
           children: [
@@ -6021,35 +6073,71 @@ class _SwarmScreenState extends State<SwarmScreen> {
     }
   }
 
-  void _toggleModels({ModelsTab initialTab = ModelsTab.all}) {
+  /// [pane]: the one whose model chip was clicked.
+  void _toggleModels({
+    ModelSearchSection? section,
+    WorkspacePaneContext? pane,
+  }) {
     _modelSelectionTarget = null;
     _search?.setModelSelection(null, null);
     _onboarding.acknowledge(OnboardingStep.models);
-    _openResourcePicker(':');
+    _openResourcePicker(':', modelsPane: pane);
     // A tab opens on its section with nothing typed: a `:local` filter was
     // text the person had to delete before searching every model.
-    final section = switch (initialTab) {
-      ModelsTab.local => ModelSearchSection.local,
-      ModelsTab.shared => ModelSearchSection.shared,
-      ModelsTab.apis => ModelSearchSection.apis,
-      ModelsTab.subscriptions => ModelSearchSection.subscriptions,
-      ModelsTab.all => null,
-    };
     if (section != null && _search?.isModelMode == true) {
       _search!.openModelSection(section);
     }
   }
 
-  void _openSubscription(String? searchId) {
-    _toggleModels(initialTab: ModelsTab.subscriptions);
-    final search = _search;
-    if (search == null || !search.isModelMode || searchId == null) return;
-    final index = search.rows.indexWhere((row) => row.id == searchId);
-    if (index >= 0) search.move(index - search.cursor);
-    if (!search.previewVisible) search.togglePreview();
+  /// The accounts of the engine whose control [id] is, or with none of every engine: what is used of each, and which one
+  /// new agents use. [control] is unknown for the native bar's, which says only that it was clicked.
+  Future<void> _openSubscriptions(String? id, [BuildContext? control]) async {
+    if (_closeTitlebarDropdown('subscriptions')) return;
+    final engine = _subscriptionUsage.accounts
+        .where((each) => each.id == id)
+        .firstOrNull
+        ?.engine;
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final box = control?.findRenderObject() as RenderBox?;
+    final at = box == null
+        ? Offset(0, overlay.size.height - _statusBarHeight)
+        : box.localToGlobal(Offset.zero, ancestor: overlay);
+    // What the list says may be from before a sign-in made outside Harness.
+    if (app.accounts.thisComputer case final computer?) {
+      unawaited(app.accounts.refresh(computer.id));
+    }
+    // With no list it shows what the subscriptions have used.
+    if (app.accounts.here.isEmpty) unawaited(_modelsMenu!.refresh());
+    final opens = await _titlebarDropdownFor<({SignInAsked? signInTo})>(
+      'subscriptions',
+      (onOpen) => showPaneMenu<({SignInAsked? signInTo})>(
+        context: context,
+        position: RelativeRect.fromLTRB(
+          at.dx,
+          0,
+          overlay.size.width - at.dx - WorkspaceAccountsMenu.width,
+          overlay.size.height - at.dy + 4,
+        ),
+        above: true,
+        focusFirst: false,
+        minWidth: WorkspaceAccountsMenu.width,
+        maxWidth: WorkspaceAccountsMenu.width,
+        onOpen: (_, close) => onOpen(close),
+        ownsPointer: (position) => _owns(_subscriptionsKey, position),
+        body: (close) => WorkspaceAccountsMenu(
+          accounts: app.accounts,
+          subscriptions: _modelsMenu!,
+          engine: engine,
+          onManage: () => close((signInTo: null)),
+          onSignIn: (asked) => close((signInTo: asked)),
+          onRefused: _showPaneActionHint,
+        ),
+      ),
+    );
+    if (opens == null || !mounted) return;
+    await _settings(SettingsSection.accounts, null, () => opens.signInTo);
   }
-
-  void _togglePaneModels() => _toggleModels();
 
   void _openPaneAgents(String machineId, String agentId) {
     final pane = app.panes
@@ -6080,7 +6168,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     app.focusPane(pane.id);
     final focused = WorkspacePaneContext.focused(app);
     if (focused != null && _canSwitchFocusedModel(focused)) {
-      _togglePaneModels();
+      _toggleModels(pane: focused);
     }
   }
 
@@ -6107,10 +6195,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
         final entry = search.models?.entries[row.modelId];
         return current != null
             ? entry?.gridModel?.id.toLowerCase() == current.toLowerCase()
-            : entry?.subscription?['engine'] == focused.engine &&
-                  search.canSelectModel(row);
+            : search.isFocusedLogin(row);
       });
-      if (index >= 0) search.move(index - search.cursor);
+      search.place(index);
     }
 
     selectCurrent();
@@ -6168,7 +6255,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     PaneSplitRequest? split,
     String query = '',
     HarnessPlacement? placement,
-    ({String swarmId, String tabId, String groupId})? superTabTarget,
+    WorkspacePaneContext? modelsPane,
   }) {
     if (_search != null ||
         !mounted ||
@@ -6189,86 +6276,15 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _searchReturnFocus ??= FocusManager.instance.primaryFocus == _searchFocus
         ? null
         : FocusManager.instance.primaryFocus;
-    _superTabAddTarget = superTabTarget;
     if (_native) _preparePaneFocus();
     // Search is an overlay, so late pane attachment needs an explicit focus
     // boundary to keep its programmatic focus request out of the picker.
     _canvasFocus.descendantsAreFocusable = false;
     _searchInputKey = GlobalKey();
     _resourcePreviewKey = GlobalKey();
-    final contribution = superTabTarget == null
-        ? null
-        : app.superTabs.peek(superTabTarget.tabId);
-    final groupTitle = superTabTarget == null
-        ? null
-        : contribution?.snapshot?.conversation(superTabTarget.groupId)?.title;
-    final contributionProject = superTabTarget == null
-        ? null
-        : contribution?.snapshot?.projectFor(superTabTarget.groupId);
     _search = SwarmSearchController(
       app,
       _navigation.recent,
-      harnessContext: superTabTarget == null
-          ? null
-          : HarnessPickerContext(
-              title: 'Add agent to ${groupTitle ?? 'conversation'}',
-              description: contributionProject?.isPrivate == true
-                  ? 'Shared with members of ${contributionProject!.name}.'
-                  : 'Shared with everyone in ${app.activeSwarm.name}.',
-              action: 'Add agent',
-              unavailable: (row) {
-                final shared = app.superTabs
-                    .peek(superTabTarget.tabId)
-                    ?.snapshot;
-                final agent = shared?.agents
-                    .where(
-                      (agent) =>
-                          agent.machineId == row.machineId &&
-                          agent.harnessId == row.agentId,
-                    )
-                    .firstOrNull;
-                if (agent != null) {
-                  if (agent.projectId != contributionProject?.id) {
-                    return 'This agent belongs to another project. Create a new agent here.';
-                  }
-                  return shared!
-                              .conversation(superTabTarget.groupId)
-                              ?.agentIds
-                              .contains(agent.id) ==
-                          true
-                      ? 'Already in this conversation.'
-                      : null;
-                }
-                final native = app
-                    .stateOf(row.machineId ?? '')
-                    ?.agents
-                    .where((agent) => agent.id == row.agentId)
-                    .firstOrNull;
-                return native != null &&
-                        native.engine != 'terminal' &&
-                        native.terminalAvailable &&
-                        !native.isStopped
-                    ? null
-                    : 'Choose a running agent.';
-              },
-            ),
-      additionalDestinations: [
-        if (superTabTarget != null)
-          for (final agent
-              in app.superTabs.peek(superTabTarget.tabId)?.snapshot?.agents ??
-                  [])
-            SwarmDestination(
-              id: agentDestinationId(agent.machineId, agent.harnessId),
-              title: agent.name,
-              detail:
-                  '${engineIdentity(agent.engine).label} · ${app.stateOf(agent.machineId)?.machine.displayName ?? 'Shared agent'}',
-              swarmId: superTabTarget.swarmId,
-              current: false,
-              machineId: agent.machineId,
-              agentId: agent.harnessId,
-              engine: agent.engine,
-            ),
-      ],
       projects: _projects,
       commands: _searchCommands,
       recentCommands: () => _navigation.recentCommands,
@@ -6279,44 +6295,29 @@ class _SwarmScreenState extends State<SwarmScreen> {
       ),
       adding: adding,
       offersCreate: adding,
-      offersHarnessCreate: split != null || superTabTarget != null,
+      offersHarnessCreate: split != null,
       activityFirst: split == null,
-      selectOnEmptyQuery: split != null || superTabTarget != null,
+      selectOnEmptyQuery: split != null,
       // Results read downward from the input.
       resultsFromBottom: false,
+      modelsPane: modelsPane == null
+          ? null
+          : (
+              machineId: modelsPane.pane.machineId,
+              agentId: modelsPane.agentId!,
+            ),
       noteFor: _easterNote,
       split: split,
       placement:
           placement ??
           (adding && split == null
-              ? (app.activeSwarm.isUtility ||
-                        app.activeSwarm.isOrchestrator ||
-                        (superTabTarget == null &&
-                            app.activeSwarm.isSuperTab &&
-                            app.activeSwarm.superTabId != null)
+              ? (app.activeSwarm.isUtility || app.activeSwarm.isOrchestrator
                     ? HarnessPlacement.newTab
                     : HarnessPlacement.currentTab)
               : null),
       catalog: _searchCatalog,
     )..setQuery(query);
     final deviceSearch = _search!;
-    if (contribution != null && superTabTarget != null) {
-      void guardContribution() {
-        if (!mounted || !identical(_search, deviceSearch)) return;
-        final group = contribution.snapshot?.conversation(
-          superTabTarget.groupId,
-        );
-        if (!contribution.canWrite || group == null || group.archived) {
-          _closeSearch();
-        } else {
-          deviceSearch.refreshAvailability();
-        }
-      }
-
-      contribution.addListener(guardContribution);
-      _stopSuperTabPickerWatch = () =>
-          contribution.removeListener(guardContribution);
-    }
     _searchDevice = DeviceFinder(
       deviceSearch,
       isComposing: () =>
@@ -6348,7 +6349,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       },
     );
     _search!.addListener(_syncSearch);
-    _searchOverlay = OverlayEntry(builder: _buildSearchOverlay);
+    _searchOverlay = _workspaceOverlay(builder: _buildSearchOverlay);
     Overlay.of(context).insert(_searchOverlay!);
     _syncSearch();
     // The overlay and focus nodes update independently of the retained canvas.
@@ -6471,7 +6472,13 @@ class _SwarmScreenState extends State<SwarmScreen> {
       _modelSearchVisible = search.isModelMode;
       app.modelManager.setPanelVisible(_modelSearchVisible);
       _pickerModels?.setVisible(_modelSearchVisible);
-      if (_modelSearchVisible) _bindModelSelection();
+      if (_modelSearchVisible) {
+        _bindModelSelection();
+        // What is listed may be from before a sign-in made outside Harness.
+        if (_pickerModels?.accountsMachineId case final machineId?) {
+          unawaited(app.accounts.refresh(machineId));
+        }
+      }
       if (_modelSearchVisible && !kUnderTest) {
         unawaited(app.modelManager.refresh());
         unawaited(app.modelManager.apis.refresh());
@@ -6505,8 +6512,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
 
   void _closeSearch({bool restoreFocus = true}) {
     if (_search == null) return;
-    _stopSuperTabPickerWatch?.call();
-    _stopSuperTabPickerWatch = null;
     _machineSearchVisible = false;
     _storeSearchVisible = false;
     // Enable the chosen terminal synchronously, before activation requests its
@@ -6578,24 +6583,17 @@ class _SwarmScreenState extends State<SwarmScreen> {
       await _search!.getModel(choice.destination);
       return;
     }
+    if (_search!.isAccountRow(choice.destination)) {
+      await _pickAccount(choice.destination);
+      return;
+    }
     if (choice.destination.isModel &&
         (_search!.canSelectModel(choice.destination) ||
             _search!.canGetModelForUse(choice.destination))) {
       final search = _search!;
       if (search.usingModelId != null) return;
       final chosenFor = _modelSelectionTarget;
-      bool current() {
-        final now = WorkspacePaneContext.focused(app);
-        return mounted &&
-            identical(_search, search) &&
-            search.isModelMode &&
-            chosenFor != null &&
-            now != null &&
-            now.pane.id == chosenFor.pane.id &&
-            now.agentId == chosenFor.agentId &&
-            now.pane.machineId == chosenFor.pane.machineId &&
-            _canSwitchFocusedModel(now);
-      }
+      bool current() => _choosesFor(search, chosenFor);
 
       if (!current()) return;
       // A saved API's model. Decided first: the rest of this branch reads "no grid model" as the
@@ -6694,17 +6692,18 @@ class _SwarmScreenState extends State<SwarmScreen> {
       return;
     }
     if (choice.destination.isModel) return;
-    if (_search!.setupLayout &&
-        (choice.destination.isMachine || choice.destination.isAccountDevice)) {
-      final index = _search!.rows.indexWhere(
-        (row) => row.id == choice.destination.id,
-      );
-      if (index >= 0) _search!.move(index - _search!.cursor);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _search?.selected?.id == choice.destination.id) {
-          _previewControls.invoke('picker.focus_actions');
-        }
-      });
+    // A machine, a device or Add machine is chosen to use its preview's actions: the click lands on
+    // the row it clicked, and the keys go to those actions. Focusing the actions alone left the
+    // row selected before it in charge, so clicking Add machine after a machine did nothing
+    // (2026-10-15). A phone shows the same row's page (swarmSearchRowSelectsOnly).
+    if (swarmSearchRowSelectsOnly(_search!, choice.destination)) {
+      _selectForActions(choice.destination);
+      return;
+    }
+    if (choice.destination.addsClaudeAccount) {
+      final machineId = _search!.agentSelectionMachineId;
+      _closeSearch(restoreFocus: false);
+      await _settings(SettingsSection.accounts, machineId);
       return;
     }
     if (choice.destination.agentEngine case final engine?) {
@@ -6713,8 +6712,37 @@ class _SwarmScreenState extends State<SwarmScreen> {
           agentId = search.agentSelectionId;
       if (machineId == null || agentId == null) return;
       _closeSearch(restoreFocus: true);
-      final error = await app.changeAgent(machineId, agentId, engine);
-      if (mounted && error != null) _showPaneActionHint(error);
+      // A switch that goes on stops the old run, and with it what that run
+      // started; one that does nothing or is refused stops nothing.
+      var notKept = const <String>[];
+      if (app.changeAgentStops(
+        machineId,
+        agentId,
+        engine,
+        profile: choice.destination.agentProfile,
+      )) {
+        final agent = app
+            .stateOf(machineId)
+            ?.agents
+            .where((agent) => agent.id == agentId)
+            .firstOrNull;
+        if (agent != null) {
+          final kept = await _warnChildren([(machineId, agent)]);
+          if (kept == null) return;
+          notKept = kept;
+        }
+        if (!mounted) return;
+      }
+      final error = await app.changeAgent(
+        machineId,
+        agentId,
+        engine,
+        profile: choice.destination.agentProfile,
+      );
+      // The computers that did not keep its harnesses are said once it
+      // switched, where a refusal is said.
+      final said = error ?? (notKept.isEmpty ? null : notKept.join(' '));
+      if (mounted && said != null) _showPaneActionHint(said);
       return;
     }
     if (choice.destination.storeId case final storeId?) {
@@ -6724,21 +6752,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       return;
     }
     if (choice.destination.isCreate) {
-      if (_search!.isMachineMode) {
-        // A click lands on the row it clicked, as a machine row's does: focusing the actions alone
-        // left the machine selected before it in charge, so clicking Add machine after a machine
-        // did nothing (2026-10-15).
-        final index = _search!.rows.indexWhere(
-          (row) => row.id == choice.destination.id,
-        );
-        if (index >= 0) _search!.move(index - _search!.cursor);
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _search?.selected?.id == choice.destination.id) {
-            _previewControls.invoke('picker.focus_actions');
-          }
-        });
-        return;
-      }
       if (_search!.isModelMode) {
         _previewControls.invoke('picker.resource_add_api');
         return;
@@ -6746,16 +6759,12 @@ class _SwarmScreenState extends State<SwarmScreen> {
       // What was typed and found nothing is what the new harness starts on.
       final task = choice.destination.task;
       final machineId = _search!.scopedMachineId;
-      final conversationId = _superTabAddTarget?.swarmId == target
-          ? _superTabAddTarget!.groupId
-          : null;
       _closeSearch(restoreFocus: false);
       await _newAgent(
         machineId: machineId,
         swarmId: target,
         split: split,
         task: task,
-        superTabConversationId: conversationId,
         placement: placement,
       );
       return;
@@ -6781,6 +6790,80 @@ class _SwarmScreenState extends State<SwarmScreen> {
     if (mounted) {
       if (app.activeSwarmId != target) app.cancelSwarmDraft(target);
       await _ensureEmptyEntry();
+    }
+  }
+
+  /// A row that was clicked. One of an account is only selected: its button says what a pick does, and Return on the row
+  /// does that.
+  void _chooseListed(SwarmSearchSelection choice) {
+    if (_search?.isAccountRow(choice.destination) == true) {
+      _selectForActions(choice.destination);
+    } else {
+      unawaited(_chooseSearch(choice));
+    }
+  }
+
+  void _selectRow(SwarmDestination destination) {
+    final index = _search!.rows.indexWhere((row) => row.id == destination.id);
+    if (index >= 0) _search!.move(index - _search!.cursor);
+  }
+
+  void _selectForActions(SwarmDestination destination) {
+    _selectRow(destination);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _search?.selected?.id == destination.id) {
+        _previewControls.invoke('picker.focus_actions');
+      }
+    });
+  }
+
+  /// Whether [search] is open still and the pane [chosenFor] has the focus, with the same agent.
+  bool _choosesFor(
+    SwarmSearchController search,
+    WorkspacePaneContext? chosenFor,
+  ) {
+    final now = WorkspacePaneContext.focused(app);
+    return mounted &&
+        identical(_search, search) &&
+        search.isModelMode &&
+        chosenFor != null &&
+        now != null &&
+        now.pane.id == chosenFor.pane.id &&
+        now.agentId == chosenFor.agentId &&
+        now.pane.machineId == chosenFor.pane.machineId &&
+        _canSwitchFocusedModel(now);
+  }
+
+  Future<void> _pickAccount(SwarmDestination row) async {
+    final search = _search!;
+    _selectRow(row);
+    if (search.modelsPane != null &&
+        !_choosesFor(search, _modelSelectionTarget)) {
+      return;
+    }
+    final (:done, :said) = await search.pickAccount(
+      row,
+      h24: MediaQuery.alwaysUse24HourFormatOf(context),
+      askMove: (to, count) async {
+        final machineId = search.models?.accountsMachineId;
+        final way = await askUse(
+          context,
+          widget.notifier.accounts,
+          widget.notifier.stateOf(machineId ?? '')?.machine.displayName ??
+              'that computer',
+          to,
+          count,
+        );
+        return way == null ? null : way != MoveWay.newOnly;
+      },
+    );
+    if (!mounted) return;
+    if (!identical(_search, search)) {
+      if (said != null) _showPaneActionHint(said);
+    } else if (done && search.modelsPane != null) {
+      _closeSearch();
+    } else if (said != null && !search.hasPreview) {
+      search.togglePreview();
     }
   }
 
@@ -6829,7 +6912,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       search: search,
       editing: _searchText,
       focusNode: _searchFocus,
-      onChoose: _chooseSearch,
+      onChoose: _chooseListed,
       onClose: _dismissSearch,
       onRefocus: _focusSearch,
       previewBuilder: preview,
@@ -6923,6 +7006,10 @@ class _SwarmScreenState extends State<SwarmScreen> {
     );
   }
 
+  bool _canStepHistory(int direction) => direction < 0
+      ? _navigation.canGoBack(app)
+      : _navigation.canGoForward(app);
+
   void _stepHistory(int direction) {
     if (direction < 0
         ? !_navigation.canGoBack(app)
@@ -6940,47 +7027,24 @@ class _SwarmScreenState extends State<SwarmScreen> {
     FocusManager.instance.applyFocusChangesIfNeeded();
   }
 
-  ({String swarmId, String tabId, String groupId})? _superTabAddTarget;
-  VoidCallback? _stopSuperTabPickerWatch;
-
-  Future<void> _addAgent({String query = '#', String? conversationId}) async {
+  Future<void> _addAgent({String query = '#'}) async {
     if ((app.activeSwarm.isUtility || app.activeSwarm.isOrchestrator) &&
         !_newTab()) {
       return;
     }
-    if (!app.activeSwarm.isSuperTab &&
-        _search?.changePlacement(HarnessPlacement.currentTab) == true) {
+    if (_search?.changePlacement(HarnessPlacement.currentTab) == true) {
       _focusSearch();
       return;
     }
     _closeSearch(restoreFocus: false);
-    final tab = app.activeSwarm;
-    final superTabTarget = tab.isSuperTab && tab.superTabId != null
-        ? (
-            swarmId: tab.id,
-            tabId: tab.superTabId!,
-            groupId:
-                conversationId ??
-                app.superTabs.peek(tab.superTabId!)?.selectedId ??
-                'lead',
-          )
-        : null;
-    if (superTabTarget != null) {
-      final controller = app.superTabs.peek(superTabTarget.tabId);
-      final group = controller?.snapshot?.conversation(superTabTarget.groupId);
-      if (controller?.canWrite != true || group == null || group.archived) {
-        return;
-      }
-    }
     _openSearch(
       adding: true,
       placement: HarnessPlacement.currentTab,
-      query: superTabTarget == null ? query : '',
-      superTabTarget: superTabTarget,
+      query: query,
     );
   }
 
-  bool _newTab({bool superTab = false}) {
+  bool _newTab() {
     if (!mounted || _dialogOpen || _spokenPaletteOpen || !_routeIsCurrent) {
       return false;
     }
@@ -6997,7 +7061,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     dismissTransientMenus();
     _preparePaneFocus();
     app.newSwarm(newTabPage: true);
-    if (superTab) app.markSuperTabDraft(app.activeSwarmId);
     _newTabSources.removeWhere(
       (id, _) => !app.swarms.any((tab) => tab.id == id),
     );
@@ -7013,65 +7076,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     _toggleSessions(filter: SessionFilter.needsInput);
   }
 
-  Future<void> _openStatusHarness(Map receipt) async {
-    if (!statusMenuReceiptIsCurrent(app, receipt)) return;
-    final machineId = receipt['machineId'] as String;
-    final agentId = receipt['agentId'] as String;
-    final working = receipt['unread'] == false;
-    final candidates = working
-        ? statusMenuWorkingEntries(app)
-        : statusMenuEntries(app);
-    final row = candidates
-        .where(
-          (row) => row['machineId'] == machineId && row['agentId'] == agentId,
-        )
-        .firstOrNull;
-    if (row == null || row['unavailable'] != null) return;
-    if (working && row['sessionId'] != receipt['sessionId']) return;
-    // Keep the tab shown in the menu even if the active tab changed while it
-    // was open. If that view moved or closed, resolve the session's new home.
-    final destination =
-        SwarmLocationCatalog()
-            .read(app, const [])
-            .where(
-              (item) =>
-                  item.swarmId == receipt['tabId'] &&
-                  item.machineId == machineId &&
-                  item.agentId == agentId,
-            )
-            .firstOrNull ??
-        swarmDestinations(app)
-            .where(
-              (item) => item.machineId == machineId && item.agentId == agentId,
-            )
-            .firstOrNull;
-    if (destination == null || _newHarness?.requestDismiss() == false) return;
-    _closeNewHarness(restoreFocus: false);
-    _closeSearch(restoreFocus: false);
-    _preparePaneFocus();
-    try {
-      final opened = await activateSwarmDestination(
-        app,
-        destination,
-        destinationSwarmId: app.activeSwarmId,
-      );
-      if (!mounted) return;
-      if (opened &&
-          receipt['unread'] == true &&
-          statusMenuReceiptIsCurrent(app, receipt)) {
-        app.readAgentNotification(
-          machineId,
-          agentId,
-          readToken: receipt['readToken'] as String?,
-        );
-      }
-    } on SwarmResumeFailure catch (failure) {
-      if (mounted) _showResumeFailure(failure, target: app.activeSwarmId);
-    } finally {
-      if (mounted) await revealWindow();
-    }
-  }
-
   /// The bell's inbox, a titlebar dropdown.
   Future<void> _showNotificationInbox() async {
     if (_closeTitlebarDropdown('notificationInbox')) return;
@@ -7083,48 +7087,13 @@ class _SwarmScreenState extends State<SwarmScreen> {
         topInset: _native ? 0 : _tabBarHeight,
         onOpened: onOpened,
         ownsPointer: (position) => _owns(_notificationsButtonKey, position),
-        onOpen: (row) async {
-          final destination = swarmDestinations(app)
-              .where(
-                (item) =>
-                    item.machineId == row.machineId &&
-                    item.agentId == row.agentId,
-              )
-              .firstOrNull;
-          if (destination == null) return false;
-          final readToken = app.agentUnread.readTokenFor(
-            row.machineId,
-            row.agentId,
-          );
-          final questionId = app
-              .questionFor(row.machineId, row.agentId)
-              ?.requestId;
-          final opened = await activateSwarmDestination(
-            app,
-            destination,
-            destinationSwarmId: app.activeSwarmId,
-          );
-          // Opening acknowledges this notification. Its question stays pending
-          // until the daemon confirms an answer, independently of unread state.
-          if (opened &&
-              app.agentUnread.readTokenFor(row.machineId, row.agentId) ==
-                  readToken &&
-              app.questionFor(row.machineId, row.agentId)?.requestId ==
-                  questionId) {
-            app.readAgentNotification(
-              row.machineId,
-              row.agentId,
-              readToken: readToken,
-            );
-          }
-          return opened;
-        },
+        onOpen: (row) => openInboxNotification(app, row),
       ),
     );
   }
 
   Future<void> _revealForDevice() async {
-    if (!RuntimePlatform.isMacOS ||
+    if (RuntimePlatform.isLinux ||
         !mounted ||
         app.inForeground ||
         nativePickerOpen ||
@@ -7199,7 +7168,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
   /// pane the person is in, as ⌘N then Return would — its permission mode
   /// too. With no folder to start in, or one that could not be read, New
   /// Harness opens on the task instead. A spoken task hears which harness took
-  /// it, or that none did.
+  /// it, or that none did. One that is held for its account opens New Harness
+  /// too ([_openHeldTask]).
   Future<void> _createFromTask(
     NewHarnessFromTask plan, {
     SpokenTask? spoken,
@@ -7240,6 +7210,20 @@ class _SwarmScreenState extends State<SwarmScreen> {
       placement: HarnessPlacement.currentTab,
       attempt: attempt,
     );
+    if (failure != null &&
+        attempt.refusal == AgentCreationAttempt.accountHeld) {
+      spoken?.cancelled();
+      _heldTasks.add((
+        machineId: machineId,
+        engine: engine,
+        folder: start.folder,
+        task: plan.prompt,
+        why: failure,
+      ));
+      _openHeldTask();
+      if (_heldTasks.isNotEmpty) _showPaneActionHint(failure);
+      return;
+    }
     final agentId = failure == null ? attempt.agentId : null;
     if (agentId != null) {
       // A follow-up said next is about this work.
@@ -7258,6 +7242,51 @@ class _SwarmScreenState extends State<SwarmScreen> {
       failure ??
           'New harness · ${engineIdentity(engine).label} · ${start.folder.split('/').where((part) => part.isNotEmpty).lastOrNull ?? start.folder}',
     );
+  }
+
+  /// The tasks whose start was held for its account, until New Harness opens on them: what was said is gone from the
+  /// palette.
+  final _heldTasks =
+      <
+        ({
+          String machineId,
+          String engine,
+          String folder,
+          String task,
+          String why,
+        })
+      >[];
+
+  /// Opens New Harness on the next of [_heldTasks], with why it was held. Not over a dialog, nor in place of a New Harness
+  /// that the person opened or typed in: asked again when that closes.
+  void _openHeldTask() {
+    final box = _newHarness;
+    if (!mounted ||
+        _heldTasks.isEmpty ||
+        _dialogOpen ||
+        _spokenPaletteOpen ||
+        ModalRoute.of(context)?.isCurrent == false ||
+        box != null &&
+            (!_newHarnessEmbedded ||
+                box.locked ||
+                box.task.trim().isNotEmpty)) {
+      return;
+    }
+    final held = _heldTasks.removeAt(0);
+    unawaited(
+      _newAgent(
+        machineId: held.machineId,
+        engine: held.engine,
+        folder: held.folder,
+        task: held.task,
+        placement: HarnessPlacement.currentTab,
+      ).then((_) => _newHarness?.warn(held.why)),
+    );
+  }
+
+  void _openHeldTaskLater() {
+    if (_heldTasks.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openHeldTask());
   }
 
   void _maybeLink() {
@@ -7303,6 +7332,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
       onAdd: () => unawaited(_addPhone(from: AddPhoneOpening.offer)),
       onDismiss: app.dismissPhoneOffer,
       onShown: app.phoneOfferShown,
+      away: app.phoneOfferAway,
     );
   }
 
@@ -7314,16 +7344,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
         machine.connectionStatus == ConnectionStatus.connected,
   );
 
-  /// The inventory has answered, and answered for now: loaded, not loading,
-  /// not stale, no error. What the account HAS, independent of what is open.
-  bool get _machineInventorySettled =>
-      app.machineInventoryLoaded &&
-      !app.machinesLoading &&
-      !app.machinesAreStale &&
-      app.machineListError == null;
-
   bool get _browserMachineSetupReady =>
-      _machineInventorySettled &&
+      app.machineInventorySettled &&
       !app.machineStates.values.any(
         (machine) =>
             !machine.machine.isShared &&
@@ -7338,27 +7360,62 @@ class _SwarmScreenState extends State<SwarmScreen> {
       _search == null &&
       _routeIsCurrent;
 
-  /// No computer of the account's is connected, and none is on its way: the
-  /// inventory has answered, and every one is missing, offline or waiting to
-  /// be linked — what the host's [WorkspaceChrome.firstMachine] is for.
-  bool get _needsFirstConnection =>
-      _machineInventorySettled &&
-      !_hasConnectedBrowserMachine &&
-      !app.machineStates.values.any(
-        (machine) =>
-            !machine.machine.isShared &&
-            !machine.needsLink &&
-            machine.nodeOnline != false &&
-            (machine.connectionStatus == ConnectionStatus.connecting ||
-                machine.connectionStatus == ConnectionStatus.reconnecting),
-      );
+  /// The host's connect page covers the canvas: before the machine list first
+  /// answers — the page says it is looking, instead of a New tab page that
+  /// then gives way — and while there is no computer to use
+  /// ([AppNotifier.waitsForFirstComputer]). Never over a computer that is
+  /// connected or on its way, nor when every one is only asleep: that account
+  /// has set one up, and keeps its panes.
+  bool get _firstMachineCovers =>
+      widget.chrome?.firstMachine != null && app.waitsForFirstComputer;
+
+  /// Under the host's connect page, the canvas is out of sight, out of the
+  /// accessibility tree and out of Tab's reach: its buttons cannot be pressed.
+  /// A host without one (Desktop) gets the canvas itself, its focus tree as is.
+  Widget _underFirstMachine(Widget canvas) {
+    if (widget.chrome?.firstMachine == null) return canvas;
+    final covered = _firstMachineCovers;
+    return Offstage(
+      offstage: covered,
+      child: ExcludeFocus(excluding: covered, child: canvas),
+    );
+  }
+
+  /// On a host with a connect page (the browser's), which no longer covers
+  /// the panes of an account whose computers are all asleep: says which, and
+  /// that their panes come back with them. Never on Desktop.
+  bool get _showsAsleepBand =>
+      widget.chrome?.firstMachine != null &&
+      app.machineInventorySettled &&
+      app.asleepComputers.isNotEmpty;
+
+  Widget? _asleepBand() => _showsAsleepBand
+      ? _AsleepBand(
+          names: [
+            for (final machine in app.asleepComputers)
+              machine.machine.displayName,
+          ],
+        )
+      : null;
+
+  /// The shared error banner shows — except when its only message is the
+  /// machine list's failure, which the host's connect page already shows with
+  /// its own Retry: a phone would read it twice.
+  bool get _showsErrorBanner {
+    if (_projects.error != null) return true;
+    final error = app.lastError;
+    if (error == null) return false;
+    return !(_firstMachineCovers &&
+        !app.machineInventoryLoaded &&
+        error == app.machineListError);
+  }
 
   /// The host's connect-a-computer page over the whole workspace — tabs synced
   /// from the account's desk would otherwise show panes for computers this
   /// browser cannot reach yet. Null when not needed, and for a host without one.
   Widget? _firstConnection(BuildContext context) {
     final page = widget.chrome?.firstMachine;
-    if (page == null || !_needsFirstConnection) return null;
+    if (page == null || !_firstMachineCovers) return null;
     return ColoredBox(
       color: grid.AppPalette.swarmTabBar,
       child: Center(
@@ -7494,8 +7551,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     'navigation.commands': _showSearchCommands,
     'agent_messages.show': () => _showAgentMessages(app.activeSwarmId),
     'agent_messages.activity': _toggleTabActivity,
-    'agent_messages.make_leader': _toggleFocusedLeader,
-    'agent_messages.remove_leader': _toggleFocusedLeader,
     'shared_tab.invite': () => _invitePeople(app.activeSwarmId),
     'shared_tab.stop': () => _stopSharingTab(app.activeSwarmId),
     'shared_tab.leave': () => _leaveTab(app.activeSwarmId),
@@ -7519,7 +7574,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
     'app.daemon': _openCompanions,
     'app.daemon_talk': _talkToDaemon,
     'agent.add': _addAgent,
-    'super_tab.new': () => _newTab(superTab: true),
     if (kDebugSurfaceEnabled) 'app.onboarding_review': _newTab,
     'agent.rename': () => _editAgent(),
     'agent.work': () async {
@@ -7535,6 +7589,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     },
     'agent.fork': _forkAgent,
     'pane.toggle_viewer': _toggleFocusedViewer,
+    'pane.toggle_browser': _toggleFocusedBrowser,
     'pane.toggle_composer': () {
       if (app.focusedPaneId case final id?) app.toggleComposer(id);
     },
@@ -7543,7 +7598,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     'machine.link': _openMachines,
     'machines.manage': _manageMachines,
     'machines.list': _openMachines,
-    'models.list': _togglePaneModels,
+    'models.list': _toggleModels,
     'harnesses.list': _toggleSessions,
     'harnesses.manage': _toggleHarnessControls,
     'machines.connections': _openMachines,
@@ -7568,12 +7623,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       return false;
     }
     if (id == 'keyboard.open_config') return _keymap.store != null;
-    if (id == 'agent_messages.make_leader') {
-      return _focusedLeaderAction == 'make';
-    }
-    if (id == 'agent_messages.remove_leader') {
-      return _focusedLeaderAction == 'remove';
-    }
     if (id == 'agent_messages.activity') return _tabActivityOffered;
     if (id.startsWith('agent_messages.')) {
       return app.agentMessagesOffered(app.activeSwarmId);
@@ -7604,6 +7653,12 @@ class _SwarmScreenState extends State<SwarmScreen> {
           (id == 'agent.share' ||
               agent.viewerUrl != null ||
               agent.viewerError != null);
+    }
+    if (id == 'pane.toggle_browser') {
+      final focused = WorkspacePaneContext.focused(app);
+      final agentId = focused?.agentId;
+      return agentId != null &&
+          app.offersBrowser(focused!.pane.machineId, agentId);
     }
     if (id == 'pane.toggle_composer') {
       final pane = app.focusedPane;
@@ -7658,13 +7713,13 @@ class _SwarmScreenState extends State<SwarmScreen> {
           number >= 1 &&
           number <= app.profileSwarms.length;
     }
-    if (id == 'swarm.new' || id == 'super_tab.new') return true;
+    if (id == 'swarm.new') return true;
     if (id == 'swarm.reopen') return app.canReopenLastClosed;
     if (id == 'swarm.next' || id == 'swarm.previous') {
       return app.profileSwarms.length > 1;
     }
-    if (id == 'navigation.back') return _navigation.canGoBack(app);
-    if (id == 'navigation.forward') return _navigation.canGoForward(app);
+    if (id == 'navigation.back') return _canStepHistory(-1);
+    if (id == 'navigation.forward') return _canStepHistory(1);
     // Opening a terminal needs no terminal to already be there; the other
     // `terminal.*` commands are find, which does.
     if (id == 'terminal.new') return true;
@@ -7821,18 +7876,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
           shortcut: _keymap.hint(command.id),
           searchFields: [command.id, ...command.keywords],
         ),
-    // Where New Swarm lives: the tabs closed here, back by name.
-    if (_canExecuteCommand('super_tab.new'))
-      for (final tab in app.closedSuperTabs)
-        SwarmDestination(
-          id: 'command:$_closedSuperTabCommand${tab.id}',
-          title: tab.name,
-          detail: 'Closed Swarms',
-          swarmId: null,
-          current: false,
-          commandId: '$_closedSuperTabCommand${tab.id}',
-          searchFields: ['closed', 'reopen', 'super tab'],
-        ),
     if (_canExecuteCommand('app.settings'))
       for (final group in settingsGroups)
         for (final section in group.sections)
@@ -7862,8 +7905,18 @@ class _SwarmScreenState extends State<SwarmScreen> {
         if (mounted) linuxTitleBarActions.refresh();
       });
     }
-    return _buildWorkspace(context);
+    return _inChrome(_buildWorkspace(context));
   }
+
+  /// [child] under this workspace's host chrome, so [WorkspaceChrome.of]
+  /// reads the chrome this screen was given. The workspace and every overlay
+  /// it opens go through here; an overlay is outside the workspace's subtree.
+  Widget _inChrome(Widget child) =>
+      WorkspaceChromeScope(chrome: widget.chrome, child: child);
+
+  /// An overlay of this workspace, under its host chrome ([_inChrome]).
+  OverlayEntry _workspaceOverlay({required WidgetBuilder builder}) =>
+      OverlayEntry(builder: (context) => _inChrome(builder(context)));
 
   /// Search, notifications and Store, for the right end of the Linux title
   /// bar — the same three the tab strip draws on every other host.
@@ -7877,14 +7930,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
       children: [
         _searchButton(theme),
         _notificationsButton(theme),
-        if (_accountPhones.showsAddPhone) _addPhoneButton(theme),
-        if (app.devicesEnabled) _devicesButton(context),
-        WorkspaceStoreButton(
-          key: const ValueKey('swarm-store-button'),
-          width: WorkspaceStoreButton.widthOf(context),
-          tooltip: _commandTooltip('Explore Harness Store', 'app.store'),
-          onPressed: _shortcutsEnabled ? _openStore : null,
-        ),
         ..._accountControl(),
       ],
     );
@@ -7986,7 +8031,8 @@ class _SwarmScreenState extends State<SwarmScreen> {
                           ),
                         ),
                       ),
-                    if (_projects.error != null || app.lastError != null)
+                    ?_asleepBand(),
+                    if (_showsErrorBanner)
                       Material(
                         color: grid.AppPalette.panelBg,
                         child: Padding(
@@ -8004,18 +8050,28 @@ class _SwarmScreenState extends State<SwarmScreen> {
                               ),
                               const SizedBox(width: 10),
                               Expanded(
-                                child: Text(
-                                  _projects.error ?? app.lastError!,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: grid.AppType.body(),
+                                // Plain text, so the banner never takes keyboard
+                                // focus from the terminal; the tooltip carries
+                                // the whole message when it is clipped.
+                                child: Tooltip(
+                                  message: _projects.error ?? app.lastError!,
+                                  child: Text(
+                                    _projects.error ?? app.lastError!,
+                                    maxLines: 4,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: grid.AppType.body(),
+                                  ),
                                 ),
                               ),
                               if (_projects.error == null &&
                                   app.lastErrorRetryable)
-                                TextButton(
-                                  onPressed: app.retryMachines,
-                                  child: const Text('Retry'),
+                                // A phone's Retry is a finger's size.
+                                fingerTarget(
+                                  enabled: _compact(context),
+                                  TextButton(
+                                    onPressed: app.retryMachines,
+                                    child: const Text('Retry'),
+                                  ),
                                 ),
                               IconButton(
                                 onPressed: _projects.error != null
@@ -8061,173 +8117,162 @@ class _SwarmScreenState extends State<SwarmScreen> {
                                       (app.activeSwarm.isCompanions &&
                                           !_creatureEnabled) ||
                                       app.activeSwarm.isOrchestrator,
-                                  child: ExcludeFocus(
-                                    excluding:
-                                        app.activeSwarm.isStore ||
-                                        (app.activeSwarm.isCompanions &&
-                                            !_creatureEnabled) ||
-                                        app.activeSwarm.isOrchestrator,
-                                    child: Padding(
-                                      padding:
-                                          app.panes.isEmpty ||
-                                              app.activeSwarm.isSuperTab
-                                          ? EdgeInsets.zero
-                                          : const EdgeInsets.fromLTRB(
-                                              kWorkspaceInset,
-                                              kWorkspaceInset,
-                                              kWorkspaceInset,
-                                              0,
-                                            ),
-                                      child: SuperTabWorkspace(
-                                        app: app,
-                                        onNewProject: () => unawaited(
-                                          _newAgent(newSwarmProject: true),
-                                        ),
-                                        onAddAgent: (group) => unawaited(
-                                          _addAgent(conversationId: group.id),
-                                        ),
-                                        canvas: Focus.withExternalFocusNode(
+                                  child: TickerMode(
+                                    enabled:
+                                        !(app.activeSwarm.isStore ||
+                                            (app.activeSwarm.isCompanions &&
+                                                !_creatureEnabled) ||
+                                            app.activeSwarm.isOrchestrator),
+                                    child: ExcludeFocus(
+                                      excluding:
+                                          app.activeSwarm.isStore ||
+                                          (app.activeSwarm.isCompanions &&
+                                              !_creatureEnabled) ||
+                                          app.activeSwarm.isOrchestrator,
+                                      child: Padding(
+                                        padding: app.panes.isEmpty
+                                            ? EdgeInsets.zero
+                                            : EdgeInsets.fromLTRB(
+                                                kPaneInset,
+                                                kPaneInset,
+                                                kPaneInset,
+                                                0,
+                                              ),
+                                        child: Focus.withExternalFocusNode(
                                           focusNode: _canvasFocus,
                                           includeSemantics: false,
                                           child: Stack(
                                             children: [
                                               Positioned.fill(
-                                                child: PaneShareStatus(
-                                                  visible:
-                                                      widget
-                                                          .chrome
-                                                          ?.showsShareStatus ==
-                                                      true,
-                                                  child: PaneOpacity(
-                                                    opacity: appearancePrefsStore
-                                                        .value
-                                                        .effectivePaneOpacity,
-                                                    child: PaneGrid(
-                                                      notifier: app,
-                                                      swarmMode: true,
-                                                      onOpenModels:
-                                                          _openPaneModels,
-                                                      onSplitPane:
-                                                          (paneId, axis) =>
-                                                              unawaited(
-                                                                _splitAgent(
-                                                                  axis,
-                                                                  paneId:
-                                                                      paneId,
+                                                child: _underFirstMachine(
+                                                  PaneShareStatus(
+                                                    visible:
+                                                        widget
+                                                            .chrome
+                                                            ?.showsShareStatus ==
+                                                        true,
+                                                    child: PaneOpacity(
+                                                      opacity: appearancePrefsStore
+                                                          .value
+                                                          .effectivePaneOpacity,
+                                                      child: PaneGrid(
+                                                        notifier: app,
+                                                        swarmMode: true,
+                                                        onOpenModels:
+                                                            _openPaneModels,
+                                                        onSplitPane:
+                                                            (paneId, axis) =>
+                                                                unawaited(
+                                                                  _splitAgent(
+                                                                    axis,
+                                                                    paneId:
+                                                                        paneId,
+                                                                  ),
                                                                 ),
-                                                              ),
-                                                      devicesViewer:
-                                                          app.devicesEnabled
-                                                          ? _devicesViewer
-                                                          : null,
-                                                      devicesConversation:
-                                                          app.devicesEnabled
-                                                          ? _devicesConversation
-                                                          : null,
-                                                      companionViewer:
-                                                          _creatureEnabled
-                                                          ? _companionViewer
-                                                          : null,
-                                                      companionConversation:
-                                                          _creatureEnabled
-                                                          ? _companionConversation
-                                                          : null,
-                                                      soloFocused: _compact(
-                                                        context,
+                                                        devicesViewer:
+                                                            app.devicesEnabled
+                                                            ? _devicesViewer
+                                                            : null,
+                                                        devicesConversation:
+                                                            app.devicesEnabled
+                                                            ? _devicesConversation
+                                                            : null,
+                                                        companionViewer:
+                                                            _creatureEnabled
+                                                            ? _companionViewer
+                                                            : null,
+                                                        companionConversation:
+                                                            _creatureEnabled
+                                                            ? _companionConversation
+                                                            : null,
+                                                        soloFocused: _compact(
+                                                          context,
+                                                        ),
+                                                        empty:
+                                                            app.panes.isEmpty &&
+                                                                !app
+                                                                    .activeSwarm
+                                                                    .isUtility &&
+                                                                !app
+                                                                    .activeSwarm
+                                                                    .isOrchestrator
+                                                            ? newHarnessOpensInBox ||
+                                                                      app
+                                                                          .activeSwarm
+                                                                          .isNewTabPage
+                                                                  ? _welcome()
+                                                                  : HarnessStartPage(
+                                                                      key: ValueKey(
+                                                                        'harness-start:${app.activeSwarmId}',
+                                                                      ),
+                                                                      focusNode:
+                                                                          _startSearchFocus,
+                                                                      createSearch: () => SwarmSearchController(
+                                                                        app,
+                                                                        _navigation
+                                                                            .recent,
+                                                                        projects:
+                                                                            _projects,
+                                                                        commands:
+                                                                            _searchCommands,
+                                                                        recentCommands:
+                                                                            () =>
+                                                                                _navigation.recentCommands,
+                                                                        // The first box a new
+                                                                        // person meets is the same
+                                                                        // box: its placeholder
+                                                                        // promises `?` and a way
+                                                                        // to create, so it has them.
+                                                                        modes:
+                                                                            _searchModes,
+                                                                        adding:
+                                                                            true,
+                                                                        offersCreate:
+                                                                            true,
+                                                                        placement:
+                                                                            HarnessPlacement.currentTab,
+                                                                        catalog:
+                                                                            _searchCatalog,
+                                                                      ),
+                                                                      onNewTab:
+                                                                          _newTab,
+                                                                      onNewPane: () => unawaited(
+                                                                        _addAgent(
+                                                                          query: '',
+                                                                        ),
+                                                                      ),
+                                                                      onCommands:
+                                                                          _showSearchCommands,
+                                                                      onQuickStart:
+                                                                          _learning
+                                                                              .offer
+                                                                          ? _startQuickStart
+                                                                          : null,
+                                                                      onPractice:
+                                                                          _practiceKeyboard,
+                                                                      onNew: () => _newAgent(
+                                                                        placement:
+                                                                            HarnessPlacement.currentTab,
+                                                                      ),
+                                                                      onNewWithTask: (task) => _newAgent(
+                                                                        task:
+                                                                            task,
+                                                                        placement:
+                                                                            HarnessPlacement.currentTab,
+                                                                      ),
+                                                                      onStore:
+                                                                          _openStore,
+                                                                      onResourceSearch: (query) => _openSearch(
+                                                                        adding:
+                                                                            true,
+                                                                        query:
+                                                                            query,
+                                                                      ),
+                                                                      onChoose:
+                                                                          _chooseStartSearch,
+                                                                    )
+                                                            : null,
                                                       ),
-                                                      empty:
-                                                          app.panes.isEmpty &&
-                                                              !app
-                                                                  .activeSwarm
-                                                                  .isUtility &&
-                                                              !app
-                                                                  .activeSwarm
-                                                                  .isOrchestrator
-                                                          ? newHarnessOpensInBox ||
-                                                                    app
-                                                                        .activeSwarm
-                                                                        .isNewTabPage
-                                                                ? _startGuide()
-                                                                : HarnessStartPage(
-                                                                    key: ValueKey(
-                                                                      'harness-start:${app.activeSwarmId}',
-                                                                    ),
-                                                                    focusNode:
-                                                                        _startSearchFocus,
-                                                                    createSearch: () => SwarmSearchController(
-                                                                      app,
-                                                                      _navigation
-                                                                          .recent,
-                                                                      projects:
-                                                                          _projects,
-                                                                      commands:
-                                                                          _searchCommands,
-                                                                      recentCommands:
-                                                                          () =>
-                                                                              _navigation.recentCommands,
-                                                                      // The first box a new
-                                                                      // person meets is the same
-                                                                      // box: its placeholder
-                                                                      // promises `?` and a way
-                                                                      // to create, so it has them.
-                                                                      modes:
-                                                                          _searchModes,
-                                                                      adding:
-                                                                          true,
-                                                                      offersCreate:
-                                                                          true,
-                                                                      placement:
-                                                                          HarnessPlacement
-                                                                              .currentTab,
-                                                                      catalog:
-                                                                          _searchCatalog,
-                                                                    ),
-                                                                    onNewTab:
-                                                                        _newTab,
-                                                                    onNewPane: () =>
-                                                                        unawaited(
-                                                                          _addAgent(
-                                                                            query: '',
-                                                                          ),
-                                                                        ),
-                                                                    onCommands:
-                                                                        _showSearchCommands,
-                                                                    onQuickStart:
-                                                                        _learning
-                                                                            .offer
-                                                                        ? _startQuickStart
-                                                                        : null,
-                                                                    onPractice:
-                                                                        _practiceKeyboard,
-                                                                    onNew: () => _newAgent(
-                                                                      placement:
-                                                                          HarnessPlacement
-                                                                              .currentTab,
-                                                                    ),
-                                                                    onNewWithTask:
-                                                                        (
-                                                                          task,
-                                                                        ) => _newAgent(
-                                                                          task:
-                                                                              task,
-                                                                          placement:
-                                                                              HarnessPlacement.currentTab,
-                                                                        ),
-                                                                    onStore:
-                                                                        _openStore,
-                                                                    onResourceSearch:
-                                                                        (
-                                                                          query,
-                                                                        ) => _openSearch(
-                                                                          adding:
-                                                                              true,
-                                                                          query:
-                                                                              query,
-                                                                        ),
-                                                                    onChoose:
-                                                                        _chooseStartSearch,
-                                                                  )
-                                                          : null,
                                                     ),
                                                   ),
                                                 ),
@@ -8281,15 +8326,14 @@ class _SwarmScreenState extends State<SwarmScreen> {
                         ],
                       ),
                     ),
-                    if (!app.activeSwarm.isSuperTab)
-                      MediaQuery.withNoTextScaling(
-                        child: _native
-                            ? SizedBox(
-                                key: const ValueKey('workspace-status-bar'),
-                                height: _statusBarHeight,
-                              )
-                            : _statusBar(),
-                      ),
+                    MediaQuery.withNoTextScaling(
+                      child: _native
+                          ? SizedBox(
+                              key: const ValueKey('workspace-status-bar'),
+                              height: _statusBarHeight,
+                            )
+                          : _statusBar(),
+                    ),
                   ],
                 ),
               ),
@@ -8400,17 +8444,36 @@ class _SwarmScreenState extends State<SwarmScreen> {
   // Include the pane's former bottom gutter in this row, so its controls sit
   // halfway between the pane edge and window bottom. Pane height is unchanged.
   // Keep inventory controls discoverable on the first, empty welcome screen.
-  double get _statusBarHeight => app.activeSwarm.isSuperTab
-      ? 0
-      : workspaceBarControlHeight(context) + kWorkspaceInset;
+  // Windows draws the row at its controls' own height: the extra gutter left
+  // ~10pt of empty band above and below one line of text there (owner,
+  // 2026-11-03), and its caption row is already the app's only other bar.
+  double get _statusBarHeight =>
+      workspaceBarControlHeight(context) +
+      (_windowsCaption ? 0 : kWorkspaceInset);
 
-  Widget _statusBar() {
-    final compactFooter = widget.chrome?.compactFooter;
-    if (compactFooter != null && _compact(context)) {
-      return compactFooter(context, _workspaceFooter());
-    }
-    return _fullStatusBar();
-  }
+  // Share reads how the focused harness is shared.
+  Widget _statusBar() => ListenableBuilder(
+    listenable: app.shareStatus,
+    builder: (context, _) {
+      final compactFooter = widget.chrome?.compactFooter;
+      if (compactFooter != null && _compact(context)) {
+        return compactFooter(context, _workspaceFooter());
+      }
+      return _fullStatusBar();
+    },
+  );
+
+  /// The host offers subscriptions once the account has a computer
+  /// ([WorkspaceChrome.subscriptionsNeedComputer]): the machine list has
+  /// answered, and none of the account's own is in it. Never while it loads.
+  bool get _subscriptionsWaitForComputer =>
+      widget.chrome?.subscriptionsNeedComputer == true &&
+      app.machineInventorySettled &&
+      !app.machineStates.values.any(
+        (machine) =>
+            !machine.machine.isShared &&
+            !app.removedMachines.containsKey(machine.machine.machineId),
+      );
 
   /// The status bar's content for a host that draws its own compact footer.
   WorkspaceFooter _workspaceFooter() {
@@ -8428,9 +8491,10 @@ class _SwarmScreenState extends State<SwarmScreen> {
             detail: detail,
             onPressed: links![field]!.onPressed,
           );
+    final subscriptions = !_subscriptionsWaitForComputer;
     return WorkspaceFooter(
       summary: focused == null
-          ? _subscriptionUsage.text
+          ? (subscriptions ? _subscriptionUsage.text : _footerMachineLabel)
           : [
               focused.machineName,
               focused.branch ?? focused.projectName,
@@ -8452,24 +8516,26 @@ class _SwarmScreenState extends State<SwarmScreen> {
           title: _footerModelLabel,
           detail: _footerModelDetail,
           onPressed: _shortcutsEnabled
-              ? () => _toggleModels(initialTab: ModelsTab.local)
+              ? () => _toggleModels(section: ModelSearchSection.local)
               : null,
         ),
-        for (final account in _subscriptionUsage.accounts)
+        if (subscriptions) ...[
+          for (final account in _subscriptionUsage.accounts)
+            WorkspaceFooterItem(
+              title: '${account.name} ${account.figures}',
+              detail: account.detail,
+              onPressed: _shortcutsEnabled
+                  ? () => unawaited(_openSubscriptions(account.id))
+                  : null,
+            ),
           WorkspaceFooterItem(
-            title: '${account.name} ${account.figure}',
-            detail: account.detail,
+            title: 'Subscriptions',
+            detail: _subscriptionUsage.text,
             onPressed: _shortcutsEnabled
-                ? () => _openSubscription(account.searchId)
+                ? () => unawaited(_openSubscriptions(null))
                 : null,
           ),
-        WorkspaceFooterItem(
-          title: 'Subscriptions',
-          detail: _subscriptionUsage.text,
-          onPressed: _shortcutsEnabled
-              ? () => _toggleModels(initialTab: ModelsTab.subscriptions)
-              : null,
-        ),
+        ],
         ?link(StatusLineField.machine, 'Machine', focused?.machineName),
         ?link(StatusLineField.project, 'Project', focused?.projectName),
         ?link(StatusLineField.branch, 'Branch', focused?.branch),
@@ -8533,12 +8599,19 @@ class _SwarmScreenState extends State<SwarmScreen> {
       final cell = workspaceBarCellSizeOf(context);
       final focused = WorkspacePaneContext.focused(app);
       final prefs = appearancePrefsStore.value.prompt;
-      final parts = focused?.format(prefs);
-      final pr = _pullRequest.value;
       final theme = terminalThemeFor(
         grid.AppTheme.palette.value,
         terminalThemeStore.value,
       );
+      final account = _focusedAccount;
+      final parts = focused?.format(
+        prefs,
+        account: account?.line(
+          theme.foreground,
+          grid.AppTheme.palette.value.workspace,
+        ),
+      );
+      final pr = _pullRequest.value;
       final joined =
           prefs.statusStyle.segmented &&
           parts != null &&
@@ -8557,8 +8630,12 @@ class _SwarmScreenState extends State<SwarmScreen> {
               segmentOffset: parts.segments.length,
             ).single.background;
       final available = math.max(0.0, constraints.maxWidth - cell.width * 2);
+      final share = _showShareButton ? _focusedShare(focused) : null;
       final shareWidth = _showShareButton
-          ? math.min(WorkspaceShareButton.widthOf(context), available * .3)
+          ? math.min(
+              WorkspaceShareButton.widthOf(context, share),
+              available * .3,
+            )
           : 0.0;
       final download = kIsWeb && !_compact(context);
       final downloadWidth = download ? available * .16 : 0.0;
@@ -8591,7 +8668,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
               width +
               cell.width * 3 +
               MediaQuery.textScalerOf(context).scale(14) +
-              workspaceBarTextSizeOf(context, account.figure).width,
+              workspaceBarTextSizeOf(context, account.figures).width,
         ),
         math.max(0.0, resourceBudget - countTotal * countScale),
       );
@@ -8605,7 +8682,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
                 child: WorkspaceStatusLine(
                   key: const ValueKey('workspace-pane-context'),
                   parts: parts!,
-                  links: _contextLinks(focused),
+                  links: _contextLinks(focused, account),
                   color: prefs.color,
                   nextBackground: prBackground,
                 ),
@@ -8673,18 +8750,22 @@ class _SwarmScreenState extends State<SwarmScreen> {
                   'workspace-models',
                   _footerModelLabel,
                   _footerModelDetail,
-                  () => _toggleModels(initialTab: ModelsTab.local),
+                  () => _toggleModels(section: ModelSearchSection.local),
                   countWidths[2] * countScale,
                 ),
                 if (usage.accounts.isNotEmpty && usageWidth > 0)
                   SizedBox(
+                    key: _subscriptionsKey,
                     width: usageWidth,
                     child: WorkspaceSubscriptionStrip(
                       key: const ValueKey('workspace-subscription-usage'),
                       usage: usage,
                       foreground: theme.foreground,
                       surface: grid.AppTheme.palette.value.workspace,
-                      onOpen: _shortcutsEnabled ? _openSubscription : null,
+                      onOpen: _shortcutsEnabled
+                          ? (id, control) =>
+                                unawaited(_openSubscriptions(id, control))
+                          : null,
                     ),
                   ),
                 if (hasFooterDaemon) ...[
@@ -8708,6 +8789,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
                       key: const ValueKey('workspace-share-button'),
                       label: _shareLabel(focused),
                       tooltip: _shareTooltip(focused),
+                      share: share,
                       onPressed: _canExecuteCommand('agent.share')
                           ? () => _runShortcut('agent.share')
                           : null,
@@ -8753,46 +8835,33 @@ class _SwarmScreenState extends State<SwarmScreen> {
       ];
       final toolHeight = workspaceBarControlHeight(context);
       final prefs = appearancePrefsStore.value.prompt;
-      final storeWidth = math.min(
-        WorkspaceStoreButton.widthOf(context),
-        math.max(0.0, constraints.maxWidth - cell.width * 22),
-      );
-      // Sign in or the avatar always stays; see [_accountControl].
+      // Sign in or the avatar always stays; see [_accountControl]. Search and
+      // notifications beside it; none of it here when the title bar holds them.
       final accountWidth = _accountControlWidth(context);
-      // Devices only where Store keeps its full width beside it. A narrow
-      // window drops it from the bar first; Harness Store still opens it.
-      final devicesWidth = WorkspaceStoreButton.widthOf(context, devices: true);
-      final room =
-          constraints.maxWidth -
-          cell.width * 22 -
-          accountWidth -
-          WorkspaceStoreButton.widthOf(context);
-      final showDevices = app.devicesEnabled && room >= devicesWidth;
-      // Add Phone likewise, and it goes before Devices: a phone is added once,
-      // and the account menu, the Harness menu and `> add phone` still open it.
-      // Not at all once the account has a phone (`state/account_phones.dart`).
-      final addPhoneWidth = cell.width * 4;
-      final showAddPhone =
-          _accountPhones.showsAddPhone &&
-          room >= addPhoneWidth + (showDevices ? devicesWidth : 0);
-      // Search, notifications, Add Phone, Devices, Store and the account —
-      // none of it here when the title bar holds them.
+      // Windows has search and no bell ([_windowsCaption]).
       final actionsWidth = _titleBarActions
           ? 0.0
-          : storeWidth +
-                cell.width * 8 +
-                (showAddPhone ? addPhoneWidth : 0) +
-                (showDevices ? devicesWidth : 0) +
-                accountWidth;
-      final leadingWidth = chrome?.leadingWidth(context) ?? 0.0;
+          : cell.width * (_windowsCaption ? 4 : 8) + accountWidth;
+      // The app menu's ☰, where the host keeps no menu row above the
+      // workspace: it comes out of the tabs' budget like any other control.
+      // The button is 8 + 16 + 8 wide of its own, and two cells of the bar
+      // font are less than that on Windows — a narrower slot silently squashes
+      // the glyph (10px at 26, 0px at 16), so the slot never drops below it.
+      final menuWidth = _appMenuButton
+          ? math.max(cell.width * 2, appMenuButtonWidth)
+          : 0.0;
       final tabBudget = math.max(
         0.0,
         constraints.maxWidth -
             cell.width * 5 -
-            grid.AppDesktop.tabBarTrailingInset -
+            // The strip's end: the window's own buttons on Windows. Left out of
+            // the sum, enough tabs pushed them off the window.
+            (_windowsCaption
+                ? 3 * WindowCaptionButtons.buttonWidth
+                : grid.AppDesktop.tabBarTrailingInset) -
             actionsWidth -
             (_slotShown ? 44 : 0) -
-            leadingWidth,
+            menuWidth,
       );
       _tabWidths = List.filled(
         labels.length,
@@ -8800,50 +8869,66 @@ class _SwarmScreenState extends State<SwarmScreen> {
       );
       final total = _tabWidths.fold(0.0, (sum, width) => sum + width);
       // Arrows come out of the tabs' own budget, so the bar never reflows.
-      final arrows = chrome?.scrollsTabsByArrows == true && total > tabBudget;
+      final arrows =
+          scrollsTabsByMouse(chrome, windows: _windowsCaption) &&
+          total > tabBudget;
       final tabsWidth = math.max(
         0.0,
         math.min(total, tabBudget) -
             (arrows ? cell.width * kWorkspaceTabArrowCells * 2 : 0),
       );
       _revealSelectedTab(tabsWidth);
+      final barHeight = math.max(
+        _tabBarHeight,
+        MediaQuery.textScalerOf(context).scale(13) * 1.25 + 20,
+      );
       return Material(
         key: const ValueKey('workspace-tab-bar'),
         color: grid.AppPalette.swarmTabBar,
         child: SizedBox(
-          height: math.max(
-            _tabBarHeight,
-            MediaQuery.textScalerOf(context).scale(13) * 1.25 + 20,
-          ),
-          child: Row(
+          height: barHeight,
+          child: Stack(
+            fit: StackFit.expand,
             children: [
-              SizedBox(width: cell.width),
-              if (chrome != null)
-                SizedBox(
-                  width: leadingWidth,
-                  child: chrome.leading(context, _workspaceCommands),
-                ),
-              _withTabArrows(
-                arrows,
-                color: theme.foreground,
-                child: SizedBox(
-                  width: tabsWidth,
-                  child: ReorderableListView.builder(
-                    scrollController: _tabScroll,
-                    itemExtentBuilder: (index, _) => _tabWidths[index],
-                    scrollDirection: Axis.horizontal,
-                    shrinkWrap: true,
-                    buildDefaultDragHandles: false,
-                    itemCount: shown.length,
-                    onReorderItem: (old, to) =>
-                        app.reorderSwarm(shown[old].id, to),
-                    itemBuilder: (context, index) {
-                      final swarm = shown[index];
-                      final selected = app.activeSwarmId == swarm.id;
-                      final activity = activities[index];
-                      // A status cell animates only while its tab is in view.
-                      Widget tabStatus(Widget Function(bool visible) mark) =>
-                          ListenableBuilder(
+              // Windows hides the system caption, so this row IS the caption:
+              // the space between controls drags the window and a double-click
+              // restores it. Behind the row, never around it, so no button
+              // waits on the double-tap arena.
+              if (_windowsCaption)
+                const Positioned.fill(child: WindowCaptionDragArea()),
+              Row(
+                children: [
+                  SizedBox(width: cell.width),
+                  if (_appMenuButton)
+                    SizedBox(
+                      width: menuWidth,
+                      child: const Align(
+                        alignment: Alignment.centerLeft,
+                        child: InWindowMenuBar(compact: true),
+                      ),
+                    ),
+                  _withTabArrows(
+                    arrows,
+                    color: theme.foreground,
+                    child: SizedBox(
+                      width: tabsWidth,
+                      child: ReorderableListView.builder(
+                        scrollController: _tabScroll,
+                        itemExtentBuilder: (index, _) => _tabWidths[index],
+                        scrollDirection: Axis.horizontal,
+                        shrinkWrap: true,
+                        buildDefaultDragHandles: false,
+                        itemCount: shown.length,
+                        onReorderItem: (old, to) =>
+                            app.reorderSwarm(shown[old].id, to),
+                        itemBuilder: (context, index) {
+                          final swarm = shown[index];
+                          final selected = app.activeSwarmId == swarm.id;
+                          final activity = activities[index];
+                          // A status cell animates only while its tab is in view.
+                          Widget tabStatus(
+                            Widget Function(bool visible) mark,
+                          ) => ListenableBuilder(
                             listenable: _tabScroll,
                             builder: (context, _) {
                               final left = _tabWidths
@@ -8858,179 +8943,174 @@ class _SwarmScreenState extends State<SwarmScreen> {
                               );
                             },
                           );
-                      return ReorderableDragStartListener(
-                        key: ValueKey(swarm.id),
-                        index: index,
-                        child: Listener(
-                          onPointerDown: (event) {
-                            _middleDownTab = event.buttons == kTertiaryButton
-                                ? swarm.id
-                                : null;
-                          },
-                          onPointerUp: (event) {
-                            final armed = _middleDownTab;
-                            _middleDownTab = null;
-                            if (armed == swarm.id) {
-                              unawaited(app.requestCloseSwarm(swarm.id));
-                            }
-                          },
-                          child: Builder(
-                            builder: (context) {
-                              final nameHint = workspaceTabTooltip(
-                                labels[index],
-                                swarm.name,
-                                clipped:
-                                    DesktopWorkspaceTab.naturalWidth(
-                                      context,
-                                      labels[index],
-                                      shortcutHint: _keymap.hint(
-                                        'swarm.select_${index + 1}',
-                                      ),
-                                      hasActivity: activity != null,
-                                      sharedCount: shares[index].count,
-                                    ) >
-                                    _tabWidths[index],
-                              );
-                              final share = shares[index];
-                              final tabHint = [
-                                ?nameHint,
-                                if (share.count case final count?)
-                                  'Shared tab, $count '
-                                      '${count == 1 ? 'harness' : 'harnesses'}',
-                                ?activity?.label,
-                              ].join('\n');
-                              final menus = _shortcutsEnabled;
-                              return DesktopWorkspaceTab(
-                                id: swarm.id,
-                                showShortcuts: _tabShortcutHints,
-                                shortcutHint: _keymap.hint(
-                                  'swarm.select_${index + 1}',
-                                ),
-                                onRename: () => _rename(swarm.id),
-                                onPauseNewWork:
-                                    menus &&
-                                        swarm.superTabId != null &&
-                                        app.superTabs
-                                                .peek(swarm.superTabId!)
-                                                ?.canWrite ==
-                                            true
-                                    ? () => unawaited(_pauseSuperTab(swarm.id))
-                                    : null,
-                                newWorkPaused:
-                                    swarm.superTabId != null &&
-                                    app.superTabs
-                                            .peek(swarm.superTabId!)
-                                            ?.snapshot
-                                            ?.paused ==
-                                        true,
-                                label: labels[index],
-                                selected: selected,
-                                tooltip: tabHint.isEmpty ? null : tabHint,
-                                activityLabel: activity?.label,
-                                sharedCount: share.count,
-                                onInvitePeople: menus && share.invite
-                                    ? () => unawaited(_invitePeople(swarm.id))
-                                    : null,
-                                onShowAgentMessages:
-                                    menus && app.agentMessagesOffered(swarm.id)
-                                    ? () => unawaited(
-                                        _showAgentMessages(swarm.id),
-                                      )
-                                    : null,
-                                onStopSharing: menus && share.stop
-                                    ? () => unawaited(_stopSharingTab(swarm.id))
-                                    : null,
-                                onMoveHere: menus && share.moveHere
-                                    ? () => unawaited(_moveTabHere(swarm.id))
-                                    : null,
-                                onLeave: menus && share.leave
-                                    ? () => unawaited(_leaveTab(swarm.id))
-                                    : null,
-                                onSelect: _shortcutsEnabled
-                                    ? () => app.selectSwarm(swarm.id)
-                                    : null,
-                                onClose: _shortcutsEnabled
-                                    ? () => unawaited(
-                                        app.requestCloseSwarm(swarm.id),
-                                      )
-                                    : null,
-                                activity:
-                                    activity == null || activity.mark.isEmpty
-                                    ? null
-                                    : tabStatus(
-                                        (visible) => ActivityMark(
-                                          key: ValueKey(
-                                            'tab-activity:${swarm.id}',
+                          return ReorderableDragStartListener(
+                            key: ValueKey(swarm.id),
+                            index: index,
+                            child: Listener(
+                              onPointerDown: (event) {
+                                _middleDownTab =
+                                    event.buttons == kTertiaryButton
+                                    ? swarm.id
+                                    : null;
+                              },
+                              onPointerUp: (event) {
+                                final armed = _middleDownTab;
+                                _middleDownTab = null;
+                                if (armed == swarm.id) {
+                                  unawaited(app.requestCloseSwarm(swarm.id));
+                                }
+                              },
+                              child: Builder(
+                                builder: (context) {
+                                  final nameHint = workspaceTabTooltip(
+                                    labels[index],
+                                    swarm.name,
+                                    clipped:
+                                        DesktopWorkspaceTab.naturalWidth(
+                                          context,
+                                          labels[index],
+                                          shortcutHint: _keymap.hint(
+                                            'swarm.select_${index + 1}',
                                           ),
-                                          activity: activity,
-                                          color: activityColor(
-                                            activity,
-                                            theme,
-                                            color: prefs.color,
+                                          hasActivity: activity != null,
+                                          sharedCount: shares[index].count,
+                                        ) >
+                                        _tabWidths[index],
+                                  );
+                                  final share = shares[index];
+                                  final tabHint = [
+                                    ?nameHint,
+                                    if (share.count case final count?)
+                                      'Shared tab, $count '
+                                          '${count == 1 ? 'harness' : 'harnesses'}',
+                                    ?activity?.label,
+                                  ].join('\n');
+                                  final menus = _shortcutsEnabled;
+                                  return DesktopWorkspaceTab(
+                                    id: swarm.id,
+                                    showShortcuts: _tabShortcutHints,
+                                    shortcutHint: _keymap.hint(
+                                      'swarm.select_${index + 1}',
+                                    ),
+                                    onRename: () => _rename(swarm.id),
+                                    label: labels[index],
+                                    selected: selected,
+                                    tooltip: tabHint.isEmpty ? null : tabHint,
+                                    activityLabel: activity?.label,
+                                    sharedCount: share.count,
+                                    onInvitePeople: menus && share.invite
+                                        ? () =>
+                                              unawaited(_invitePeople(swarm.id))
+                                        : null,
+                                    onShowAgentMessages:
+                                        menus &&
+                                            app.agentMessagesOffered(swarm.id)
+                                        ? () => unawaited(
+                                            _showAgentMessages(swarm.id),
+                                          )
+                                        : null,
+                                    onStopSharing: menus && share.stop
+                                        ? () => unawaited(
+                                            _stopSharingTab(swarm.id),
+                                          )
+                                        : null,
+                                    onMoveHere: menus && share.moveHere
+                                        ? () =>
+                                              unawaited(_moveTabHere(swarm.id))
+                                        : null,
+                                    onLeave: menus && share.leave
+                                        ? () => unawaited(_leaveTab(swarm.id))
+                                        : null,
+                                    onSelect: _shortcutsEnabled
+                                        ? () => app.selectSwarm(swarm.id)
+                                        : null,
+                                    onClose: _shortcutsEnabled
+                                        ? () => unawaited(
+                                            app.requestCloseSwarm(swarm.id),
+                                          )
+                                        : null,
+                                    activity:
+                                        activity == null ||
+                                            activity.mark.isEmpty
+                                        ? null
+                                        : tabStatus(
+                                            (visible) => ActivityMark(
+                                              key: ValueKey(
+                                                'tab-activity:${swarm.id}',
+                                              ),
+                                              activity: activity,
+                                              color: activityColor(
+                                                activity,
+                                                theme,
+                                                color: prefs.color,
+                                              ),
+                                              emphasized: selected,
+                                              tooltip: false,
+                                              visible: visible,
+                                            ),
                                           ),
-                                          emphasized: selected,
-                                          tooltip: false,
-                                          visible: visible,
-                                        ),
-                                      ),
-                              );
-                            },
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ),
-              _statusToolIcon(
-                'new-tab',
-                'New Tab',
-                _newTab,
-                AppIcons.plus,
-                Size(cell.width * 3, toolHeight),
-                theme,
-                tooltip: _commandTooltip('New Tab', 'swarm.new'),
-              ),
-              if (_tabActivityOffered)
-                ListenableBuilder(
-                  listenable: _tabActivity,
-                  builder: (context, _) {
-                    final label = _tabActivity.isOpen(app.activeSwarmId)
-                        ? 'Hide Tab Activity'
-                        : 'Show Tab Activity';
-                    return _statusToolIcon(
-                      'tab-activity',
-                      label,
-                      _toggleTabActivity,
-                      AppIcons.panelLeft,
-                      Size(cell.width * 3, toolHeight),
-                      theme,
-                      tooltip: _commandTooltip(
-                        label,
-                        'agent_messages.activity',
+                                  );
+                                },
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                    );
-                  },
-                ),
-              const Spacer(),
-              if (!_titleBarActions) ...[
-                _searchButton(theme),
-                _notificationsButton(theme),
-                if (showAddPhone) _addPhoneButton(theme),
-                if (showDevices) _devicesButton(context),
-                WorkspaceStoreButton(
-                  key: const ValueKey('swarm-store-button'),
-                  width: storeWidth,
-                  tooltip: _commandTooltip(
-                    'Explore Harness Store',
-                    'app.store',
+                    ),
                   ),
-                  onPressed: _shortcutsEnabled ? _openStore : null,
-                ),
-                ..._accountControl(),
-              ],
-              if (kIsWeb && _slotShown) _daemonTabButton(),
-              const SizedBox(width: grid.AppDesktop.tabBarTrailingInset),
+                  chrome?.newTabControl?.call(context, _workspaceCommands) ??
+                      _statusToolIcon(
+                        'new-tab',
+                        'New Tab',
+                        _newTab,
+                        AppIcons.plus,
+                        Size(cell.width * 3, toolHeight),
+                        theme,
+                        tooltip: _commandTooltip('New Tab', 'swarm.new'),
+                      ),
+                  if (_tabActivityOffered)
+                    ListenableBuilder(
+                      listenable: _tabActivity,
+                      builder: (context, _) {
+                        final label = _tabActivity.isOpen(app.activeSwarmId)
+                            ? 'Hide Tab Activity'
+                            : 'Show Tab Activity';
+                        return _statusToolIcon(
+                          'tab-activity',
+                          label,
+                          _toggleTabActivity,
+                          AppIcons.panelLeft,
+                          Size(cell.width * 3, toolHeight),
+                          theme,
+                          tooltip: _commandTooltip(
+                            label,
+                            'agent_messages.activity',
+                          ),
+                        );
+                      },
+                    ),
+                  const Spacer(),
+                  if (!_titleBarActions) ...[
+                    // Windows' title row ends with search and the account against
+                    // the window's own buttons, and no bell: the ☰ menu's View →
+                    // Notifications… is the way to notifications there (#5341),
+                    // and a way in the caption was one icon too many (owner,
+                    // 2026-11-03). Every other host keeps the strip's own order,
+                    // search first.
+                    if (!_windowsCaption) ...[
+                      _searchButton(theme),
+                      _notificationsButton(theme),
+                    ],
+                    if (_windowsCaption) _searchButton(theme),
+                    ..._accountControl(),
+                  ],
+                  if (kIsWeb && _slotShown) _daemonTabButton(),
+                  if (_windowsCaption)
+                    WindowCaptionButtons(height: barHeight)
+                  else
+                    const SizedBox(width: grid.AppDesktop.tabBarTrailingInset),
+                ],
+              ),
             ],
           ),
         ),
@@ -9038,8 +9118,9 @@ class _SwarmScreenState extends State<SwarmScreen> {
     },
   );
 
-  Widget _daemonTabButton() => DaemonSlotButton(
+  Widget _daemonTabButton({bool phoneBar = false}) => DaemonSlotButton(
     face: _face,
+    phoneBar: phoneBar,
     enabled: _shortcutsEnabled,
     selected: _daemonOverlay != null,
     onPressed: _activateDaemon,
@@ -9063,49 +9144,23 @@ class _SwarmScreenState extends State<SwarmScreen> {
     builder: (context, emphasized) => SizedBox(
       width: workspaceBarCellSizeOf(context).width * 4,
       height: workspaceBarControlHeight(context),
-      child: Icon(
-        AppIcons.search,
-        size: 16,
-        color: theme.foreground.withValues(
-          alpha: !_shortcutsEnabled
-              ? .28
-              : emphasized
-              ? 1
-              : .75,
+      child: Center(
+        child: Icon(
+          AppIcons.search,
+          size: workspaceIsCompact(context) ? kPhoneBarIcon : 16,
+          color: theme.foreground.withValues(
+            alpha: !_shortcutsEnabled
+                ? .28
+                : emphasized
+                ? 1
+                : .75,
+          ),
         ),
       ),
     ),
   );
 
   String get _addPhoneTooltip => _commandTooltip('Add Phone', 'app.add_phone');
-
-  /// Harness ▸ Add Phone…, as a glyph just before Devices ([_addPhone]).
-  Widget _addPhoneButton(TerminalTheme theme) => WorkspaceBarControl(
-    key: const ValueKey('swarm-add-phone-button'),
-    label: 'Add Phone',
-    tooltip: _addPhoneTooltip,
-    onPressed: _shortcutsEnabled
-        ? () => unawaited(_addPhone(from: AddPhoneOpening.titlebar))
-        : null,
-    builder: (context, emphasized) => SizedBox(
-      width: workspaceBarCellSizeOf(context).width * 4,
-      height: workspaceBarControlHeight(context),
-      // The plain phone the account menu and Harness ▸ Add Phone… show: one
-      // silhouette everywhere (design/icon-design-system.md). Its old radio
-      // waves read as NFC, and were the row's one busy glyph.
-      child: Icon(
-        AppIcons.smartphone,
-        size: 16,
-        color: theme.foreground.withValues(
-          alpha: !_shortcutsEnabled
-              ? .28
-              : emphasized
-              ? 1
-              : .75,
-        ),
-      ),
-    ),
-  );
 
   Widget _notificationsButton(TerminalTheme theme) => KeyedSubtree(
     key: _notificationsButtonKey,
@@ -9123,7 +9178,7 @@ class _SwarmScreenState extends State<SwarmScreen> {
     bool arrows, {
     required Color color,
     required Widget child,
-  }) => widget.chrome?.scrollsTabsByArrows != true
+  }) => !scrollsTabsByMouse(widget.chrome, windows: _windowsCaption)
       ? child
       : WorkspaceTabScroller(
           controller: _tabScroll,
@@ -9133,35 +9188,44 @@ class _SwarmScreenState extends State<SwarmScreen> {
         );
 
   /// A compact host uses a tab switcher instead of the tab list.
-  Widget _compactTabStrip(WorkspaceChrome chrome, TerminalTheme theme) =>
-      Builder(
-        builder: (context) {
-          final cell = workspaceBarCellSizeOf(context);
-          return Material(
-            key: const ValueKey('workspace-tab-bar'),
-            color: grid.AppPalette.swarmTabBar,
-            child: SizedBox(
-              height: math.max(_tabBarHeight, cell.height * 2),
-              child: Row(
-                children: [
-                  SizedBox(width: cell.width),
-                  SizedBox(
-                    width: chrome.leadingWidth(context),
-                    child: chrome.leading(context, _workspaceCommands),
-                  ),
-                  Expanded(
-                    child: chrome.compactTabs!(context, _workspaceCommands),
-                  ),
-                  _searchButton(theme),
-                  _notificationsButton(theme),
-                  if (kIsWeb && _slotShown) _daemonTabButton(),
-                  SizedBox(width: cell.width),
-                ],
+  Widget _compactTabStrip(
+    WorkspaceChrome chrome,
+    TerminalTheme theme,
+  ) => Builder(
+    builder: (context) {
+      final cell = workspaceBarCellSizeOf(context);
+      return Material(
+        key: const ValueKey('workspace-tab-bar'),
+        color: grid.AppPalette.swarmTabBar,
+        // A phone's bar: every control a finger's size, its icon as it
+        // was, so the bar is at least that tall too.
+        child: SizedBox(
+          height: math.max(
+            kFingerTarget,
+            math.max(_tabBarHeight, cell.height * 2),
+          ),
+          // What is drawn starts and ends [kPhoneBarGutter] from the screen's
+          // edges: the switcher pads its text by a cell, an icon's square
+          // pads its icon by the rest of the finger's width.
+          child: Row(
+            children: [
+              SizedBox(width: math.max(0, kPhoneBarGutter - cell.width)),
+              Expanded(child: chrome.compactTabs!(context, _workspaceCommands)),
+              phoneBarCell(_searchButton(theme)),
+              phoneBarCell(_notificationsButton(theme)),
+              if (kIsWeb && _slotShown) _daemonTabButton(phoneBar: true),
+              ..._accountControl(compact: true),
+              SizedBox(
+                width: _accountControlShown && app.isGuest
+                    ? cell.width
+                    : kPhoneBarGutter - (kFingerTarget - kPhoneBarIcon) / 2,
               ),
-            ),
-          );
-        },
+            ],
+          ),
+        ),
       );
+    },
+  );
 
   Widget _statusToolIcon(
     String id,
@@ -9196,28 +9260,6 @@ class _SwarmScreenState extends State<SwarmScreen> {
   );
 }
 
-class _SuperTabClosedText extends StatefulWidget {
-  const _SuperTabClosedText({required this.onShown});
-  final VoidCallback onShown;
-
-  @override
-  State<_SuperTabClosedText> createState() => _SuperTabClosedTextState();
-}
-
-class _SuperTabClosedTextState extends State<_SuperTabClosedText> {
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) widget.onShown();
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) =>
-      const Text('Swarm closed. Its agents keep running.');
-}
-
 /// What covers the workspace, as the titlebar sees it
 /// ([_SwarmScreenState._titlebarCover]).
 enum _TitlebarCover {
@@ -9230,4 +9272,59 @@ enum _TitlebarCover {
 
   /// A dialog, the spoken palette or another route: the whole titlebar waits.
   modal,
+}
+
+/// Names the account's computers that are asleep, over the workspace that
+/// keeps their panes ([_SwarmScreenState._asleepBand]).
+class _AsleepBand extends StatelessWidget {
+  const _AsleepBand({required this.names});
+
+  final List<String> names;
+
+  @override
+  Widget build(BuildContext context) {
+    final one = names.length == 1;
+    final who = one
+        ? names.single
+        : '${names.sublist(0, names.length - 1).join(', ')} and ${names.last}';
+    return Material(
+      key: const ValueKey('workspace-asleep-band'),
+      color: grid.AppPalette.panelBg,
+      child: Semantics(
+        liveRegion: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(
+            children: [
+              Icon(
+                AppIcons.cloudOff,
+                size: 16,
+                color: grid.AppPalette.textSecondary,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      one ? '$who is offline' : '$who are offline',
+                      style: grid.AppType.body(),
+                    ),
+                    Text(
+                      one
+                          ? 'Its panes reconnect when it is back.'
+                          : 'Their panes reconnect when they are back.',
+                      style: grid.AppType.body(
+                        color: grid.AppPalette.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

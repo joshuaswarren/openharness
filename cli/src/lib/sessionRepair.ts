@@ -14,32 +14,35 @@
  *     unbound until its next turn, which is recoverable — mis-binding is not.
  */
 
-import { realpath, stat } from 'fs/promises'
+import { readdir, readlink, realpath, stat } from 'fs/promises'
 import { basename, dirname, isAbsolute, join, sep } from 'path'
 import { env } from '../config/env.js'
 import type { SessionStoreContract } from '../engines/facets/sessionStore.js'
-import { identityBytes, identityEntries, identityFile, identityHead, identityScanBudget, IdentityReadUnavailable } from '../engines/kit/identityScan.js'
+import { identityBytes, identityEntries, identityFile, identityHead, identityLines, identityScanBudget, IdentityReadUnavailable } from '../engines/kit/identityScan.js'
 import { sessionIdentityMetaOf } from '../engines/sessionFiles.js'
 import { exactTranscript, exactWorkspaces } from '../engines/kit/exactTranscript.js'
 import { readSessionHeader } from '../engines/kit/sessionIdentity.js'
-import { sessionStoreOf } from '../engines/sessionStoreContracts.js'
+import { sessionStoreContracts, sessionStoreOf, type SessionStoreEngine } from '../engines/sessionStoreContracts.js'
 import type { AgentEngine } from '../engines/types.js'
-import { HERMES_HOMES, HERMES_HISTORY_ID_RE, HERMES_ID_SQL, HERMES_SOURCE, HERMES_SOURCE_SQL } from '../engines/hermes/contract.js'
+import { HERMES_HOMES, HERMES_HISTORY_ID_RE, HERMES_SOURCE, hermesCreatedSourceSql, hermesIdSql, hermesSourceSql, hermesTextSql } from '../engines/hermes/contract.js'
 import { readStorePool } from '../engines/kit/storePool.js'
-import { isInteractiveSource } from '../engines/kit/storeSource.js'
+import { isInteractiveSource, rowSessionSource } from '../engines/kit/storeSource.js'
 import { museSessionIdentity, piSessionFolder, readPiHead } from '../engines/repairIdentities.js'
 import { PI_HEADER, PI_SESSION_ID } from '../engines/pi/contract.js'
 import { transcriptOf, processSessionOf as nativeProcessSession } from '../engines/identities.js'
 import { COPILOT_CWD } from '../engines/copilot/contract.js'
 import { recordCwd } from '../engines/kit/sessionLocation.js'
+import { utf8Bytes } from './sqlitePage.js'
 import { sqliteReadAll, type SqliteParam } from './sqliteRead.js'
 import { sqlitePreflightMessage } from './sqliteAvailability.js'
-import { nativeSessionRoots } from './engineHomes.js'
+import { startMarkerMs } from './processProof.js'
+import { homeHolding, movedHomes, nativeSessionRoots, sessionClaudeHome, sessionCodexHome } from './engineHomes.js'
 import { nativeOpenFileSession, type NativeConversationOptions } from './nativeConversation.js'
 import type { ProcessIdentity } from './terminalTypes.js'
 import { NativeEvidenceBudget } from '../engines/kit/nativeEvidence.js'
 import { verifyProcessRecord } from '../engines/kit/processRecordEvidence.js'
 import { NativePaths } from '../engines/kit/nativePaths.js'
+import { accountHome } from './accountHome.js'
 
 /**
  * Clock granularity only. `ps` reports start time to the second, so a file created in the same second
@@ -50,7 +53,7 @@ import { NativePaths } from '../engines/kit/nativePaths.js'
  * the new agent came up wearing the dead session's id (measured — `/exit`, relaunch, and repair re-bound
  * `6899ff76`). Whatever is picked here must belong to the process running NOW.
  */
-const START_SLACK_MS = 5_000
+export const START_SLACK_MS = 5_000
 /** Directories to walk per engine root. Deep enough for codex's <year>/<month>/<day> layout. */
 const MAX_DEPTH = 4
 const MAX_FILES = 400
@@ -110,37 +113,41 @@ async function transcripts(root: string, budget: { remaining: number }, out: Tra
  */
 const CWD_SCAN_LINES = 20
 const CWD_SCAN_CHARS = 256 * 1024
+/**
+ * Claude writes a `file-history-snapshot` record (tens of KB each) per checkpoint, and a long or resumed session can
+ * open with dozens of them before the first record that carries its cwd: 4–5 MB in, at line 50–60. They are passed
+ * over unread and uncounted, inside this byte bound, so such a session no longer holds every agent in its folder.
+ */
+const CWD_SCAN_BYTES = 32 * 1024 * 1024
+const UNCOUNTED_RECORD = /^\{\s*"type"\s*:\s*"file-history-snapshot"/
 
 /**
  * The first `cwd` in a transcript's head and, when asked, its opening flag named `sidechain` (an engine's session
- * store declares it: `scan.sidechain`). One bounded read (256 KB — transcripts run to hundreds of MB) shared by
- * every file engine that declares its cwd in-file. Without a flag it stops at the first cwd, exactly as it always did.
+ * store declares it: `scan.sidechain`). One bounded streaming read (the first 20 counted lines, 256 K characters,
+ * within 32 MB; transcripts run to hundreds of MB) shared by every file engine that declares its cwd in-file. Without
+ * a flag it stops at the first cwd, exactly as it always did.
  */
 async function readTranscriptHead(path: string, sidechain: string | null, requestedCwd?: string): Promise<{ cwd: string; side: boolean | undefined } | null> {
   try {
-    // Preserve the existing UTF-16 character budget, including non-ASCII paths. Four
-    // UTF-8 bytes per code unit is sufficient even when the cutoff splits a surrogate
-    // pair; a byte budget equal to the character budget would silently shrink the scan.
-    const bytes = await identityBytes(path, CWD_SCAN_CHARS * 4 + 1)
-    const text = bytes.subarray(0, CWD_SCAN_CHARS * 4).toString('utf-8')
-    const head = text.slice(0, CWD_SCAN_CHARS)
-    const complete = bytes.length <= CWD_SCAN_CHARS * 4 && text.length <= CWD_SCAN_CHARS
-      && head.split('\n').length <= CWD_SCAN_LINES
     let cwd = ''
     let side: boolean | undefined
     let malformed = false
-    for (const line of head.split('\n', CWD_SCAN_LINES)) {
-      if (!line.trim()) continue
-      let obj: Record<string, unknown>
-      try { obj = JSON.parse(line) as Record<string, unknown> } catch { malformed = true; continue }
-      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) { malformed = true; continue }
-      if (!cwd && typeof obj.cwd === 'string' && obj.cwd) cwd = obj.cwd
-      if (cwd && !isAbsolute(cwd)) throw new IdentityReadUnavailable('the transcript working directory is invalid')
-      if (sidechain && side === undefined && typeof obj[sidechain] === 'boolean') side = obj[sidechain] as boolean
-      if (cwd && requestedCwd && !await sameDir(cwd, requestedCwd)) return { cwd, side }
-      if (side === true || (cwd && (!sidechain || side !== undefined))) return { cwd, side }
-    }
-    if (!complete) throw new IdentityReadUnavailable('the transcript header exceeds the read limit')
+    let found: { cwd: string; side: boolean | undefined } | null = null
+    const ended = await identityLines(path, { maxBytes: CWD_SCAN_BYTES, maxLines: CWD_SCAN_LINES, maxChars: CWD_SCAN_CHARS },
+      start => UNCOUNTED_RECORD.test(start), async line => {
+        if (!line.trim()) return false
+        let obj: Record<string, unknown>
+        try { obj = JSON.parse(line) as Record<string, unknown> } catch { malformed = true; return false }
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) { malformed = true; return false }
+        if (!cwd && typeof obj.cwd === 'string' && obj.cwd) cwd = obj.cwd
+        if (cwd && !isAbsolute(cwd)) throw new IdentityReadUnavailable('the transcript working directory is invalid')
+        if (sidechain && side === undefined && typeof obj[sidechain] === 'boolean') side = obj[sidechain] as boolean
+        if (cwd && requestedCwd && !await sameDir(cwd, requestedCwd)) { found = { cwd, side }; return true }
+        if (side === true || (cwd && (!sidechain || side !== undefined))) { found = { cwd, side }; return true }
+        return false
+      })
+    if (found) return found
+    if (ended === 'limit') throw new IdentityReadUnavailable('the transcript header exceeds the read limit')
     if (!cwd || (sidechain && side === undefined && malformed)) {
       throw new IdentityReadUnavailable('the transcript header is incomplete or invalid')
     }
@@ -154,6 +161,41 @@ async function readTranscriptHead(path: string, sidechain: string | null, reques
 async function readTranscriptMeta(path: string): Promise<TranscriptMeta | null> {
   const head = await readTranscriptHead(path, null)
   return head?.cwd ? { cwd: head.cwd } : null
+}
+
+async function ompSessionMeta(path: string): Promise<TranscriptMeta | null> {
+  if (basename(path) === '__advisor.jsonl') return null
+  return readTranscriptMeta(path)
+}
+
+/** omp's sessions root. A symlinked `~/.omp` is resolved: /proc names the file the process actually holds. */
+async function ompSessionsRoot(): Promise<string> {
+  const root = join(accountHome(), '.omp', 'agent', 'sessions')
+  return realpath(root).catch(() => root)
+}
+
+/**
+ * omp's folder for a working directory: the path under the home directory (else the absolute path), its
+ * separators turned into `-`, with a leading `-`. `/home/me/src/app` → `-src-app`, `/tmp/x` → `-tmp-x`.
+ * Measured on 34 of 34 folders. Pi's `--<path>--` rule does not apply.
+ */
+export function ompSessionFolder(cwd: string, home: string = accountHome()): string {
+  const inside = cwd === home || cwd.startsWith(`${home}${sep}`)
+  const path = inside ? cwd.slice(home.length).replace(/^[\\/]+/, '') : cwd.replace(/^[\\/]+/, '')
+  return `-${path.split(/[\\/]+/).filter(Boolean).join('-')}`
+}
+
+async function ompHeldSession(pid: number): Promise<RepairedSession | null> {
+  let links: string[]
+  try { links = await readdir(`/proc/${pid}/fd`) } catch { return null }
+  const root = `${await ompSessionsRoot()}/`
+  for (const fd of links) {
+    let target = ''
+    try { target = await readlink(`/proc/${pid}/fd/${fd}`) } catch { continue }
+    if (!target.endsWith('.jsonl') || target.includes('__advisor') || !target.startsWith(root)) continue
+    return { sessionId: idFromFile(target), transcriptPath: target }
+  }
+  return null
 }
 
 /**
@@ -288,6 +330,15 @@ async function dbEngineSession(dbPath: string, sql: string, params: SqliteParam[
   return typeof id === 'string' && id && id !== excludedSessionId ? { sessionId: id } : null
 }
 
+/**
+ * Where an OpenCode store keeps its sessions: OpenCode 2's `session_v2`, which has the same columns, when the
+ * store has it, else OpenCode 1's `session`. A v2 store still holds the v1 table, only what v1 wrote.
+ */
+async function opencodeSessionTable(dbPath: string): Promise<'session_v2' | 'session'> {
+  const found = await sqliteReadAll(dbPath, "SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2'", [], { maxBuffer: 4096 })
+  return found.ok && found.rows.length > 0 ? 'session_v2' : 'session'
+}
+
 /** One `?` per directory, for an `IN (…)` over both spellings of the cwd. */
 function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ')
@@ -339,9 +390,11 @@ async function storeSession(
   opts?: { bornOnly?: boolean; excludedSessionId?: string; pid?: number; codexHome?: string; expectedProcess?: ProcessIdentity; nativeBudget?: NativeEvidenceBudget },
 ): Promise<RepairedSession | null> {
   const scan = scanMeta(engine, store.scan, cwd)
-  if ('record' in store.live) {
-    const exact = opts?.pid ? await processSessionOf(engine, opts.pid, cwd, startedAtMs) : null
-    if (exact) return exact
+  if ('record' in store.live && opts?.pid) {
+    const exact = await processSessionEvidence(engine, opts.pid, cwd, startedAtMs, undefined, opts.expectedProcess?.startTicks)
+    exact.verify()
+    // A process that names a conversation it has not written yet has none: a folder scan would guess a sibling's.
+    if (exact.session || exact.unwritten) return exact.session
   }
   const sessions = repairRoots(engine, opts?.codexHome)
   const found = opts?.pid && 'open' in store.live
@@ -356,6 +409,15 @@ async function storeSession(
   }
   return found
 }
+
+/**
+ * How long a Hermes unified-runtime row may go without its creator before discovery stops waiting for it. A local
+ * CLI or TUI session's row is inserted with its creator in the same statement (hermes_state_local.py, `created_surface`),
+ * and a row an auxiliary-usage write created first is stamped by the creator's upsert when the session is created
+ * (hermes_state_sessions.py), so a real CLI session is not left unstamped past its creation. Not measured; 30s is a
+ * margin for a loaded machine, and a session that does stay unstamped is skipped after it, not bound.
+ */
+const HERMES_UNSTAMPED_GRACE_S = 30
 
 export async function findLiveSession(
   engine: AgentEngine,
@@ -376,6 +438,13 @@ export async function findLiveSession(
   const dirList = placeholders(dirs.length)
   // Native identity is eager. Optional interpretation cannot keep a process unbound.
   switch (engine) {
+    case 'omp': {
+      // The file the process holds is exact. Without a pid, only this directory's folder is scanned:
+      // the whole store holds every project's sessions and runs out of the scan's entry budget.
+      const held = opts?.pid ? await ompHeldSession(opts.pid) : null
+      if (held) return held
+      return fileEngineSession(join(await ompSessionsRoot(), ompSessionFolder(cwd)), cwd, startedAtMs, ompSessionMeta, opts)
+    }
     case 'pi':
       return fileEngineSession(join(env.PI_HOME, 'agent', 'sessions'), cwd, startedAtMs, readTranscriptMeta, opts)
     case 'commandcode':
@@ -425,16 +494,18 @@ export async function findLiveSession(
         if (!isAbsolute(root)) throw new IdentityReadUnavailable('the session working directory is invalid')
         return root ? { cwd: root, sessionId: basename(sessionDir) } : null
       }, opts)
-    case 'opencode':
+    case 'opencode': {
       // time_created is epoch MILLISECONDS here.
+      const database = join(env.OPENCODE_DATA_DIR, 'opencode.db')
       return dbEngineSession(
-        join(env.OPENCODE_DATA_DIR, 'opencode.db'),
-        `SELECT id FROM session WHERE directory IN (${dirList}) AND parent_id IS NULL`
+        database,
+        `SELECT id FROM ${await opencodeSessionTable(database)} WHERE directory IN (${dirList}) AND parent_id IS NULL`
           + ' AND (time_created >= ? OR time_updated >= ?)'
           + ' ORDER BY time_updated DESC LIMIT 2;',
         [...dirs, Math.trunc(sinceMs), Math.trunc(sinceMs)],
         opts?.excludedSessionId,
       )
+    }
     case 'kilo':
       // Same store shape as opencode (measured: `session` is byte-identical between the two DBs), and
       // time_created is epoch MILLISECONDS here too — the real row on this machine reads 1786091927554.
@@ -454,14 +525,23 @@ export async function findLiveSession(
       // never rebind a profile agent after a restart (openharness#191). Each store is asked on its
       // own and the answers are pooled, so two homes claiming the same cwd is ambiguous — exactly as
       // two rows in one store already are — rather than "whichever home was listed first".
+      //
+      // Hermes 0.23's unified runtime keeps a CLI or TUI session as `source='local'` with its creator in
+      // `created_source` (contract.ts `HERMES_SOURCE`), a column a store from before it lacks, so each
+      // store is asked for it only when it has one.
+      //
+      // started_at has no guard: Hermes declares it REAL, whose affinity step loads the value before any guard
+      // sees it, so the pool's value limit bounds it instead (#5291), or its 64 MiB ceiling where there is none (#5328).
       const found = await readStorePool(HERMES_HOMES, env.HERMES_HOME, {
-        sql: `SELECT ${HERMES_ID_SQL} AS id, ${HERMES_SOURCE_SQL} AS source, started_at, typeof(cwd) AS cwd_type,`
-          + " CASE WHEN typeof(cwd) = 'text' AND length(CAST(cwd AS BLOB)) <= 4096 AND instr(CAST(cwd AS BLOB), x'00') = 0 THEN cwd END AS cwd"
+        sql: columns => `SELECT ${hermesIdSql(utf8Bytes)} AS id, ${hermesSourceSql(utf8Bytes)} AS source, started_at, typeof(cwd) AS cwd_type,`
+          + (columns.has('created_source') ? ` ${hermesCreatedSourceSql(utf8Bytes)} AS created_source,` : '')
+          + ` ${hermesTextSql('cwd', 4096, utf8Bytes)} AS cwd`
           + ' FROM sessions LIMIT 8193;',
         params: [], maxRows: 8192, maxBuffer: 40 * 1024 * 1024,
         columns: ['id', 'source', 'cwd', 'started_at'], knownHome: opts?.hermesHome,
       })
       const candidates: RepairedSession[] = []
+      let pending = false
       for (const { home, aliases, row } of found) {
         // Editor/gateway rows may have no working directory; they cannot claim this process's cwd.
         if (row.cwd === null && row.cwd_type === 'null') continue
@@ -473,16 +553,29 @@ export async function findLiveSession(
           throw new IdentityReadUnavailable('a Hermes store contains invalid discovery evidence')
         }
         if (row.started_at < Math.trunc(sinceMs / 1000)) continue
-        if (typeof row.source !== 'string') throw new IdentityReadUnavailable('a Hermes session source is unavailable')
-        if (!isInteractiveSource(HERMES_SOURCE, row.source)) continue
+        const source = rowSessionSource(HERMES_SOURCE, row)
+        if (source !== null && typeof source !== 'string') throw new IdentityReadUnavailable('a Hermes session source is unavailable')
+        if (source !== null && !isInteractiveSource(HERMES_SOURCE, source)) continue
+        // An unstamped row is no pane's own until it is; one without a pane's id shape never will be.
+        if (source === null && (typeof row.id !== 'string' || !HERMES_SOURCE.id.test(row.id))) continue
         if (typeof row.id !== 'string' || !HERMES_HISTORY_ID_RE.test(row.id)) {
           throw new IdentityReadUnavailable('a Hermes store contains an invalid conversation id')
         }
         if (opts?.hermesHome && !aliases.includes(opts.hermesHome)) continue
         if (row.id === opts?.excludedSessionId) continue
+        // A creator not stamped yet may still be this process's CLI: no answer this pass, rather than
+        // binding a sibling while it is unknown, and the next pass reads the stamp. Only while the row is
+        // new: a row can stay unstamped for good (an auxiliary-usage insert writes 'unknown', and only the
+        // creator upsert, the managed-worker heal or the ancestor stamp repairs it), and one such row must
+        // not hold every later bind in its folder. Past the window it is no pane's own, as Hermes's own
+        // CLI and TUI listings never match it.
+        if (source === null) {
+          if (Date.now() / 1000 - row.started_at < HERMES_UNSTAMPED_GRACE_S) pending = true
+          continue
+        }
         candidates.push({ sessionId: row.id, hermesHome: opts?.hermesHome ?? home })
       }
-      return candidates.length === 1 ? candidates[0] : null
+      return !pending && candidates.length === 1 ? candidates[0] : null
     }
     case 'devin':
       // created_at is epoch SECONDS (integer).
@@ -538,6 +631,9 @@ async function agySession(pid: number): Promise<RepairedSession | null> {
   return { sessionId: conversationId, transcriptPath: transcriptPath ?? undefined }
 }
 
+/** What a row says of where its conversation's file is (`findResumedTranscript`). */
+export interface TranscriptHome { codexHome?: string; claudeHome?: string | null; transcriptPath?: string | null }
+
 /**
  * The transcript behind a session id a process names on its own command line (`claude --resume <id>`,
  * `codex resume <id>`) — the file `registry.register` insists on for the engines with a declared store, which
@@ -545,11 +641,15 @@ async function agySession(pid: number): Promise<RepairedSession | null> {
  * folder (Claude's cwd encoding is its own to define, so the folders are listed rather than the name derived), or
  * by the walk for a file whose name holds the id (Codex's rollouts). Only a file that exists is returned: a resume
  * of a session this machine never wrote (or one that was deleted) binds nothing.
+ *
+ * `claudeHome`, the Claude Code home its row names, is searched alone: a conversation that went on in another home
+ * leaves its copy, under the same id, in the one it left. For a row that names none, `transcriptPath` is the file it
+ * knew (`ownTranscriptRoots`). With neither it is every known home, and a copy in two is unavailable, never a guess.
  */
 export async function findResumedTranscript(
   engine: AgentEngine,
   sessionId: string,
-  opts?: { codexHome?: string; cwd?: string },
+  opts?: TranscriptHome & { cwd?: string },
 ): Promise<string | null> {
   if (engine === 'pi') {
     // Pi allocates an ID before its first reply creates the file. Look up that
@@ -574,14 +674,42 @@ export async function findResumedTranscript(
     })
   }
   if (!/^[0-9a-f-]{16,128}$/i.test(sessionId)) return null
-  const byId = sessionStoreOf(engine)?.byId
-  if (!byId) return null
+  if (engine === 'claude' && opts?.claudeHome) {
+    return transcriptUnder(engine, sessionId, [join(opts.claudeHome, sessionStoreContracts.claude.sessions.moved.folder)])
+  }
   // In every folder the registry takes a transcript from (registry.validTranscriptPath): the daemon's own and
   // each home the person moved in their shell profile (lib/engineHomes.ts), or an agent's own profile alone.
   // Only the default folders were looked in, so a resume typed into a pane for a conversation in a moved home
   // found no file and never bound, though the registry would have taken it.
   const roots = repairRoots(engine, opts?.codexHome)
-  const found = await (byId.layout === 'walk'
+  const [own, then] = opts?.transcriptPath && !opts.codexHome ? ownTranscriptRoots(engine, opts.transcriptPath, roots) : [roots, []]
+  const found = await transcriptUnder(engine, sessionId, own) ?? await transcriptUnder(engine, sessionId, then)
+  if (repairRoots(engine, opts?.codexHome).join('\0') !== roots.join('\0')) {
+    throw new IdentityReadUnavailable('the known session homes changed during exact lookup')
+  }
+  return found
+}
+
+/**
+ * Where the conversation of a row that names no home is looked for, once the file it knew at [path] is gone: the home
+ * that held it, and only then the home a launch that names none runs in now, for a person who moved their engine's whole
+ * folder. A resume of this row opens no other home, so a copy in one is what the conversation left there when it moved.
+ * All of [roots] at once for a path in no known home.
+ */
+function ownTranscriptRoots(engine: AgentEngine, path: string, roots: string[]): [own: string[], then: string[]] {
+  const home = homeHolding(engine, path, [...movedHomes(engine), null])
+  if (home === undefined) return [roots, []]
+  const { folder } = sessionStoreContracts[engine as SessionStoreEngine].sessions.moved
+  const own = home === null ? roots[0]! : join(home, folder)
+  const launch = join(engine === 'claude' ? sessionClaudeHome({}) : sessionCodexHome({}), folder)
+  return [[own], roots.filter(root => root === launch && root !== own)]
+}
+
+/** The one file of conversation `sessionId` in these sessions folders, found as the engine's store declares. */
+async function transcriptUnder(engine: AgentEngine, sessionId: string, roots: readonly string[]): Promise<string | null> {
+  const byId = sessionStoreOf(engine)?.byId
+  if (!byId) return null
+  return byId.layout === 'walk'
     ? exactTranscript(roots, { kind: 'walk', matches: file => file.endsWith(byId.suffix) && file.includes(sessionId) }, {
       accepts: async (path, version) => {
         const meta = await sessionIdentityMetaOf(engine, path, version)
@@ -589,11 +717,7 @@ export async function findResumedTranscript(
         return meta.id === sessionId
       },
     })
-    : exactTranscript(roots, { kind: 'projects', filename: `${sessionId}${byId.suffix}` }))
-  if (repairRoots(engine, opts?.codexHome).join('\0') !== roots.join('\0')) {
-    throw new IdentityReadUnavailable('the known session homes changed during exact lookup')
-  }
-  return found
+    : exactTranscript(roots, { kind: 'projects', filename: `${sessionId}${byId.suffix}` })
 }
 
 /** Complete native evidence is the sole descriptor authority for discovery and Stop. */
@@ -616,18 +740,22 @@ export async function processSessionOf(engine: AgentEngine, pid: number, cwd: st
   return proof.session
 }
 
-/** Stop retains this proof across its final process probe and any fallback lookup. */
+/** Stop retains this proof across its final process probe and any fallback lookup. `unwritten` is the conversation
+ * the process names before its first prompt writes it: there is no session yet, and nothing to look for elsewhere. */
 export async function processSessionEvidence(engine: AgentEngine, pid: number, cwd: string, startedAtMs: number,
-  budget = new NativeEvidenceBudget(),
-): Promise<{ session: RepairedSession | null; verify(): void }> {
+  budget = new NativeEvidenceBudget(), startTicks?: number,
+): Promise<{ session: RepairedSession | null; unwritten?: string; verify(): void }> {
   const live = sessionStoreOf(engine)?.live
   if (!live || !('record' in live) || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isFinite(startedAtMs)) {
     return { session: null, verify() {} }
   }
   const paths = new NativePaths(budget)
   const rule = live.record
-  let result: RepairedSession | null = null
+  let sessionId: string | null = null
   let selected: string | undefined
+  // The sessions folders of the homes whose record names this process. It writes there alone, so its conversation is
+  // looked up in no other: a home it left keeps a copy under the same id.
+  const own: string[] = []
   const roots = repairRoots(engine)
   const records: { file: string; text: string | null }[] = []
   const read = (file: string) => identityFile(file).catch(error => {
@@ -640,14 +768,16 @@ export async function processSessionEvidence(engine: AgentEngine, pid: number, c
     const text = await read(file)
     records.push({ file, text })
     if (text === null) continue
-    const found = await processRecord(engine, rule, text, pid, cwd, startedAtMs)
+    const found = await processRecord(rule, text, pid, cwd, startedAtMs, startTicks)
     if (!found) continue
-    if (result && (result.sessionId !== found.sessionId || result.transcriptPath !== found.transcriptPath)) {
-      throw new IdentityReadUnavailable('current process records name different conversations')
-    }
-    result = found
+    if (sessionId && sessionId !== found) throw new IdentityReadUnavailable('current process records name different conversations')
+    sessionId = found
     selected = file
+    own.push(sessions)
   }
+  // Claude Code writes the transcript with the first prompt, so a harness opened and never used has none. Held, its
+  // Change agent waited forever (2026-10-21). A lookup that cannot finish still throws; only a missing file is null.
+  const transcriptPath = sessionId && await transcriptUnder(engine, sessionId, own)
   // A conversation can change inside the same process while another home is being read.
   // Recheck absent/stale claims too: a newly created claim invalidates the earlier pool.
   // Read the authoritative claim last, retaining the whole pool for the caller's final fence.
@@ -663,35 +793,53 @@ export async function processSessionEvidence(engine: AgentEngine, pid: number, c
     // No asynchronous work follows the selected record. This includes negative and stale claims.
     for (const { file, text } of recheck) verifyProcessRecord(file, text, budget)
   }
-  return { session: result, verify }
+  return sessionId && transcriptPath
+    ? { session: { sessionId, transcriptPath }, verify }
+    : { session: null, ...(sessionId ? { unwritten: sessionId } : {}), verify }
 }
 
 type ProcessRecordRule = Extract<SessionStoreContract['live'], { record: unknown }>['record']
 
-async function processRecord(engine: AgentEngine, rule: ProcessRecordRule, text: string, pid: number, cwd: string, startedAtMs: number): Promise<RepairedSession | null> {
+/**
+ * Whether a process record says its process started when this one did; null when it says nothing that reads. Each
+ * form is the exact second, millisecond or tick, not the metadata file's modification time or a recycled PID. A
+ * FILETIME is the start whenever the record holds one as text: 64 bits, so at most 20 digits. Digits alone in `start`
+ * are clock ticks since boot, `/proc/<pid>/stat` field 22, as Claude Code 2.1.354 writes on Linux (#5902): equal to
+ * this process's own ticks, which no step of the wall clock moves (ProcessIdentity.startTicks), and not read without
+ * them. Otherwise `start` is UTC in current Claude builds and the host's local ps format in older ones: both are tried.
+ */
+function recordStartsAt(rule: ProcessRecordRule, record: Record<string, unknown>, startedAtMs: number, startTicks?: number): boolean | null {
+  const filetime = rule.startFiletime === undefined ? undefined : record[rule.startFiletime]
+  if (typeof filetime === 'string') return /^\d{1,20}$/.test(filetime) ? startMarkerMs(`w:${filetime}`) === startedAtMs : null
+  const start = record[rule.start]
+  if (typeof start !== 'string') return null
+  if (/^\d+$/.test(start)) return startTicks === undefined || !Number.isSafeInteger(Number(start)) ? null : Number(start) === startTicks
+  if (!Number.isFinite(Date.parse(start))) return null
+  return Date.parse(start) === startedAtMs || Date.parse(`${start} UTC`) === startedAtMs
+}
+
+/** The conversation a process record names, when it is this process's; null when it is another's. */
+async function processRecord(rule: ProcessRecordRule, text: string, pid: number, cwd: string, startedAtMs: number,
+  startTicks?: number,
+): Promise<string | null> {
   try {
     const record = JSON.parse(text)
-    if (!record || typeof record !== 'object' || Array.isArray(record)
-      || !Number.isSafeInteger(record[rule.pid]) || record[rule.pid] <= 0 || typeof record[rule.start] !== 'string'
-      || !Number.isFinite(Date.parse(record[rule.start]))
+    const startsAt = record && typeof record === 'object' && !Array.isArray(record) ? recordStartsAt(rule, record, startedAtMs, startTicks) : null
+    if (startsAt === null || !Number.isSafeInteger(record[rule.pid]) || record[rule.pid] <= 0
       || typeof record[rule.cwd] !== 'string' || !isAbsolute(record[rule.cwd])
       || typeof record[rule.id] !== 'string' || !record[rule.id]) {
       throw new IdentityReadUnavailable('the process record is incomplete or invalid')
     }
-    const start = record[rule.start]
     const folder = record[rule.cwd]
     const sessionId = record[rule.id]
-    // Claude's procStart is UTC in current builds, while older builds used the host's local ps format.
-    // Both represent the exact second, not the metadata file's modification time or a recycled PID.
-    if (record[rule.pid] !== pid || ![Date.parse(start), Date.parse(`${start} UTC`)].includes(startedAtMs)) return null
+    if (record[rule.pid] !== pid || !startsAt) return null
     if (!await sameDir(folder, cwd)) throw new IdentityReadUnavailable('the current process record names a different working directory')
-    const transcriptPath = await findResumedTranscript(engine, sessionId)
-    if (!transcriptPath) throw new IdentityReadUnavailable('the process names a conversation whose transcript is unavailable')
-    return { sessionId, transcriptPath }
+    // A malformed id finds no file, which is no proof the conversation is empty.
+    if (!/^[0-9a-f-]{16,128}$/i.test(sessionId)) throw new IdentityReadUnavailable('the process record is incomplete or invalid')
+    return sessionId
   } catch (error) {
     if (error instanceof IdentityReadUnavailable) throw error
     if (error instanceof SyntaxError) throw new IdentityReadUnavailable('the process record is incomplete or invalid')
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw new IdentityReadUnavailable('the process record could not be read')
   }
 }

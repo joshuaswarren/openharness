@@ -82,7 +82,9 @@ export interface StartupContract {
   /**
    * Before every run, ask the binary's own `--help` whether it takes `sharedServer.ownedFlag`, and pass it
    * first when it does: an older build lacks it. A probe that cannot answer ends the launch, saying
-   * `unverified`. It also gives the engine a POSIX shell to run in where the daemon has no login shell.
+   * `unverified`. It also gives the engine a POSIX shell to run in where the daemon has no login shell. Windows has
+   * none: there the daemon reads the help as it inspects the launch, and the flag goes in the argv
+   * (lib/windows/engineStart.ts).
    */
   ownedFlag?: { unverified: string }
   retry?: StartupRetry
@@ -142,6 +144,24 @@ export type TrustContract = { home: LaunchHome; file: string } & (
 )
 
 /**
+ * The engine's question about MCP servers a folder inherits: a project file of servers (`file`, `servers` its map) in a
+ * folder ABOVE the one it opens, which it asks to use or not as it starts there. Its own "no", the question's default, is
+ * kept as `rejected` in `settings` in the folder. Harness records that same "no" for a folder it made empty itself,
+ * where it records the folder's trust, so its agent starts at once instead of waiting on the person: a Claude Code
+ * harness in a new project under the home sat at "New MCP server found in this project: argent" with its first message
+ * never typed, while `harness wait` read it as working (2026-10-26). A server the person decided in their user
+ * settings (`user`: `approved`, `rejected`, or `approveAll` on) is theirs and left alone; so is a file in the folder.
+ * Applied by kit/inheritedMcp.ts.
+ */
+export interface InheritedMcpContract {
+  file: string
+  servers: string
+  settings: string
+  rejected: string
+  user: { home: LaunchHome; file: string; approved: string; rejected: string; approveAll: string }
+}
+
+/**
  * Making a stopped conversation's history resumable before the engine is launched on it again. Applied by
  * kit/resumeRepair.ts, after the engine has stopped and before the tail moves and the engine starts.
  */
@@ -166,7 +186,7 @@ export interface ResumeRepairContract {
   backup: string
   temporary: string
   /** How the person, and the daemon's log, name the history file, the history and what was repaired. */
-  names: { file: string; history: string; items: string }
+  names: { record: string; history: string; items: string }
 }
 
 /**
@@ -207,6 +227,24 @@ export interface SettingAttribution {
    * pull request's body.
    */
   instruction?: string
+}
+
+/**
+ * The engine's status line, which Harness's own command takes over at every launch to record the plan's rate limits
+ * the engine reports there (hook/statusline.mjs, kit/statusLine.ts), then runs the person's own status line command,
+ * so they see what they saw before. Claude Code's `statusLine` (2.1.316: `type: 'command'`, `command`, `padding`,
+ * `refreshInterval`, `hideVimModeIndicator`), given in a settings object on its command line.
+ */
+export interface StatusLineContract {
+  /** The person's settings files, lowest precedence first: `file` in `home`, then each of `folder` in the harness's folder. */
+  home: LaunchHome
+  file: string
+  folder: readonly string[]
+  /** The setting's key, and the `type` of one that runs a command (its text in `command`). */
+  key: string
+  type: string
+  /** The argv; `{settings}` is the settings object, as JSON. The engine keeps only the last, so a launch gives one. */
+  args: readonly string[]
 }
 
 /**
@@ -251,11 +289,17 @@ export interface EngineLaunch {
   /** How a new session is launched with a model and effort of its own, for this session only. */
   modelArgs?: ModelArgsContract
   forkArgs: { lead: string[]; after?: string[] }
+  /** Variables of the engine's every run in a pane Harness starts, over the person's own, and its process's alone: the
+   *  shell the pane becomes has the person's values again, or none (kit/launchStartup.ts). */
+  runEnvironment?: Readonly<Record<string, string>>
   instructionFiles: readonly string[]
   contextArgs?: ContextArgsTemplate
   envArgs?: EnvArgsTemplate
   sharedServer?: SharedServerContract
   ownProvider?: OwnProviderContract
+  /** A conversation stays on the provider it was started on: the engine refuses to resume it on another, so a move
+   *  between a grid and the engine's own login continues it in a fork (`forkArgs`) instead (core/agents/retarget.ts). */
+  providerBoundConversations?: true
   startup?: StartupContract
   /** The screen the engine's TUI runs on, where Harness chooses it; applied to every launch (kit/launchScreen.ts). */
   screen?: ScreenContract
@@ -264,8 +308,11 @@ export interface EngineLaunch {
   /** The line, in that file, that has the engine read `file` too (Claude Code's `@AGENTS.md` import). */
   instructionImport?: { file: string; line: string }
   trust?: TrustContract
+  /** Recorded with `trust`, for the same folders (kit/inheritedMcp.ts). */
+  inheritedMcp?: InheritedMcpContract
   resumeRepair?: ResumeRepairContract
   attribution?: AttributionContract
+  statusLine?: StatusLineContract
   /** How the engine is told, as it starts, that it runs in Harness and how to use it (lib/agentAttribution.ts). */
   harnessInstructions?: HarnessInstructionsContract
 }

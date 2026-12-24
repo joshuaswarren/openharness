@@ -181,10 +181,11 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     markNeedsPaint();
   }
 
+  /// Rows are whole device pixels tall, so a new ratio can change how many fit.
   set devicePixelRatio(double value) {
     if (value == _painter.devicePixelRatio) return;
     _painter.devicePixelRatio = value;
-    markNeedsPaint();
+    markNeedsLayout();
   }
 
   FocusNode _focusNode;
@@ -379,8 +380,14 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
 
   /// Selects entire words in the terminal that contains [from] and [to].
   void selectWord(Offset from, [Offset? to]) {
-    final fromOffset = getCellOffset(from);
-    final fromBoundary = _terminal.buffer.getWordBoundary(fromOffset);
+    selectWordCells(getCellOffset(from), to == null ? null : getCellOffset(to));
+  }
+
+  /// Selects entire words in the terminal that contain the cells [from] and
+  /// [to]. Cells, not pixels: a long press keeps its first word on its text
+  /// while output scrolls the view (#6035).
+  void selectWordCells(CellOffset from, [CellOffset? to]) {
+    final fromBoundary = _terminal.buffer.getWordBoundary(from);
     if (fromBoundary == null) return;
     if (to == null) {
       _controller.setSelection(
@@ -389,8 +396,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         mode: SelectionMode.line,
       );
     } else {
-      final toOffset = getCellOffset(to);
-      final toBoundary = _terminal.buffer.getWordBoundary(toOffset);
+      final toBoundary = _terminal.buffer.getWordBoundary(to);
       if (toBoundary == null) return;
       final range = fromBoundary.merge(toBoundary);
       _controller.setSelection(
@@ -411,25 +417,76 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         _terminal.buffer.createAnchorFromOffset(fromPosition),
       );
     } else {
-      var toPosition = getCellOffset(to);
-      if (toPosition.x >= fromPosition.x) {
-        toPosition = CellOffset(toPosition.x + 1, toPosition.y);
-      }
-      _controller.setSelection(
-        _terminal.buffer.createAnchorFromOffset(fromPosition),
-        _terminal.buffer.createAnchorFromOffset(toPosition),
-      );
+      selectCells(fromPosition, getCellOffset(to));
     }
+  }
+
+  /// Selects every cell from [a] to [b], both included, whichever comes first
+  /// in reading order. A wide character at either end is taken whole.
+  ///
+  /// The base is the first cell and the extent the cell after the last (it
+  /// may be `viewWidth`). Comparing columns alone, as upstream did, lost the
+  /// end letter of a drag that went down and left or up (#6035).
+  void selectCells(CellOffset a, CellOffset b) {
+    final (first, last) = a.isBeforeOrSame(b) ? (a, b) : (b, a);
+    final lines = _terminal.buffer.lines;
+    final firstLine = lines[first.y];
+    final lastLine = lines[last.y];
+    // A wide character's second half holds no character of its own.
+    final begin = first.x > 0 && firstLine.getWidth(first.x - 1) == 2
+        ? CellOffset(first.x - 1, first.y)
+        : first;
+    final end = CellOffset(
+      last.x + (lastLine.getWidth(last.x) == 2 ? 2 : 1),
+      last.y,
+    );
+    _controller.setSelection(
+      _terminal.buffer.createAnchorFromOffset(begin),
+      _terminal.buffer.createAnchorFromOffset(end),
+    );
+  }
+
+  /// Moves the end of the selection nearer to [cell] onto it, both ends
+  /// included; the farther end stays, so a Shift-click before a chosen word
+  /// keeps the word and a Shift-click inside shrinks from the nearer end
+  /// (#6035). False when nothing is selected.
+  bool extendSelection(CellOffset cell) {
+    final selection = _controller.selection?.normalized;
+    if (selection == null) return false;
+    final width = _terminal.viewWidth;
+    int index(CellOffset c) => c.y * width + c.x;
+    final first = selection.begin;
+    // The end is exclusive (it may be `viewWidth`): the last chosen cell is
+    // the one before it.
+    final end = index(selection.end) - 1;
+    final last =
+        end > index(first) ? CellOffset(end % width, end ~/ width) : first;
+    final keepFirst =
+        (index(cell) - index(first)).abs() >= (index(cell) - index(last)).abs();
+    selectCells(keepFirst ? first : last, cell);
+    return true;
   }
 
   /// Send a mouse event at [offset] with [button] being currently in [buttonState].
   bool mouseEvent(
     TerminalMouseButton button,
     TerminalMouseButtonState buttonState,
-    Offset offset,
-  ) {
+    Offset offset, {
+    bool motion = false,
+    bool shift = false,
+    bool alt = false,
+    bool ctrl = false,
+  }) {
     final position = getCellOffset(offset);
-    return _terminal.mouseInput(button, buttonState, position);
+    return _terminal.mouseInput(
+      button,
+      buttonState,
+      position,
+      motion: motion,
+      shift: shift,
+      alt: alt,
+      ctrl: ctrl,
+    );
   }
 
   /// Layout can change the scroll offset and ancestors can move this view.
@@ -545,8 +602,34 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     return max(_terminalHeight - _viewportHeight, 0.0);
   }
 
+  /// Where row 0 starts, on a device pixel like every row after it (see
+  /// [wholeDevicePixels]).
   double get _lineOffset {
-    return -_scrollOffset + _padding.top;
+    return snapToDevicePixel(
+      -_scrollOffset + _padding.top,
+      _painter.devicePixelRatio,
+    );
+  }
+
+  /// How far to move the drawing so this box's origin falls on a device pixel.
+  ///
+  /// A pane can place the terminal part way into a pixel (a PC at 125% did, by
+  /// half of one); rows on whole pixels within the box would still straddle
+  /// the screen's. Under a scale or rotation there is no one pixel grid to
+  /// meet, and nothing moves.
+  Offset _pixelAlignment() {
+    final transform = getTransformTo(null);
+    final translationOnly = transform.storage[0] == 1 &&
+        transform.storage[1] == 0 &&
+        transform.storage[4] == 0 &&
+        transform.storage[5] == 1;
+    if (!translationOnly) return Offset.zero;
+    final origin = MatrixUtils.transformPoint(transform, Offset.zero);
+    final ratio = _painter.devicePixelRatio;
+    return Offset(
+      snapToDevicePixel(origin.dx, ratio) - origin.dx,
+      snapToDevicePixel(origin.dy, ratio) - origin.dy,
+    );
   }
 
   /// The offset of the cursor from the top left corner of this render object.
@@ -591,6 +674,9 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
         Paint()..color = _painter.theme.background,
       );
     }
+    // Everything the grid draws from here starts on a device pixel.
+    final alignment = _pixelAlignment();
+    canvas.translate(alignment.dx, alignment.dy);
 
     final lines = _terminal.buffer.lines;
     final charHeight = _painter.cellSize.height;
@@ -610,7 +696,7 @@ class RenderTerminal extends RenderBox with RelayoutWhenSystemFontsChangeMixin {
     for (var i = effectFirstLine; i <= effectLastLine; i++) {
       _painter.paintLineCached(
         canvas,
-        offset.translate(0, (i * charHeight + _lineOffset).truncateToDouble()),
+        offset.translate(0, i * charHeight + _lineOffset),
         lines[i],
       );
     }

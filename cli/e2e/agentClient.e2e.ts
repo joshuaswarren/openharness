@@ -10,15 +10,16 @@
  * backend, which answers the account's experiments and its tabs (there are none), and turned on where a test needs it.
  */
 import { execFileSync, spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it, onTestFailed } from 'vitest'
 import { LocalClient } from './harness/client.js'
 import { CLI_ROOT, IsolatedDaemon, until } from './harness/daemon.js'
 import { FakeBackend, type FakeMachine } from './harness/fakeBackend.js'
-import { retainedHarnesses } from '../src/superTabs/retention.js'
+import { mcp } from './harness/mcp.js'
+import { AGENTS_START_AGENTS_OFF } from '../src/agentClient/commands.js'
+import { HARNESS_SHELL_VERBS } from '../src/engines/facets/hooks.js'
 
 const HARNESS_INSTRUCTIONS = 'You are running in Harness, and the person can watch you. You can hand work to other agents (Claude Code, Codex) that run in their own harnesses: `harness new`, `harness wait`, `harness show`, `harness close` (see `harness --help`). Start one only for work that can run in parallel, needs another model, or takes long; do quick work yourself, and close each one once you have its answer. Only use or close harnesses you started.'
 const ME: FakeMachine = { machineId: 'b8'.repeat(16), computerId: 'e2e-computer-0000-0000-0000000000b8', name: 'studio', token: 'e2e-token-agent-client' }
@@ -40,32 +41,6 @@ function harness(d: IsolatedDaemon, pane: string, args: string[], extra: Record<
   })
 }
 
-/** `harness mcp` as an MCP client starts it: requests in on stdin, answers by id from stdout. */
-function mcp(d: IsolatedDaemon, extra: Record<string, string> = {}) {
-  const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'mcp'], {
-    cwd: CLI_ROOT, env: { ...d.env, TMUX_PANE: '', ...extra }, stdio: ['pipe', 'pipe', 'pipe'],
-  })
-  const waiting = new Map<number, (reply: Record<string, any>) => void>()
-  createInterface({ input: child.stdout }).on('line', (line) => {
-    const reply = JSON.parse(line)
-    waiting.get(reply.id)?.(reply)
-  })
-  let next = 1
-  return {
-    request(method: string, params: Record<string, unknown> = {}): Promise<Record<string, any>> {
-      const id = next++
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
-      return new Promise((done) => waiting.set(id, done))
-    },
-    notify(method: string): void { child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method })}\n`) },
-    async call(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
-      const reply = await this.request('tools/call', { name, arguments: args })
-      return { text: reply.result.content.map((c: { text: string }) => c.text).join('\n'), isError: reply.result.isError === true }
-    },
-    close(): void { child.stdin.end() },
-  }
-}
-
 /** The account's agent experiments as [d] keeps them (lib/agentSettings.ts), once it has read them. */
 const kept = (d: IsolatedDaemon, want: (settings: Record<string, unknown>) => boolean = () => true) => until('the account\'s experiments to be kept', () => {
   try {
@@ -82,7 +57,7 @@ describe('Harness for agents, end to end', () => {
     await backend?.close(); backend = undefined
   })
   /** A daemon signed in to the fake backend, whose account has [experiments] on, read and kept before the test goes on. */
-  const signedIn = async (experiments: Record<string, boolean>, options: { trustPrompt?: boolean; before?: (d: IsolatedDaemon) => void } = {}) => {
+  const signedIn = async (experiments: Record<string, boolean>, options: { trustPrompt?: boolean; before?: (d: IsolatedDaemon) => void; env?: Record<string, string> } = {}) => {
     const relay = await FakeBackend.start()
     backend = relay
     relay.addMachine(ME)
@@ -90,7 +65,7 @@ describe('Harness for agents, end to end', () => {
     Object.assign(relay.experiments, experiments)
     const d = await IsolatedDaemon.create({ trustPrompt: options.trustPrompt, env: {
       BACKEND_WS_URL: relay.wsUrl, WEB_URL: relay.httpUrl, ADAPTER_COMPUTER_ID: ME.computerId,
-      HARNESSD_SERVICE_INITIAL_BACKOFF_MS: '200', HARNESSD_SERVICE_MAX_BACKOFF_MS: '1000',
+      HARNESSD_SERVICE_INITIAL_BACKOFF_MS: '200', HARNESSD_SERVICE_MAX_BACKOFF_MS: '1000', ...options.env,
     } })
     daemon = d
     onTestFailed(() => { console.log(`---- daemon log\n${d.log().split('\n').slice(-200).join('\n')}`) })
@@ -153,7 +128,7 @@ describe('Harness for agents, end to end', () => {
     // They share no tab: neither messages the other, either way, as for any two harnesses, though the account has Agent
     // Messages on. Since #1180 the two messaged each other with no tab, and the owner found agents talking before
     // turning Agent Messages on.
-    const off = 'No other harness is in this tab. The person puts harnesses in one tab for them to message each other.'
+    const off = 'No other harness is in a tab you reach. The person puts harnesses in tabs for them to message each other.'
     const sent = await run('send', 'kid', 'Also check the footer.')
     expect(sent.code, sent.out + sent.err).toBe(1)
     expect(sent.err).toContain(off)
@@ -162,14 +137,14 @@ describe('Harness for agents, end to end', () => {
     // in the list and in the push a window first sees it by (desktop `Agent.parentAgentId`). The person's has none.
     expect(kid.parentAgentId).toBe(lead.id)
     expect(lead.parentAgentId).toBeNull()
-    expect(client.frames.some((f) => f.type === 'agent_synced' && f.payload?.agent?.id === kid.id && f.payload.agent.parentAgentId === lead.id)).toBe(true)
+    expect(client.frames.some((f) => f.type === 'agent_synced' && f.payload?.agent?.id === kid.id && f.payload?.agent.parentAgentId === lead.id)).toBe(true)
     const back = await harness(d, String(kid.tmuxPane), ['send', 'lead', 'Footer checked.'])
     expect(back.code, back.out + back.err).toBe(1)
     expect(back.err).toContain(off)
     // Nor does `harness send` alone name the other.
     const listed = await harness(d, String(kid.tmuxPane), ['send'])
     expect(listed.code, listed.err).toBe(0)
-    expect(listed.out.trim()).toBe('No teammates in this tab yet.')
+    expect(listed.out.trim()).toBe('No other harness is in a tab you reach.')
 
     // It closes what it started, and only that; the harness it started may not close it.
     const own = await run('close', 'lead')
@@ -182,7 +157,7 @@ describe('Harness for agents, end to end', () => {
     await run('wait', 'kid', '--timeout', '2m')
     const closed = await run('close', 'kid')
     expect(closed.code, closed.err).toBe(0)
-    expect(closed.out.trim()).toMatch(/^kid on .+: closed\. Its conversation is kept; the person can resume it\.\nNext: nothing; you have 0 open of 4\.$/)
+    expect(closed.out.trim()).toMatch(/^kid on .+: closed\. Its conversation is kept; the person can resume it\.\nNext: nothing; you have 0 open\.$/)
     const after = await run('ps', '--all', '--json')
     expect(JSON.parse(after.out).harnesses).toEqual(expect.arrayContaining([expect.objectContaining({ name: 'kid', state: 'stopped', startedBy: 'you' })]))
 
@@ -198,11 +173,48 @@ describe('Harness for agents, end to end', () => {
     client.close()
   })
 
+  // `harness wait` follows the harness it waits on by what the daemon pushes when it changes (core/toolWatches.ts), and
+  // looks once a minute while it works, not every 3 s: push, not poll. The count is
+  // what the pull request reports as requests per waiting agent per minute.
+  it('an agent\'s wait hears its harness\'s turn end as it is pushed, and asks the daemon nothing every 3 s', async () => {
+    const { d } = await signedIn({ agents_start_agents: true }, { env: { LOG_FRAMES: 'true' } })
+    const client = await LocalClient.connect(d, { machineId: ME.machineId })
+    const made = async (name: string) => {
+      const dir = join(d.projectsDir, name)
+      mkdirSync(dir, { recursive: true })
+      const created = await client.request('agent_create', { engine: 'claude', cwd: dir, bypassPermission: true, name }, 90_000)
+      expect(created.error, JSON.stringify(created)).toBeUndefined()
+      return until(`${name} to bind its conversation`, async () => {
+        const row = ((await client.request<{ agents: Array<Record<string, any>> }>('agents_list', {}, 30_000)).agents).find((a) => a.id === created.agent.id)
+        return row?.sessionId && row.status === 'active' ? row : null
+      }, 60_000, 500)
+    }
+    const lead = await made('lead')
+    const kid = await made('kid')
+    const from = client.frames.length
+    client.send('message', { agentId: kid.id, content: '!slow 30000' })
+    await client.waitFor((f) => f.type === 'turn_started' && f.agentId === kid.id, 60_000, 'kid\'s turn', from)
+    const logFrom = d.log().length
+    const started = Date.now()
+    const waited = await harness(d, String(lead.tmuxPane), ['wait', 'kid', '--timeout', '3m'])
+    const took = Date.now() - started
+    expect(waited.code, waited.out + waited.err).toBe(0)
+    expect(waited.out.trim()).toBe('kid: idle · read it: harness show kid')
+    const asked = d.log().slice(logFrom).split('\n').filter((line) => line.includes('[frame] ← conn:'))
+    const lists = asked.filter((line) => line.includes(' agents_list'))
+    console.log(`[measure] wait on a 30 s turn: ${took} ms, ${asked.length} requests, ${lists.length} agents_list`)
+    // Woken by the turn's end, not by the minute's backstop.
+    expect(took).toBeLessThan(50_000)
+    // The list `wait` opens with, a look as it starts, one when the turn's Working claim lapses at 30 s (lib/turnActivity.ts)
+    // and one when it ends, and one to confirm it stayed idle: not a round every 3 s, eleven or more in that time.
+    expect(lists.length).toBeLessThanOrEqual(6)
+  })
+
   it('a harness another agent started may not start more, is closed with its starter, and is the person\'s once they type into it', async () => {
     // Owner, October 12: "we need to be very careful about when to start a new agent so we don't waste user token and we
     // need to properly clean up after too". The cleanup runs in its own process here, as it does by default (the edge
     // host): what the core tells it and what it asks back cross the link.
-    const { d, relay } = await signedIn({ agents_start_agents: true })
+    const { d } = await signedIn({ agents_start_agents: true })
     const client = await LocalClient.connect(d, { machineId: ME.machineId })
     const list = async (includeStopped = false) => (await client.request<{ agents: Array<Record<string, any>> }>('agents_list', { includeStopped }, 30_000)).agents
     const lead = async (name: string) => {
@@ -237,7 +249,7 @@ describe('Harness for agents, end to end', () => {
     expect(deeper.err.trim()).toBe('A harness another agent started may not start harnesses itself. Do the work yourself, or say in your answer what else is needed.')
     expect((await list(true)).some((a) => a.name === 'deeper')).toBe(false)
 
-    // Lead reads its answer, and is told to close it; `ps` counts what it has open.
+    // The starter reads its answer, and is told to close it; `ps` counts what it has open.
     const waited = await harness(d, String(first.tmuxPane), ['wait', 'kid', '--timeout', '2m'])
     expect(waited.code, waited.out + waited.err).toBe(0)
     const shown = await harness(d, String(first.tmuxPane), ['show', 'kid'])
@@ -249,15 +261,6 @@ describe('Harness for agents, end to end', () => {
     const second = await lead('lead2')
     const joined = await start(second, 'joined')
     const left = await start(second, 'left')
-    const shared = await start(second, 'shared')
-    relay.superTabs = async (_method, raw) => {
-      const path = new URL(raw, relay.httpUrl).pathname
-      return { data: path === `/api/super-tabs/hosts/${ME.machineId}`
-        ? [{ tabId: 'retained-team', agent: { id: 'shared-member', harnessId: shared.id, machineId: ME.machineId }, observers: [] }]
-        : [] }
-    }
-    expect(await client.request('super_tabs', { action: 'wake' })).toMatchObject({ ok: true })
-    await until('the team host to retain its member', () => retainedHarnesses(d.dataDir).has(shared.id) || null, 10_000, 100)
     client.send('message', { agentId: joined.id, content: 'hello from the person' })
 
     // The app closes lead, as a pane's close does (`agent_close`): kid closes with it.
@@ -268,17 +271,23 @@ describe('Harness for agents, end to end', () => {
     const again = await client.request('agent_close', { agentId: kid.id, sessionId: kid.sessionId, createdAt: kid.createdAt, mode: 'idle' }, 60_000)
     expect(again, JSON.stringify(again)).toMatchObject({ closed: true })
 
-    // The person closes lead2 from a terminal: the one they typed into stays, the other closes.
-    const byPerson = await harness(d, '', ['close', 'lead2', '--now'])
+    // The person closes lead2 from a terminal. With no terminal to ask on and no word on what it started, the close is
+    // refused and closes nothing (#5704): the one they typed into is theirs and not counted.
+    const unsaid = await harness(d, '', ['close', 'lead2', '--now'])
+    expect(unsaid.code, unsaid.out + unsaid.err).toBe(5)
+    expect(unsaid.err).toContain('lead2 started 1 harness here. Add --with-children to close it too, or --only to keep it.')
+    expect(await stateOf(second)).toBe('active')
+    expect(await stateOf(left)).toBe('active')
+    // With --with-children: the one they typed into stays, the other closes.
+    const byPerson = await harness(d, '', ['close', 'lead2', '--now', '--with-children'])
     expect(byPerson.code, byPerson.out + byPerson.err).toBe(0)
     await until('left to close with lead2', async () => (await stateOf(left)) === 'stopped' || null, 60_000, 500)
     expect(await stateOf(joined)).toBe('active')
-    expect(await stateOf(shared)).toBe('active')
     // One line for each close.
-    expect(d.log()).toMatch(/\[agent-cleanup\] closed kid \(\w+\): the harness that started it was closed\. Its conversation is kept\./)
-    expect(d.log()).toMatch(/\[agent-cleanup\] closed left \(\w+\): the harness that started it was closed\./)
-    expect(d.log()).not.toMatch(/\[agent-cleanup\] closed joined/)
-    expect(d.log()).not.toMatch(/\[agent-cleanup\] closed shared/)
+    // The log names each by its id's start, as names hold the person's words.
+    expect(d.log()).toContain(`[agent-cleanup] closed ${kid.id.slice(0, 8)}: the harness that started it was closed. Its conversation is kept.`)
+    expect(d.log()).toContain(`[agent-cleanup] closed ${left.id.slice(0, 8)}: the harness that started it was closed.`)
+    expect(d.log()).not.toContain(`[agent-cleanup] closed ${joined.id.slice(0, 8)}`)
     client.close()
   })
 
@@ -363,14 +372,16 @@ describe('Harness for agents, end to end', () => {
   // Codex 0.162.1 in a clean macOS VM (2026-10-12): `harness close <it> --now` a second after `harness new` answered
   // "Conversation identity is held: the native control descriptor type is unavailable." and the harness kept working,
   // because for its first seconds every read of the Codex process was refused. The fake Codex holds such a descriptor
-  // for as long, and its first hook is as late: until then nothing could bind its conversation, as there.
+  // for as long, and its first hook is as late: until then nothing could bind its conversation, as there. Its help
+  // takes 400 ms, as a slow first run's does, so the launch script's probe is still running when discovery first reads
+  // the pane (CLI end to end run 43746252131, shard 4).
   it.each([
-    ['binds its conversation a few seconds in', 6_000, /^pong on .+: closed\. Its conversation is kept; the person can resume it\.\nNext: nothing; you have 0 open of 4\.$/],
-    ['never binds while the close waits', 120_000, /^pong on .+: closed\. It was still starting, so no conversation was kept\.\nNext: nothing; you have 0 open of 4\.$/],
+    ['binds its conversation a few seconds in', 6_000, /^pong on .+: closed\. Its conversation is kept; the person can resume it\.\nNext: nothing; you have 0 open\.$/],
+    ['never binds while the close waits', 120_000, /^pong on .+: closed\. It had not started a conversation, so none was kept\.\nNext: nothing; you have 0 open\.$/],
   ] as const)('an agent closes a Codex it started a second ago, which %s', async (_, unboundMs, said) => {
     const module = pathToFileURL(join(CLI_ROOT, 'e2e', 'harness', 'fakeEngine.mjs')).href
     const { d } = await signedIn({ agents_start_agents: true }, { before: (d) => {
-      const config = { ...d.engineConfig, unreadableDescriptorMs: unboundMs, firstHookDelayMs: unboundMs }
+      const config = { ...d.engineConfig, unreadableDescriptorMs: unboundMs, firstHookDelayMs: unboundMs, helpDelayMs: 400 }
       writeFileSync(join(d.root, 'bin', 'codex'), `#!${process.execPath}\nimport(${JSON.stringify(module)}).then((m) => m.run('codex', ${JSON.stringify(config)}))\n`, { mode: 0o755 })
     } })
     const client = await LocalClient.connect(d, { machineId: ME.machineId })
@@ -412,7 +423,7 @@ describe('Harness for agents, end to end', () => {
     expect(hello.result.instructions).toContain('Never give work to, or close, a harness you did not start')
     server.notify('notifications/initialized')
     const tools = (await server.request('tools/list')).result.tools.map((t: { name: string }) => t.name)
-    expect(tools).toEqual(['harness_whoami', 'harness_list', 'harness_start', 'harness_wait', 'harness_read', 'harness_close'])
+    expect(tools).toEqual(['harness_whoami', 'harness_list', 'harness_search', 'harness_machines', 'harness_accounts', 'harness_start', 'harness_wait', 'harness_read', 'harness_switch', 'harness_settings', 'harness_close'])
 
     // An empty folder of its own: refused, with the project it can ask for instead.
     const scratch = join(d.root, 'tmp', 'mcp-scratch')
@@ -442,7 +453,7 @@ describe('Harness for agents, end to end', () => {
     expect(refused).toEqual({ text: 'You did not start theirs, so you may not close it. Only the person can.', isError: false })
     const closed = await server.call('harness_close', { name: 'mcpkid' })
     expect(closed.isError).toBe(false)
-    expect(closed.text).toMatch(/^mcpkid on .+: closed\. Its conversation is kept; the person can resume it\.\nNext: nothing; you have 0 open of 4\.$/)
+    expect(closed.text).toMatch(/^mcpkid on .+: closed\. Its conversation is kept; the person can resume it\.\nNext: nothing; you have 0 open\.$/)
     server.close()
     client.close()
   })
@@ -457,30 +468,35 @@ describe('Harness for agents, end to end', () => {
     const settings = join(d.env.HOME!, '.claude', 'settings.json'), rules = join(d.env.CODEX_HOME!, 'rules', 'harness.rules')
     mkdirSync(join(d.env.HOME!, '.claude'), { recursive: true })
     writeFileSync(settings, JSON.stringify({ permissions: { allow: ['Bash(npm test:*)'], deny: ['Bash(harness close:*)'] } }))
+    // The launcher where install.sh writes it: a rule names only a file the install wrote (kit/hookSettings.ts
+    // installedFiles). This daemon runs from the sources, with no cli.js in its CLI folder and no current-node.
+    const launcher = join(d.env.HOME!, '.local', 'bin', 'harness')
+    mkdirSync(dirname(launcher), { recursive: true })
+    writeFileSync(launcher, '#!/bin/sh\n', { mode: 0o755 })
     await d.start()
     await until('Harness to allow its commands in Claude Code and Codex', () => existsSync(rules)
       && readFileSync(settings, 'utf8').includes('mcp__plugin_harness_harness__harness_send'), 30_000)
-    const tools = { whoami: 'harness_whoami', ps: 'harness_list', show: 'harness_read', wait: 'harness_wait', new: 'harness_start', close: 'harness_close', send: 'harness_send' }
-    const verbs = Object.keys(tools) as Array<keyof typeof tools>, launcher = join(d.env.HOME!, '.local', 'bin', 'harness')
+    const tools: Record<string, string> = { whoami: 'harness_whoami', ps: 'harness_list', search: 'harness_search', machines: 'harness_machines', show: 'harness_read', wait: 'harness_wait', new: 'harness_start', close: 'harness_close', send: 'harness_send', tell: 'harness_tell', accounts: 'harness_accounts', switch: 'harness_switch' }
+    // The shell-only verbs (`browser`, `keys`): their two `Bash` rules and no MCP tool. Read from the source, so a new
+    // one does not leave this test behind (#4886 added `keys` and this list, hard-coded, failed).
+    const verbs = [...Object.keys(tools), ...HARNESS_SHELL_VERBS]
     // The person's deny of `harness close` is theirs: no allow for it in either spelling (Claude Code does not count the
     // launcher's path as the same command). Its MCP tool is another tool, and is allowed by name. `harness --help`,
     // which every harness reads as it starts, comes first: it names no verb (#1239, which left this list as it was,
-    // so this test failed on main from then on).
+    // so this test failed on main from then on). `harness device notify` comes last, as exactly its three words.
     expect(JSON.parse(readFileSync(settings, 'utf8')).permissions).toEqual({
       allow: ['Bash(npm test:*)', 'Bash(harness --help)', 'Bash(harness -h)', `Bash(${launcher} --help)`, ...verbs.flatMap((verb) => [
         ...(verb === 'close' ? [] : [`Bash(harness ${verb}:*)`, `Bash(${launcher} ${verb}:*)`]),
-        `mcp__harness__${tools[verb]}`, `mcp__plugin_harness_harness__${tools[verb]}`,
-      ])],
+        ...(tools[verb] ? [`mcp__harness__${tools[verb]}`, `mcp__plugin_harness_harness__${tools[verb]}`] : []),
+      ]), 'Bash(harness device notify:*)', `Bash(${launcher} device notify:*)`],
       deny: ['Bash(harness close:*)'],
     })
     // Codex: each verb runs outside the sandbox on its first try, by name or by the launcher's path (which Codex reads
-    // as `harness` only for that path); a file Harness owns.
+    // as `harness` only for that path); a file Harness owns. No `{node} {cli}` rule: no install wrote either here.
     const list = JSON.stringify(verbs).replace(/,/g, ', ')
     const written = readFileSync(rules, 'utf8').split('\n').filter((line) => line && !line.startsWith('#'))
-    expect(written).toHaveLength(3)
-    expect(written[0]).toBe(`host_executable(name="harness", paths=[${JSON.stringify(launcher)}])`)
-    expect(written[1]).toBe(`prefix_rule(pattern=["harness", ${list}], decision="allow")`)
-    expect(written[2]).toMatch(new RegExp(`^prefix_rule\\(pattern=\\["[^"]+", "[^"]+/cli\\.js", ${list.replace(/[[\]]/g, '\\$&')}\\], decision="allow"\\)$`))
+    expect(written).toEqual([`host_executable(name="harness", paths=[${JSON.stringify(launcher)}])`,
+      `prefix_rule(pattern=["harness", ${list}], decision="allow")`, 'prefix_rule(pattern=["harness", "device", "notify"], decision="allow")'])
     expect(statSync(rules).mode & 0o777).toBe(0o600)
   })
 
@@ -533,11 +549,11 @@ describe('Harness for agents, end to end', () => {
     // Every switch off by default (owner, 2026-10-12): signed in, with an account that never turned any on.
     const { relay, d } = await signedIn({})
     expect(await kept(d)).toMatchObject({ agentsStartAgents: false, pullRequestLine: false, agentMessages: false })
-    // Claude Code in a terminal app, refused with where the person turns it on.
+    // Claude Code in a terminal app, refused and told to ask its person, and to turn it on only on their yes (#1719).
     const asAgent = { CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'held-session' }
     const refused = await harness(d, '', ['new', 'claude', 'held', '--name', 'held', '--', 'hello'], asAgent)
     expect(refused.code, refused.out).toBe(5)
-    expect(refused.err.trim()).toBe('Agents may not start harnesses: the person turns on "Agents can start other agents" in Harness Settings ▸ Experimental, or runs `harness settings agents-start-agents on`. Until then, do the work yourself.')
+    expect(refused.err.trim()).toBe(AGENTS_START_AGENTS_OFF)
     expect(JSON.parse((await harness(d, '', ['ps', '--json'])).out).harnesses).toEqual([])
     // The person, at a terminal: written through this computer's daemon to the account, and kept here at once.
     const on = await harness(d, '', ['settings', 'agents-start-agents', 'on'])
@@ -553,14 +569,15 @@ describe('Harness for agents, end to end', () => {
       return row?.sessionId && row.status === 'active' ? row : null
     }, 60_000, 500)
     client.close()
-    // Its pull request line is the account's other switch, still off: none.
-    expect(await commandsIn(d, String(held.tmuxPane))).not.toContain('--settings')
+    // Its pull request line is the account's other switch, still off: none. (`--settings` itself carries Claude Code's
+    // status line to every harness since #3451.)
+    expect(await commandsIn(d, String(held.tmuxPane))).not.toContain('"attribution"')
     // Turned off on another computer: this one hears desk_changed, and refuses again.
     relay.setExperiment('agents_start_agents', false)
     await kept(d, (settings) => settings.agentsStartAgents === false)
     const again = await harness(d, '', ['new', 'claude', 'again', '--name', 'again', '--', 'hello'], asAgent)
     expect(again.code, again.out).toBe(5)
-    expect(again.err).toContain('Settings ▸ Experimental')
+    expect(again.err.trim()).toBe(AGENTS_START_AGENTS_OFF)
   })
 
   it('keeps delegation instructions without PR attribution, even with an older account setting', async () => {
@@ -576,7 +593,7 @@ describe('Harness for agents, end to end', () => {
     const made = await client.request('agent_create', { engine: 'claude', cwd: folder('lead'), bypassPermission: true, name: 'lead' }, 90_000)
     expect(made.error, JSON.stringify(made)).toBeUndefined()
     const lead = await live('lead')
-    expect(await commandsIn(d, String(lead.tmuxPane))).not.toContain('--settings')
+    expect(await commandsIn(d, String(lead.tmuxPane))).not.toContain('"attribution"')
     // Every harness is told how to use Harness while the account lets agents start agents, the person's too.
     expect(await commandsIn(d, String(lead.tmuxPane))).toContain(`--append-system-prompt ${HARNESS_INSTRUCTIONS}`)
     const run = (...args: string[]) => harness(d, String(lead.tmuxPane), args)
@@ -586,7 +603,8 @@ describe('Harness for agents, end to end', () => {
     const kid = await live('kid')
     const kidCommand = await commandsIn(d, String(kid.tmuxPane))
     expect(kidCommand).toContain(HARNESS_INSTRUCTIONS)
-    expect(kidCommand).not.toContain('--settings')
+    expect(kidCommand).not.toContain('"attribution"')
+    expect(kidCommand).not.toContain('When you create or update a pull request')
 
     // Codex receives delegation instructions, without an instruction to mark PRs.
     expect((await run('new', 'codex', 'kidx', '--name', 'kidx', '--', 'hello kidx')).code).toBe(0)
@@ -603,7 +621,7 @@ describe('Harness for agents, end to end', () => {
       const row = await live('kid')
       const command = row.tmuxPane ? await commandsIn(d, String(row.tmuxPane)) : ''
       if (!command.includes(HARNESS_INSTRUCTIONS)) return null
-      expect(command).not.toContain('--settings')
+      expect(command).not.toContain('"attribution"')
       return row
     }, 60_000, 500)
 
@@ -615,7 +633,7 @@ describe('Harness for agents, end to end', () => {
     const quiet = await live('quiet')
     const command = await commandsIn(d, String(quiet.tmuxPane))
     expect(command).toContain('hello quiet')
-    expect(command).not.toContain('--settings')
+    expect(command).not.toContain('"attribution"')
 
     // Agents starting agents turned off: a harness is no longer told how.
     expect((await harness(d, '', ['settings', 'agents-start-agents', 'off'])).code).toBe(0)

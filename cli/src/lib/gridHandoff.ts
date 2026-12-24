@@ -21,10 +21,12 @@
  * credential into `ps` output for every user on the machine, for the life of the call; an environment
  * variable would put it in `/proc/<pid>/environ` and in anything the child later spawns.
  */
-import { spawn } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
 import { binaryOnPath } from './binaryOnPath.js'
 import { gridEnvelopes } from './gridEnvelope.js'
-import { gridBinaryPath, gridChildEnv } from './gridExec.js'
+import { gridCallStarted } from './gridCalls.js'
+import { gridBinaryPath, gridChildEnv, gridCommand } from './gridExec.js'
+import { spawnTied } from './tied.js'
 
 /** The flag on `grid login` that means "read the token off stdin" (autonomous-grid's `cli/parser.py`).
  *  WHICH `grid` is not decided here: `gridBinaryPath()` (lib/gridExec.ts) answers that for every grid
@@ -130,13 +132,32 @@ export async function handOffToGrid(
   }
   const timeoutMs = opts.timeoutMs ?? HANDOFF_TIMEOUT_MS
   const args = ['login', GRID_HANDOFF_FLAG, ...(opts.json ? ['--json'] : [])]
+  // Not while grid's installer replaces the install, and counted so an install waits for this (gridCalls.ts).
+  const ended = await gridCallStarted()
   return await new Promise<GridHandoffResult>((resolve) => {
-    const child = spawn(binary, args, {
-      stdio: ['pipe', opts.json ? 'pipe' : 'inherit', opts.json ? 'pipe' : 'inherit'],
-      // The human path inherits stderr, which is a terminal — exactly where grid would offer
-      // `grid update` for a binary the harness pins. See GRID_NO_UPDATE_CHECK_VAR in gridExec.ts.
-      env: gridChildEnv(),
-    })
+    const command = gridCommand(binary, args)
+    let child: ChildProcess
+    try {
+      // Tied: each crash of the command that runs this left a grid sign-in running on its own.
+      child = spawnTied(command.file, command.args, {
+        stdio: ['pipe', opts.json ? 'pipe' : 'inherit', opts.json ? 'pipe' : 'inherit'],
+        // The human path inherits stderr, which is a terminal — exactly where grid would offer
+        // `grid update` for a binary the harness pins. See GRID_NO_UPDATE_CHECK_VAR in gridExec.ts.
+        env: gridChildEnv(),
+      })
+    } catch (error) {
+      // Windows' application control refuses an unsigned program synchronously (UNKNOWN). The
+      // hand-off reports every failure through its result, and an install waits on this counter.
+      ended()
+      resolve({
+        code: 'GRID_LOGIN_FAILED',
+        exitCode: 1,
+        message: `Could not run \`${binary}\`: ${error instanceof Error ? error.message : String(error)}`,
+        stdout: '',
+        stderr: '',
+      })
+      return
+    }
     let stdout = ''
     let stderr = ''
     child.stdout?.on('data', (chunk: Buffer) => { stdout = capped(stdout, chunk) })
@@ -151,6 +172,7 @@ export async function handOffToGrid(
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
+      ended()
       resolve(result)
     }
 

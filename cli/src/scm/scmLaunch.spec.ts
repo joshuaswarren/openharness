@@ -5,9 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createAndRegisterPane } from '../lib/createAgentPane.js'
 import { buildLaunchOverrides, type LaunchOverridesDeps } from '../lib/launchOverrides.js'
 import type { TerminalCreateResult, TmuxRuntimeRef } from '../lib/terminalTypes.js'
-import * as scmProjects from './scmProjects.js'
+import * as scmProjects from './launch.js'
 import type { ScmLaunchRecord } from './types.js'
 import { gridLaunchInProcess } from '../testing/gridLaunchInProcess.js'
+import { REGISTRY_WRITE_DEADLINE_MS } from '../lib/registryPersistence.js'
+
+// A registry write the disk stalls past its deadline fails by design (the product's 5 s bound); no case here means it
+// to. A loaded runner expired one (#5240): the deadline, and the clock a write checks it on, are held off the host's.
+vi.mock('node:perf_hooks', async original => ({ ...await original<object>(), performance: { now: () => 0 } }))
+const deadline = await vi.hoisted(() => import('../testing/registryDeadline.js'))
+vi.mock('node:fs/promises', original => deadline.slowSyncFsPromises(original))
+beforeEach(() => { deadline.holdRegistryDeadline(REGISTRY_WRITE_DEADLINE_MS) })
 
 let dataDir = ''
 
@@ -29,7 +37,7 @@ function deps(): LaunchOverridesDeps {
   return {
     machine: () => ({ hermesSystemManaged: false }), gridLaunch: gridLaunchInProcess(),
     writeGridConfigDir: async (key) => `/state/grid-engine-config/${key}`,
-    tmuxSupportsSessionEnv: async () => true,
+    capabilities: async () => ({ sessionEnv: true }),
     installCodexHooks: () => true,
     readCodexConfig: () => null,
   }
@@ -49,17 +57,17 @@ describe('the SCM launch record on the registry row', () => {
   it('is written at create, survives a reload and the first hook bind, and is absent — not null — when nothing prepared the folder', async () => {
     const { registry } = await loadRegistryModule()
     registry.load()
-    const prepared = registry.openPendingAgent({
+    const prepared = (await registry.openPendingAgent({
       engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%9' }], cwd: '/tmp/demo', scmLaunchRecord: GIT,
-    })!
+    }))!
     expect(prepared.scmLaunch).toEqual(GIT)
-    const plain = registry.openPendingAgent({
+    const plain = (await registry.openPendingAgent({
       engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%10' }], cwd: '/tmp/plain',
-    })!
+    }))!
     expect(plain).not.toHaveProperty('scmLaunch')
-    const nulled = registry.openPendingAgent({
+    const nulled = (await registry.openPendingAgent({
       engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%11' }], cwd: '/tmp/nulled', scmLaunchRecord: null,
-    })!
+    }))!
     expect(nulled).not.toHaveProperty('scmLaunch')
 
     const { registry: reloaded } = await loadRegistryModule()
@@ -71,7 +79,7 @@ describe('the SCM launch record on the registry row', () => {
     // disk while memory has already forgotten it.
     const transcriptPath = join(dataDir, 'session-scm.jsonl')
     writeFileSync(transcriptPath, '{}\n')
-    const bound = reloaded.register({ sessionId: 'session-scm', transcriptPath, tmuxPane: '%9', cwd: '/tmp/demo' })
+    const bound = (await reloaded.register({ sessionId: 'session-scm', transcriptPath, tmuxPane: '%9', cwd: '/tmp/demo' }))
     expect(bound?.entry.agentId).toBe(prepared.agentId)
     expect(bound?.entry.scmLaunch).toEqual(GIT)
     const saved = JSON.parse(readFileSync(join(dataDir, 'registry.json'), 'utf-8')) as Array<Record<string, unknown>>
@@ -82,7 +90,7 @@ describe('the SCM launch record on the registry row', () => {
   it('drops an unrecognised or half-formed record from disk rather than relaunching with it', async () => {
     const { registry } = await loadRegistryModule()
     registry.load()
-    const row = registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%3' }], cwd: '/tmp/demo', scmLaunchRecord: GIT })!
+    const row = (await registry.openPendingAgent({ engine: 'claude', runtimes: [{ backend: 'tmux', paneId: '%3' }], cwd: '/tmp/demo', scmLaunchRecord: GIT }))!
     const saved = JSON.parse(readFileSync(join(dataDir, 'registry.json'), 'utf-8')) as Array<Record<string, unknown>>
     const damaged = saved.map(entry => entry.agentId === row.agentId ? { ...entry, scmLaunch: { kind: 'svn', url: 'x' } } : entry)
     writeFileSync(join(dataDir, 'registry.json'), JSON.stringify(damaged))
@@ -100,7 +108,7 @@ describe('the SCM launch record on the registry row', () => {
     const create = vi.fn(async (): Promise<TerminalCreateResult<TmuxRuntimeRef>> => ({ state: 'succeeded', dispatch: 'executed', runtime: { backend: 'tmux', paneId: '%1' } }))
     const tmuxBackend = { create, kill: vi.fn(async () => ({ state: 'succeeded' as const, dispatch: 'executed' as const })) }
     const result = await createAndRegisterPane({
-      tmuxBackend, registry, engine: 'claude', cwd: '/tmp/demo', sessionLabel: 'harness-claude-1', argv: ['claude'], scmLaunchRecord: GIT,
+      tmuxBackend, registry, engine: 'claude', cwd: '/tmp/demo', sessionLabel: 'harness-claude-1', argv: () => ['claude'], scmLaunchRecord: GIT,
     })
     if (!result.ok) throw new Error(result.error)
     const row = registry.byAgent(result.pending.agentId)!

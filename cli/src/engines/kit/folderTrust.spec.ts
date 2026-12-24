@@ -1,10 +1,11 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { launchClaudeConfigDir, launchCodexHome } from '../../lib/engineHomes.js'
 import { launch as claude } from '../claude/launch.js'
 import { launch as codex } from '../codex/launch.js'
+import { canLinkFiles } from '../../testing/canLinkFiles.js'
 import { recordTrustIn, trustsIn } from './folderTrust.js'
 
 // The former lib/claudeTrust.spec.ts, its cases unchanged, against the two engines' declared trust (`trust` in
@@ -15,6 +16,12 @@ const codexTrusts = (path: string, codexHome?: string | null) => trustsIn(codex.
 const preTrustCodexProject = (cwd: string, codexHome?: string | null) => recordTrustIn(codex.trust!, join(launchCodexHome(codexHome), codex.trust!.file), cwd)
 
 describe('preTrustClaudeProject', () => {
+  it('leaves a missing file missing, for a machine Claude Code never ran on', () => {
+    const home = mkdtempSync(join(tmpdir(), 'trust-'))
+    expect(recordTrustIn(claude.trust!, join(home, '.claude.json'), '/w')).toBe('skipped')
+    expect(readdirSync(home)).toEqual([])
+  })
+
   it('records trust for a new folder the way Claude Code does, keeping everything else', () => {
     const home = mkdtempSync(join(tmpdir(), 'trust-'))
     writeFileSync(join(home, '.claude.json'), JSON.stringify({ numStartups: 4, projects: { '/old': { allowedTools: ['Bash'], hasTrustDialogAccepted: true } } }))
@@ -60,7 +67,7 @@ describe('preTrustClaudeProject', () => {
     }
   })
 
-  it('writes through a symlinked ~/.claude.json instead of replacing the link', () => {
+  it.runIf(canLinkFiles)('writes through a symlinked ~/.claude.json instead of replacing the link', () => {
     const home = mkdtempSync(join(tmpdir(), 'trust-'))
     mkdirSync(join(home, 'dotfiles'))
     writeFileSync(join(home, 'dotfiles', 'claude.json'), JSON.stringify({ projects: {} }))
@@ -145,7 +152,7 @@ describe('preTrustCodexProject', () => {
     expect(preTrustCodexProject(cwd, join(home, '.codex'))).toBe('already')
   })
 
-  it('writes through a symlinked config.toml instead of replacing the link', () => {
+  it.runIf(canLinkFiles)('writes through a symlinked config.toml instead of replacing the link', () => {
     const home = codexHome()
     mkdirSync(join(home, 'dotfiles'))
     mkdirSync(join(home, '.codex'))
@@ -175,6 +182,51 @@ describe('whether a source repo is already trusted (a worktree inherits only tha
     expect(claudeTrusts('/work/repo', home)).toBe(false)
   })
 
+  // Claude Code 2.1.309 walks up from the folder only as far as its Git repository's root (`E_` stops at the root `$_`
+  // finds), so a repository cloned under an accepted folder asks again. A worktree pre-trusted from a folder above its
+  // repository would skip the question Claude Code itself asks (review of #1647).
+  it('inherits Claude trust only within the same Git repository', () => {
+    const home = mkdtempSync(join(tmpdir(), 'trust-')), root = mkdtempSync(join(tmpdir(), 'trust-tree-'))
+    const parent = join(root, 'parent'), clone = join(parent, 'clone'), plain = join(parent, 'plain')
+    mkdirSync(join(clone, '.git'), { recursive: true })
+    mkdirSync(join(clone, 'sub'))
+    mkdirSync(plain)
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { [parent]: { hasTrustDialogAccepted: true } } }))
+    expect(claudeTrusts(plain, home)).toBe(true)
+    expect(claudeTrusts(clone, home)).toBe(false)
+    expect(claudeTrusts(join(clone, 'sub'), home)).toBe(false)
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { [clone]: { hasTrustDialogAccepted: true } } }))
+    expect(claudeTrusts(clone, home)).toBe(true)
+    expect(claudeTrusts(join(clone, 'sub'), home)).toBe(true)
+  })
+
+  it('matches a stored folder on Mac and Linux by its text, as before', () => {
+    const home = mkdtempSync(join(tmpdir(), 'trust-'))
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { '/work/allow/..': { hasTrustDialogAccepted: true } } }))
+    expect(claudeTrusts('/work/other', home)).toBe(false)
+    expect(claudeTrusts('/work', home)).toBe(false)
+    expect(claudeTrusts('/work/allow/../sub', home)).toBe(true)
+  })
+
+  // DESKTOP-0TFH0OJ, 2026-10-23: a worktree's source arrived as `C:\\…\\<tab>/<project>` (joined with "/")
+  // while its trust was recorded as `C:\\…\\<tab>\\<project>`. Compared as text with "/" only, it never matched, so
+  // every such start on Windows stopped at Claude Code's trust prompt.
+  it('compares Windows folders the way Windows does: any separator, any case, a folder above it', () => {
+    const home = mkdtempSync(join(tmpdir(), 'trust-'))
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { 'C:\\Users\\DELL\\swarm-projects\\tab\\project': { hasTrustDialogAccepted: true } } }))
+    mkdirSync(join(home, '.codex'))
+    writeFileSync(join(home, '.codex', 'config.toml'), '[projects.\'C:\\Users\\DELL\\swarm-projects\\tab\\project\']\ntrust_level = "trusted"\n')
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    try {
+      Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+      expect(claudeTrusts('C:\\Users\\DELL\\swarm-projects\\tab/project', home)).toBe(true)
+      expect(claudeTrusts('c:\\users\\dell\\swarm-projects\\tab\\project\\sub', home)).toBe(true)
+      expect(claudeTrusts('C:\\Users\\DELL\\swarm-projects\\tab\\project-evil', home)).toBe(false)
+      expect(codexTrusts('C:\\Users\\DELL\\swarm-projects\\tab/project', join(home, '.codex'))).toBe(true)
+      expect(codexTrusts('C:\\Users\\DELL\\swarm-projects\\tab', join(home, '.codex'))).toBe(false)
+    } finally { Object.defineProperty(process, 'platform', platform) }
+  })
+
   it('reads Codex trust from exactly that folder\'s table', () => {
     const home = mkdtempSync(join(tmpdir(), 'trust-'))
     expect(codexTrusts('/work/repo', join(home, '.codex'))).toBe(false)
@@ -184,6 +236,47 @@ describe('whether a source repo is already trusted (a worktree inherits only tha
     expect(codexTrusts('/work/repo', join(home, '.codex'))).toBe(true)
     expect(codexTrusts('/work/other', join(home, '.codex'))).toBe(false)
     expect(codexTrusts('/work', join(home, '.codex'))).toBe(false)
+  })
+})
+
+// Windows PowerShell 5's `Set-Content -Encoding utf8` starts a file with a BOM (docs/plans/2026-11-25-win-hook-admission-design.md, D).
+describe('a settings file saved with a BOM', () => {
+  const bom = '﻿'
+  const codexConfig = (text: string | Buffer): string => {
+    const home = mkdtempSync(join(tmpdir(), 'trust-'))
+    writeFileSync(join(home, 'config.toml'), text)
+    return home
+  }
+
+  it('reads and records trust in a .claude.json and a config.toml that start with a BOM', () => {
+    const trusted = mkdtempSync(join(tmpdir(), 'trust-'))
+    writeFileSync(join(trusted, '.claude.json'), `${bom}${JSON.stringify({ projects: { '/work/repo': { hasTrustDialogAccepted: true } } })}`)
+    expect(claudeTrusts('/work/repo', trusted)).toBe(true)
+    const untrusted = mkdtempSync(join(tmpdir(), 'trust-'))
+    writeFileSync(join(untrusted, '.claude.json'), `${bom}{"numStartups":1}`)
+    expect(preTrustClaudeProject('/w', untrusted)).toBe('trusted')
+    const claudeWritten = readFileSync(join(untrusted, '.claude.json'), 'utf8')
+    expect(claudeWritten.startsWith('{')).toBe(true)
+    expect(JSON.parse(claudeWritten).projects['/w'].hasTrustDialogAccepted).toBe(true)
+
+    expect(codexTrusts('/work/repo', codexConfig(`${bom}[projects."/work/repo"]\ntrust_level = "trusted"\n`))).toBe(true)
+    const codexHome = codexConfig(`${bom}model = "gpt-5"\n`)
+    expect(preTrustCodexProject('/w', codexHome)).toBe('trusted')
+    expect(readFileSync(join(codexHome, 'config.toml'), 'utf8')).toBe('model = "gpt-5"\n\n[projects."/w"]\ntrust_level = "trusted"\n')
+  })
+
+  it('reads a file that is not UTF-8 as no trust, and records nothing in it', () => {
+    const utf16 = Buffer.from([0xff, 0xfe, 0x7b, 0x00])
+    const claudeHome = mkdtempSync(join(tmpdir(), 'trust-'))
+    writeFileSync(join(claudeHome, '.claude.json'), utf16)
+    expect(claudeTrusts('/w', claudeHome)).toBe(false)
+    expect(preTrustClaudeProject('/w', claudeHome)).toBe('skipped')
+    expect(readFileSync(join(claudeHome, '.claude.json')).equals(utf16)).toBe(true)
+    const invalid = Buffer.concat([Buffer.from('[projects."/w"]\ntrust_level = "trusted"\n'), Buffer.from([0xff])])
+    const codexHome = codexConfig(invalid)
+    expect(codexTrusts('/w', codexHome)).toBe(false)
+    expect(preTrustCodexProject('/v', codexHome)).toBe('skipped')
+    expect(readFileSync(join(codexHome, 'config.toml')).equals(invalid)).toBe(true)
   })
 })
 
@@ -212,6 +305,7 @@ describe('the config each engine actually reads', () => {
     writeFileSync(join(home, '.codex', 'config.toml'), '')
     writeFileSync(join(moved, 'config.toml'), '')
     vi.stubEnv('HOME', home)
+    vi.stubEnv('USERPROFILE', home)
     vi.stubEnv('CODEX_HOME', moved)
     expect(preTrustCodexProject('/w')).toBe('trusted')
     expect(codexTrusts('/w')).toBe(true)
@@ -225,6 +319,7 @@ describe('the config each engine actually reads', () => {
     writeFileSync(join(home, '.claude.json'), '{}')
     writeFileSync(join(moved, '.claude.json'), '{}')
     vi.stubEnv('HOME', home)
+    vi.stubEnv('USERPROFILE', home)
     vi.stubEnv('CLAUDE_CONFIG_DIR', moved)
     expect(preTrustClaudeProject('/w')).toBe('trusted')
     expect(claudeTrusts('/w')).toBe(true)

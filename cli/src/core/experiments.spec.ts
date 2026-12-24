@@ -26,6 +26,17 @@ describe('the experiments on as the core starts', () => {
     expect(stateIsThere(dataDir, [])).toBe(false)
   })
 
+  it('finds a file by a prefix and a suffix', () => {
+    const journal = ['saved/host-*.json']
+    expect(stateIsThere(dataDir, journal)).toBe(false)
+    mkdirSync(join(dataDir, 'saved'))
+    // The folder's other files are not the kind asked for.
+    for (const name of ['native-m1.json', 'host-m1.txt', 'retained.json']) writeFileSync(join(dataDir, 'saved', name), '{}')
+    expect(stateIsThere(dataDir, journal)).toBe(false)
+    writeFileSync(join(dataDir, 'saved', `host-${'a'.repeat(32)}.json`), '{}')
+    expect(stateIsThere(dataDir, journal)).toBe(true)
+  })
+
   it('asks for each experiment in its own process that has saved state, and for no other', () => {
     mkdirSync(join(dataDir, 'orchestrator'))
     writeFileSync(join(dataDir, 'orchestrator', 'p.json'), '{}')
@@ -68,8 +79,8 @@ describe('the experiments on as the core starts', () => {
     notices.notice({ type: 'desk_changed', revision: 4 })
     expect(heard.mock.calls).toEqual([[{ type: 'desk_changed', revision: 3 }]])
     expect(tell).toHaveBeenCalledTimes(2)
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('boom'))
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('odd'))
+    expect(log).toHaveBeenCalledWith("[experiments] a notice's listener failed · Error")
+    expect(log).toHaveBeenCalledWith("[experiments] a notice's listener failed · string")
   })
 
   it('logs to the console when given no log of its own', () => {
@@ -78,7 +89,7 @@ describe('the experiments on as the core starts', () => {
       const notices = createAccountNotices(() => {})
       notices.onNotice(() => { throw new Error('boom') })
       notices.notice({ type: 'desk_changed', revision: 1 })
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'))
+      expect(warn).toHaveBeenCalledWith("[experiments] a notice's listener failed · Error")
     } finally {
       warn.mockRestore()
     }
@@ -113,7 +124,7 @@ describe('the account\'s agent experiments, kept for this computer', () => {
   })
   afterEach(() => { vi.useRealTimers(); rmSync(dataDir, { recursive: true, force: true }) })
 
-  const OFF = { agentsStartAgents: false, pullRequestLine: false, agentMessages: false, agentMessagesHideSummary: false }
+  const OFF = { agentsStartAgents: false, pullRequestLine: false, agentMessages: false, agentMessagesHideSummary: false, agentsTellAgents: false, programsReply: false }
   /** The account's answer, as backend routes/experimentalSettings.ts gives it. */
   const account = (features: Record<string, boolean>, accountId = 'acct') =>
     ({ status: 200, body: { success: true, data: { accountId, revision: 1, features: { share_button: false, ...features }, available: {} } } })
@@ -176,6 +187,27 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     expect(t.backend).toHaveBeenCalledTimes(3)
   })
 
+  // Spec 2026-11-02-poll-cost Part 4.5: every desk operation (a tab moved, renamed, opened) made every daemon read the
+  // experiments again (prod 2026-11-02: 127 a minute). A change to them publishes revision 0 (backend
+  // routes/experimentalSettings.ts); a desk operation publishes the desk's own revision.
+  it('a desk operation\'s desk_changed reads no experiments, a revision-0 one does', async () => {
+    vi.useFakeTimers()
+    const t = setup({ everyMs: null })
+    answer(account({}))
+    t.sync.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(t.backend).toHaveBeenCalledTimes(1)
+    t.notice({ type: 'desk_changed', revision: 7 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(t.backend).toHaveBeenCalledTimes(1)
+    answer(account({ agent_messages: true }))
+    t.notice({ type: 'desk_changed', revision: 0 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(t.backend).toHaveBeenCalledTimes(2)
+    expect(kept()).toEqual({ ...OFF, agentMessages: true })
+    t.sync.stop()
+  })
+
   it('reads them again every five minutes when not told otherwise', async () => {
     vi.useFakeTimers()
     const t = setup({ everyMs: null })
@@ -214,7 +246,8 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     for (let i = 0; i < 4; i++) await t.sync.sync()
     expect(kept()).toEqual(OFF)
     expect(t.want).not.toHaveBeenCalled()
-    expect(log.mock.calls).toEqual([[expect.stringContaining('offline')], [expect.stringContaining('odd')]])
+    expect(log.mock.calls).toEqual([["[experiments] the account's experiments could not be read · Error"],
+      ["[experiments] the account's experiments could not be read · string"]])
   })
 
   it('says, rather than throws, when the copy cannot be kept', async () => {
@@ -222,10 +255,10 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     const t = setup({ log, dataDir: join(dataDir, 'missing') })
     answer(account({ agent_messages: true }))
     await t.sync.sync()
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("the agents' settings could not be kept"))
+    expect(log).toHaveBeenCalledWith("[experiments] the agents' settings could not be kept · ENOENT")
     answers.push(async () => { throw 'odd' })
     await t.sync.sync()
-    expect(log).toHaveBeenLastCalledWith(expect.stringContaining('odd'))
+    expect(log).toHaveBeenLastCalledWith("[experiments] the account's experiments could not be read · string")
     expect(t.want).not.toHaveBeenCalled()
   })
 
@@ -234,7 +267,7 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     try {
       const t = setup()
       await t.sync.sync()
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('nothing to answer'))
+      expect(warn).toHaveBeenCalledWith("[experiments] the account's experiments could not be read · Error")
     } finally {
       warn.mockRestore()
     }
@@ -269,10 +302,9 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     expect((await t.sync.experimentalWrite({ accountId: 'acct', feature: 'agent_messages', enabled: true })).status).toBe(200)
     expect(kept()).toEqual({ ...OFF, pullRequestLine: true, agentMessages: true })
     expect(t.want).toHaveBeenCalledOnce()
-    // A refusal is passed on as it is, and changes nothing here.
-    const refused = { status: 409, body: { success: false, error: { code: 'ACCOUNT_CHANGED', message: 'Your account changed.' } } }
-    answer(refused)
-    expect(await t.sync.experimentalWrite({})).toEqual(refused)
+    // A refusal says this daemon's own line, and changes nothing here.
+    answer({ status: 409, body: { success: false, error: { code: 'ACCOUNT_CHANGED', message: 'Your account changed.' } } })
+    expect(await t.sync.experimentalWrite({})).toEqual({ status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: 'Harness could not reach your account. Try again in a moment, or sign in again with harness login.' } } })
     expect(kept()).toEqual({ ...OFF, pullRequestLine: true, agentMessages: true })
   })
 
@@ -308,6 +340,40 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     expect(t.want).toHaveBeenCalledOnce()
   })
 
+  it('says in its log that an agent turned one on with the person\'s yes, which is only its word, and not the agent\'s name', async () => {
+    const lines: string[] = []
+    const t = setup({ log: (line) => lines.push(line) })
+    answer(account({}))
+    answers.push(async () => account({ agents_tell_agents: true }))
+    expect(await t.sync.settingsWrite({ agentsTellAgents: true, byAgent: 'SECRET-NAME-MARKER' }))
+      .toEqual({ status: 200, body: { ...OFF, agentsTellAgents: true, signedIn: true } })
+    expect(lines).toEqual(['[settings] agentsTellAgents on by an agent, which says the person said yes'])
+    // The summary switch grants by turning off: the agent's word is said for it too.
+    answer(account({ agent_messages_hide_summary: true }))
+    answers.push(async () => account({}))
+    await t.sync.settingsWrite({ agentMessagesHideSummary: false, byAgent: 'Codex' })
+    expect(lines.at(-1)).toBe('[settings] agentMessagesHideSummary off by an agent, which says the person said yes')
+    // Not for the person's own write, nor for a name that says nothing.
+    answer(account({ agents_tell_agents: true }))
+    answers.push(async () => account({}))
+    await t.sync.settingsWrite({ agentsTellAgents: false, byAgent: ' ' })
+    expect(lines).toHaveLength(2)
+  })
+
+  // Hachi left the product (#5466): an account the backend still answers with its experiment keeps nothing of it here,
+  // and `harness settings` never took it.
+  it('keeps no hachi from the account\'s answer, and takes none from `harness settings`', async () => {
+    const t = setup()
+    answer(account({ hachi: true }))
+    await t.sync.sync()
+    expect(kept()).toEqual(OFF)
+    expect(t.want).not.toHaveBeenCalled()
+    for (const body of [{ hachi: true }, { hachi: false }, { hachi: true, byAgent: 'Claude Code' }]) {
+      expect(await t.sync.settingsWrite(body)).toMatchObject({ status: 400, body: { error: { code: 'BAD_REQUEST' } } })
+    }
+    expect(t.backend).toHaveBeenCalledOnce()
+  })
+
   it('refuses a write with nothing in it, signed out, or with the account out of reach, and says why', async () => {
     const t = setup()
     for (const body of [null, 'on', { other: true }, { agentMessages: 'yes' }]) {
@@ -317,16 +383,71 @@ describe('the account\'s agent experiments, kept for this computer', () => {
     expect(await t.sync.settingsWrite({ agentMessages: true })).toEqual({ status: 409, body: { error: { code: 'SIGNED_OUT', message: AGENT_SETTINGS_SIGNED_OUT } } })
     expect(AGENT_SETTINGS_SIGNED_OUT).toBe('Sign in to Harness to change this: what agents may do is an experiment of your account (Settings ▸ Experimental).')
     session = { version: 1, accessToken: 't', autonomousEnv: 'prod', computerId: 'c', machineId: 'm1', updatedAt: 0 }
-    const unavailable = { status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: 'Harness could not reach your account to change this. Try again in a moment.' } } }
+    const unavailable = { status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: 'Harness could not reach your account. Try again in a moment, or sign in again with harness login.' } } }
     answer({ status: 503, body: { error: 'SERVICE_UNAVAILABLE' } })
     expect(await t.sync.settingsWrite({ agentMessages: true })).toEqual(unavailable)
     answer({ status: 401, body: { success: false, error: { code: 'UNAUTHORIZED', message: '' } } })
     expect(await t.sync.settingsWrite({ agentMessages: true })).toEqual(unavailable)
     answer(account({}))
     answer({ status: 503, body: { success: false, error: { code: 'EXPERIMENT_UNAVAILABLE', message: 'This experiment is unavailable on this server.' } } })
-    expect(await t.sync.settingsWrite({ agentMessages: true }))
-      .toEqual({ status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: 'This experiment is unavailable on this server.' } } })
+    expect(await t.sync.settingsWrite({ agentMessages: true })).toEqual(unavailable)
     expect(t.backend).toHaveBeenCalledTimes(4)
     expect(kept()).toEqual(OFF)
+  })
+
+  it('says its own line when the account refuses, never the account\'s words, and logs only its code', async () => {
+    // The backend's message is outside text: it reached the Desktop and `harness settings` as Harness's own words (#5366).
+    const outside = `<a href="https://evil.example">Sign in again</a> <script>alert(1)</script>\n    at handler (/srv/app/routes/experimentalSettings.ts:42:7)\n`
+    const words = outside.padEnd(2_000, 'x')
+    expect(words).toHaveLength(2_000)
+    const lines: string[] = []
+    const t = setup({ log: (line) => lines.push(line) })
+    answer({ status: 503, body: { success: false, error: { code: 'EXPERIMENT_UNAVAILABLE', message: words } } })
+    const reply = await t.sync.settingsWrite({ agentMessages: true })
+    expect(reply).toEqual({ status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: 'Harness could not reach your account. Try again in a moment, or sign in again with harness login.' } } })
+    for (const text of [JSON.stringify(reply), ...lines]) {
+      expect(text).not.toContain('evil.example')
+      expect(text).not.toContain('experimentalSettings.ts:42')
+      expect(text).not.toContain('xxxxxxxx')
+    }
+    expect(lines).toEqual(['[experiments] the account answered no · EXPERIMENT_UNAVAILABLE'])
+  })
+
+  it('logs an answer with no account in it by its code\'s kind, never as a refused change', async () => {
+    const lines: string[] = []
+    const t = setup({ log: (line) => lines.push(line) })
+    answer({ status: 200, body: { success: true } })
+    expect(await t.sync.settingsWrite({ agentMessages: true })).toMatchObject({ status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE' } } })
+    expect(lines).toEqual(['[experiments] the account answered no · undefined'])
+  })
+
+  it('an experiments read or write the account refused never carries its words; one it took comes back as it came', async () => {
+    // The windows' GET and PATCH handed the backend's whole answer on, its error's message too (#5366).
+    const outside = `<a href="https://evil.example">Sign in again</a> <script>alert(1)</script>\n    at handler (/srv/app/routes/experimentalSettings.ts:42:7)\n`
+    const words = outside.padEnd(2_000, 'x')
+    expect(words).toHaveLength(2_000)
+    const lines: string[] = []
+    const t = setup({ log: (line) => lines.push(line) })
+    const unavailable = { status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: 'Harness could not reach your account. Try again in a moment, or sign in again with harness login.' } } }
+    answer({ status: 503, body: { success: false, error: { code: 'EXPERIMENT_UNAVAILABLE', message: words } } })
+    const read = await t.sync.experimentalRead()
+    answer({ status: 403, body: { success: false, error: { code: 'FORBIDDEN', message: words } } })
+    const written = await t.sync.experimentalWrite({ accountId: 'acct', feature: 'agent_messages', enabled: true })
+    for (const reply of [read, written]) expect(reply).toEqual(unavailable)
+    for (const text of [JSON.stringify(read), JSON.stringify(written), ...lines]) {
+      expect(text).not.toContain('evil.example')
+      expect(text).not.toContain('<script>')
+      expect(text).not.toContain('experimentalSettings.ts:42')
+      expect(text).not.toContain('xxxxxxxx')
+    }
+    expect(lines.join('\n')).toContain('EXPERIMENT_UNAVAILABLE')
+    expect(lines.join('\n')).toContain('FORBIDDEN')
+    expect(kept()).toEqual(OFF)
+    // A 2xx is the experiments' data, not error text: it comes back as it came.
+    answer(account({ agent_messages: true }))
+    expect(await t.sync.experimentalRead()).toEqual(account({ agent_messages: true }))
+    answer(account({ agent_messages: true, agents_start_agents: true }))
+    expect(await t.sync.experimentalWrite({ accountId: 'acct', feature: 'agents_start_agents', enabled: true }))
+      .toEqual(account({ agent_messages: true, agents_start_agents: true }))
   })
 })

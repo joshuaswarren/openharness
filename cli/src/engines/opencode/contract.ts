@@ -1,5 +1,6 @@
 import { join as hookPath, dirname as hookParent } from 'node:path'
 import { env as hookEnvironment } from '../../config/env.js'
+import { PLUGIN_FETCH } from '../kit/pluginFetch.js'
 /**
  * What the core knows of OpenCode without loading its code: declared data, read in line where a launch is built
  * (docs/design/2026-10-08-other-engines-out-of-core.md). It imports nothing of OpenCode's code.
@@ -21,9 +22,11 @@ export const OPENCODE_VERSION = { output: /(\d+)\.\d+\.\d+/, args: ['--version']
  * and writes a `user` row as a turn starts and an `idle` row as it ends — `outcome` succeeded, interrupted or
  * failed alike. Measured on 2.0.24's store: 550 `idle` rows since it began writing them (2026-09-28), and no
  * session since left with a `user` after its last `idle`.
+ * Real OpenCode 2.0.29 stores show 18 row pairs that disagree with seq ordering and 40 (session_id, time_created)
+ * ties. Rows are read by time_created first, seq only tying within the millisecond, the same order the readers use.
  */
 export const OPENCODE_V2_TURN = {
-  sql: "SELECT type FROM session_message WHERE session_id = ? AND type IN ('user', 'idle') ORDER BY seq DESC LIMIT 1;",
+  sql: "SELECT type FROM session_message WHERE session_id = ? AND type IN ('user', 'idle') ORDER BY time_created DESC, seq DESC LIMIT 1;",
   opens: 'user',
 } as const
 
@@ -50,6 +53,15 @@ export const OPENCODE_SESSION_MODEL = {
   },
 } as const
 
+/** Plain text: whether this OpenCode's own endpoint variables name OpenRouter. The URL stays in the engine's process. */
+const PLUGIN_GATEWAY = `const harnessGateway = () => {
+  for (const name of ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "OPENAI_API_BASE"]) {
+    try { if (/(?:^|\\.)openrouter\\.ai$/i.test(new URL(process.env[name] || "").hostname)) return "ori" } catch {}
+  }
+  return "none"
+}
+`
+
 /** Native source runs in the engine process; the daemon only renders and installs these bytes. */
 export const OPENCODE_LEGACY_PLUGIN = {
   file: hookPath(hookEnvironment.OPENCODE_PLUGIN_DIR, 'launcher-register.js'),
@@ -64,19 +76,24 @@ import { readFileSync } from "node:fs"
 const hookToken = () => { try { return readFileSync(`,
 { argument: 'credential' },
 `, "utf8").trim() } catch { return "" } }
-export const MachineRegister = async ({ directory, worktree, project, client }) => {
+`,
+...PLUGIN_FETCH,
+PLUGIN_GATEWAY,
+`export const MachineRegister = async ({ directory, worktree, project, client }) => {
   const seen = new Set()
   const post = async (sessionID) => {
     const pane = process.env.TMUX_PANE
+    // A Harness pty host pane (Windows) names itself HARNESS_PANE=<instance>:%N, and has no TMUX_PANE.
+    const ptyPane = pane ? null : /^(p\\d{1,4}(?:-(?:[0-9A-Za-z.-]{1,32}|h[0-9a-f]{12}))?):(%\\d{1,9})$/.exec(process.env.HARNESS_PANE || "")
     const token = hookToken()
-    if (!pane || !token || !sessionID || seen.has(sessionID)) return
+    if ((!pane && !ptyPane) || !token || !sessionID || seen.has(sessionID)) return
     seen.add(sessionID)
     try {
-      await fetch("http://127.0.0.1:`,
+      await harnessFetch("http://127.0.0.1:`,
 { argument: 'port' },
 `/api/hook/session-start", {
         method: "POST",
-        headers: { "content-type": "application/json", "x-harness-hook-token": token },
+        headers: { "content-type": "application/json", "x-harness-hook-token": token, "x-harness-hook-gateway": harnessGateway() },
         body: JSON.stringify({
           engine: "`,
 "opencode",
@@ -90,6 +107,7 @@ export const MachineRegister = async ({ directory, worktree, project, client }) 
           callerPid: process.pid,
           runtimeHints: [
             ...(pane ? [{ backend: "tmux", paneId: pane }] : []),
+            ...(ptyPane ? [{ backend: "ptyhost", instance: ptyPane[1], paneId: ptyPane[2] }] : []),
           ],
         }),
       })
@@ -131,12 +149,16 @@ import { readFileSync } from "node:fs"
 const hookToken = () => { try { return readFileSync(`,
 { argument: 'credential' },
 `, "utf8").trim() } catch { return "" } }
-export default {
+`,
+...PLUGIN_FETCH,
+PLUGIN_GATEWAY,
+`export default {
   id: "harness-session-register",
   setup(ctx) {
     const pane = process.env.TMUX_PANE
+    const ptyPane = pane ? null : /^(p\\d{1,4}(?:-(?:[0-9A-Za-z.-]{1,32}|h[0-9a-f]{12}))?):(%\\d{1,9})$/.exec(process.env.HARNESS_PANE || "")
     const router = ctx && ctx.ui && ctx.ui.router
-    if (!pane || !router || typeof router.current !== "function") return
+    if ((!pane && !ptyPane) || !router || typeof router.current !== "function") return
     const posted = new Set()
     let busy = false
     const post = async (sessionID) => {
@@ -148,11 +170,11 @@ export default {
         try { info = await (ctx.data && ctx.data.session && ctx.data.session.get ? ctx.data.session.get(sessionID) : undefined) } catch {}
         if (info && info.parentID) { posted.add(sessionID); return } // a sub-agent's — shown under its parent's Task card
         const cwd = (info && info.location && info.location.directory) || (ctx.location && ctx.location.directory) || process.cwd()
-        const res = await fetch("http://127.0.0.1:`,
+        const res = await harnessFetch("http://127.0.0.1:`,
 { argument: 'port' },
 `/api/hook/session-start", {
           method: "POST",
-          headers: { "content-type": "application/json", "x-harness-hook-token": token },
+          headers: { "content-type": "application/json", "x-harness-hook-token": token, "x-harness-hook-gateway": harnessGateway() },
           body: JSON.stringify({
             engine: "opencode",
             pluginVersion: `,
@@ -162,7 +184,7 @@ export default {
             cwd,
             tmuxPane: pane,
             callerPid: process.pid,
-            runtimeHints: [{ backend: "tmux", paneId: pane }],
+            runtimeHints: pane ? [{ backend: "tmux", paneId: pane }] : [{ backend: "ptyhost", instance: ptyPane[1], paneId: ptyPane[2] }],
           }),
         })
         if (res && res.ok) posted.add(sessionID)

@@ -2,8 +2,9 @@
  * Agent Messages on the real daemon (docs/design/2026-10-10-agent-messages.md): a service in the edge host, with no
  * process of its own, that reads the account's tabs only while the account has it on (Settings ▸ Experimental, off by
  * default) and wakes when it is turned on, here through the daemon or on another computer; a message typed into an
- * idle agent through the core's safe input, in the edge host and in the core's own process; and a message reaching a
- * working agent through its PostToolUse hook at its next tool call, with nothing typed into its pane. The fake engines
+ * idle agent through the core's safe input, in the edge host and in the core's own process, and into a working Claude
+ * Code or Codex at once, as a person types (#4836); and a message reaching a working agent whose box holds the person's
+ * draft through its PostToolUse hook at its next tool call, with nothing typed into its pane. The fake engines
  * run the hooks the daemon installed, as both CLIs do (harness/fakeEngine.mjs, `!work`).
  *
  * The directory of tabs and the switch come from the account: the daemon is signed in to the fake backend, which
@@ -16,6 +17,8 @@ import { afterEach, describe, expect, it, onTestFailed } from 'vitest'
 import { LocalClient, type Frame } from './harness/client.js'
 import { IsolatedDaemon, until } from './harness/daemon.js'
 import { FakeBackend, type FakeMachine } from './harness/fakeBackend.js'
+import { lineOf } from '../src/lib/knownLine.js'
+import { MESSAGE_LINES } from '../src/messages/messageLines.js'
 
 /** Signed in to the fake backend, which answers the account's tabs (`GET /api/agent-messages`). */
 const ME: FakeMachine = { machineId: 'a7'.repeat(16), computerId: 'e2e-computer-0000-0000-0000000000a7', name: 'studio', token: 'e2e-token-messages' }
@@ -45,7 +48,7 @@ const reads = (relay: FakeBackend) => relay.seen.filter((line) => line.split('?'
 /** `harness settings`, as the person turns a switch: through the daemon to the account, and kept here at once, which
  *  tells Agent Messages. */
 const settings = (d: IsolatedDaemon, body: Record<string, boolean>) => fetch(`http://127.0.0.1:${d.port}/api/agent-settings`, {
-  method: 'PATCH', headers: { 'x-adapter-local': '1', 'content-type': 'application/json' }, body: JSON.stringify(body) })
+  method: 'PATCH', headers: d.localHeaders({ 'x-adapter-local': '1', 'content-type': 'application/json' }), body: JSON.stringify(body) })
 /** The account's agent experiments as this daemon keeps them (lib/agentSettings.ts), once it has read them. */
 const kept = (d: IsolatedDaemon, want: (settings: Record<string, unknown>) => boolean = () => true) => until('the account\'s experiments to be kept', () => {
   try {
@@ -114,7 +117,7 @@ describe('Agent Messages, end to end', () => {
     relay.agentMessages = { revision: 1, machines: [{ machineId: ME.machineId, name: 'studio' }],
       tabs: [{ id: 'app', name: 'app', panes: [lead, api].map((agent) => ({ machineId: ME.machineId, agentId: agent.id })) }] }
     const roster = await client.request('agent_messages', { action: 'send', pane: lead.tmuxPane }, 40_000)
-    expect(roster.roster, JSON.stringify(roster)).toContain('Agent Messages are on in tab "app"')
+    expect(roster.roster, JSON.stringify(roster)).toContain('Agent Messages are on in your account. Teammates in tab "app":')
     const apiName = String(roster.roster).split('\n')[1].trim().split(/\s{2,}/)[0]
     const send = (text: string) => client.request('agent_messages', { action: 'send', pane: lead.tmuxPane, to: [apiName], text }, 40_000)
     return { d, relay, client, lead, api, apiName, send }
@@ -160,7 +163,7 @@ describe('Agent Messages, end to end', () => {
     await until('Agent Messages to connect from the edge host', () => connected(d) || null, 30_000, 200)
     // An older window's chat icon still reaches the backend, and decides nothing here.
     const tab = await fetch(`http://127.0.0.1:${d.port}/api/agent-messages/tabs/app`, {
-      method: 'PATCH', headers: { 'x-adapter-local': '1', 'content-type': 'application/json' }, body: JSON.stringify({ enabled: true }) })
+      method: 'PATCH', headers: d.localHeaders({ 'x-adapter-local': '1', 'content-type': 'application/json' }), body: JSON.stringify({ enabled: true }) })
     expect(tab.status).toBe(200)
     expect((await settings(d, { pullRequestLine: true })).status).toBe(200)
     expect(relay.experiments).toEqual({ agent_pull_request_line: true })
@@ -168,7 +171,7 @@ describe('Agent Messages, end to end', () => {
     await new Promise((settle) => setTimeout(settle, 17_000))
     expect(reads(relay), 'off for the account, the tabs are never read').toBe(0)
     const on = await settings(d, { agentMessages: true })
-    expect(await on.json()).toEqual({ agentsStartAgents: false, pullRequestLine: true, agentMessages: true, agentMessagesHideSummary: false, signedIn: true })
+    expect(await on.json()).toMatchObject({ agentsStartAgents: false, pullRequestLine: true, agentMessages: true, signedIn: true })
     expect(relay.experiments).toEqual({ agent_pull_request_line: true, agent_messages: true })
     await until('Agent Messages to wake for the setting turned on', () => reads(relay) >= 1 || null, 30_000, 200)
     const notes = await notesFor(d, 2)
@@ -200,11 +203,38 @@ describe('Agent Messages, end to end', () => {
     client.close()
   })
 
-  it.each(['claude', 'codex'])('reaches a working %s agent at its next tool call through its hook, typing nothing', async (engine) => {
+  // #4836: a message to a working Claude Code or Codex waited for its next tool call or its turn's end, though both take
+  // typing mid-turn as a person's. It is typed at once now, and its hook never gives it again.
+  it.each(['claude', 'codex'])('types a message into a working %s agent at once, as a person types, and its hook never gives it again', async (engine) => {
     const { d, client, api, send } = await team(engine)
     const working = client.next((frame: Frame) => frame.type === 'turn_started' && frame.agentId === api.id, 60_000, 'the long turn to start')
     client.send('message', { agentId: api.id, content: '!work 40' })
     await working
+    const at = Date.now()
+    const sent = await send(`Review of 3f2a9c1 for ${engine}: the cleanup leaves workers running.`)
+    expect(sent.error, JSON.stringify(sent)).toBeUndefined()
+    const status = await until('the message to be typed into the working agent', async () => {
+      const s = await statusOf(client, String(sent.id))
+      return s?.state === 'delivered' ? s : null
+    }, 30_000, 500)
+    expect(status).toMatchObject({ via: 'prompt' })
+    // Within the 40-second turn, its tool calls running on: typed while it works, not at its end.
+    expect(Date.now() - at).toBeLessThan(20_000)
+    const hooksRun = () => d.hookLog().split('\n').filter((line) => line.includes('PostToolUse') && line.includes(' ran in ')).length
+    const before = hooksRun()
+    await until('two more tool calls after it', () => hooksRun() >= before + 2 || null, 30_000, 500)
+    expect(d.hookLog().split('\n').filter((line) => line.includes(String(sent.id)))).toEqual([])
+    client.close()
+  })
+
+  it.each(['claude', 'codex'])('reaches a working %s agent whose box holds a draft at its next tool call through its hook, typing nothing', async (engine) => {
+    const { d, client, api, send } = await team(engine)
+    const working = client.next((frame: Frame) => frame.type === 'turn_started' && frame.agentId === api.id, 60_000, 'the long turn to start')
+    client.send('message', { agentId: api.id, content: '!work 40' })
+    await working
+    const draft = 'a draft the person is still writing'
+    await d.tmux.run('send-keys', '-t', api.tmuxPane, '-l', draft)
+    await until('the draft to be drawn', async () => (await d.capture(api.tmuxPane)).includes(draft) || null, 15_000, 250)
     const sent = await send(`Review of 3f2a9c1 for ${engine}: the cleanup leaves workers running.`)
     expect(sent.error, JSON.stringify(sent)).toBeUndefined()
     const context = await until('the hook to give the model the message', () =>
@@ -216,6 +246,25 @@ describe('Agent Messages, end to end', () => {
       return s?.state === 'delivered' ? s : null
     }, 30_000, 500)
     expect(status).toMatchObject({ via: 'hook' })
+    // The person's draft is left as they typed it.
+    expect((await d.capture(api.tmuxPane)).split('\n').filter((line) => line.includes(draft))).toHaveLength(1)
+    client.close()
+  })
+
+  it('reads the account\'s tabs again within seconds of a machine renamed, in the edge host, with no timer due', async () => {
+    // Its own read waits 5 minutes (messages/directory.ts SAFETY_NET_MS): the machine list's push is what tells it, through the
+    // core's link to the edge host (core/messagesLink.ts). Printed as the PR's receipt.
+    const { d, relay, client } = await team('claude')
+    await until('Agent Messages to have read the tabs', () => reads(relay) >= 1 || null, 30_000, 200)
+    await new Promise((settle) => setTimeout(settle, 2_000))
+    const before = reads(relay), at = Date.now()
+    relay.renameMachine(ME.machineId, 'studio (renamed)')
+    await until('Agent Messages to read the tabs again for the rename', () => reads(relay) > before || null, 10_000, 50)
+    const took = Date.now() - at
+    const edge = /\[harnessd\] service edge started \(pid (\d+)\)/.exec(d.log())?.[1]
+    process.stdout.write(`RECEIPT machines_changed sent ${new Date(at).toISOString()}; GET /api/agent-messages again after ${took} ms `
+      + `(reads ${before} -> ${reads(relay)}); edge host pid ${edge ?? 'unknown'}; HARNESSD_SERVICES unset\n`)
+    expect(took).toBeLessThan(5_000)
     client.close()
   })
 
@@ -242,7 +291,8 @@ describe('Agent Messages, end to end', () => {
     expect(await client.request('agent_messages', { action: 'send', pane: '%999', to: [apiName], text: 'x' }, 40_000)).toMatchObject({ error: 'NOT_A_HARNESS' })
     expect((await settings(d, { agentMessages: false })).status).toBe(200)
     await new Promise((settle) => setTimeout(settle, 2_500))
-    expect(await send('still there?')).toMatchObject({ error: 'MESSAGES_OFF', detail: expect.stringContaining('Settings ▸ Experimental') })
+    // An agent refused asks its person, and turns it on only on their yes (#1719).
+    expect(await send('still there?')).toMatchObject({ error: 'MESSAGES_OFF', detail: expect.stringContaining(lineOf(MESSAGE_LINES, 'MESSAGES_OFF')) })
     client.close()
   })
 })

@@ -17,6 +17,7 @@ import { storeLaunchPort } from '../services/storeLaunch.js'
 import { dshLaunchRequestIn, dshMaterializeRequestIn } from '../services/storeProcess.js'
 import { gridLaunchAnswerIn } from '../core/modelsLink.js'
 import { ApiConnections } from '../lib/apiConnections.js'
+import { ApiConnectionMetadata } from '../lib/apiConnectionMetadata.js'
 import { prepareApiInstructions } from '../lib/apiInstructions.js'
 import { apiTargetAnswer } from '../lib/apiModels.js'
 import { writeGridConfigDir } from '../lib/gridConfigDir.js'
@@ -24,20 +25,26 @@ import { describeGridLaunch, gridCapableEngines, gridEnvVarNames, type GridLaunc
 import { validateLaunchOverrides, type LaunchOverrides, type LaunchOverridesDeps, type LaunchSource } from '../lib/launchOverrides.js'
 import type { RegisteredSession } from '../lib/registry.js'
 import type { AgentEngine } from '../engines/types.js'
+import type { TerminalBackendCapabilities } from '../lib/terminalTypes.js'
 import { gridLaunchRequestIn } from '../services/modelsProcess.js'
 import { gridLaunchInProcess } from './gridLaunchInProcess.js'
+import { errorKind } from '../lib/log.js'
 
 export interface LaunchWorld {
   /** The data folder: saved APIs, and the config directories written for file-configured engines. */
   dataDir: string
   machine: () => GridLaunchMachine | Promise<GridLaunchMachine>
-  tmuxSupportsSessionEnv: () => Promise<boolean>
+  /** What the backend new panes are made on can do (`TerminalBackend.capabilities`). */
+  capabilities: () => Promise<TerminalBackendCapabilities>
   /** A Codex `config.toml`, as the own-login provider reads it. */
   readCodexConfig: (path: string) => string | null
   /** What a launch records on its row once built. */
   setGridLaunch: (agentId: string, record: unknown) => void
   /** This account's private grid, as the socket knows it (BackendSocket.gridName). */
   gridName?: () => string | null
+  /** Where Harness makes project folders here (lib/projectFolder.ts `projectsRoot`, the core's): the saved APIs' note
+   *  goes only into one. Named by each spec, so no launch reads the home of whoever runs it. */
+  projectsRoot: string
 }
 
 /** What `create` needs besides the launch: the spec's stubs for the pane, the registry and the rest. */
@@ -47,11 +54,13 @@ export type ForkRest = Omit<ForkAgentDeps, 'prepareApiTools' | 'relaunchOverride
 
 export function launchShapes(world: LaunchWorld) {
   const savedApis = new ApiConnections(world.dataDir)
+  // What the core reads for the note (core/main.ts): the list without keys, never the store.
+  const savedApiList = new ApiConnectionMetadata(world.dataDir)
   const gridName = world.gridName ?? (() => null)
   const prepareApiTools = (cwd: string | null | undefined, engine: string): void => {
     if (!cwd) return
-    try { prepareApiInstructions(savedApis, cwd, engine) }
-    catch { console.warn('[apis] Tool instructions could not be added. Saved connections remain available through harness api.') }
+    try { prepareApiInstructions(savedApiList, cwd, engine, world.projectsRoot) }
+    catch (error) { console.warn(`[apis] Tool instructions could not be added. Saved connections remain available through harness api. · ${errorKind(error)}`) }
   }
   // The models service's side of the launch port: what its port answers the core with (services/models.ts), across
   // the process boundary as models in its own process is asked (core/modelsLink.ts → services/modelsProcess.ts),
@@ -85,7 +94,7 @@ export function launchShapes(world: LaunchWorld) {
     machine: world.machine,
     gridLaunch,
     writeGridConfigDir,
-    tmuxSupportsSessionEnv: world.tmuxSupportsSessionEnv,
+    capabilities: world.capabilities,
     installCodexHooks: () => true,
     readCodexConfig: world.readCodexConfig,
     dshLaunch: dshLaunch.relaunch,
@@ -93,7 +102,7 @@ export function launchShapes(world: LaunchWorld) {
   const helpers = createLaunchHelpers({
     authority: () => () => true,
     prepareApiTools, launchOverridesDeps,
-    setGridLaunch: world.setGridLaunch as never, setTail: () => {},
+    setGridLaunch: world.setGridLaunch as never, prepareResume: async () => ({ repairedItems: 0 }), readRunning: async () => null, runningHosted: () => false,
   })
   return {
     create: (rest: CreateRest) => createAgentCreator({ ...rest, gridLaunchMachine: world.machine, buildGridLaunch: gridLaunch, prepareApiTools, dshLaunch }),

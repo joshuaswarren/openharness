@@ -5,10 +5,8 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
-import {
-  createGuestAccounts, GUEST_ENV_KEYS, GUEST_HELPER_PATH, guestEnvAllowed, GuestHelperError, guestHelperFailure, guestHomeRoot,
-  guestRunCommand, guestUserFor, guestWorkspaceFor, runGuestCommand, type GuestRunner,
-} from './guestAccounts.js'
+import { createGuestAccounts, GUEST_ENV_KEYS, GUEST_HELPER_PATH, guestEnvAllowed, GuestHelperError, guestHelperFailure, guestHomeRoot, guestRunCommand, guestUserFor, guestWorkspaceFor } from './guestAccounts.js'
+import { runGuestCommand, type GuestRunner } from './guestRunner.js'
 import { guestSudoersTemplate } from './guestHelperAssets.js'
 
 const HELPER = fileURLToPath(new URL('../../assets/guest-helper/guest-helper.sh', import.meta.url))
@@ -138,9 +136,13 @@ describe('a guest\'s account, through the helper', () => {
   it('keeps guests\' homes under one root per platform, a workspace in each', () => {
     expect(guestHomeRoot('darwin')).toBe('/Users/Shared/HarnessGuests')
     expect(guestHomeRoot('linux')).toBe('/home/harness-guests')
+    expect(guestHomeRoot('win32')).toBe('C:\\ProgramData\\HarnessGuests')
     expect(guestHomeRoot()).toBe(guestHomeRoot(process.platform))
     expect(guestWorkspaceFor('Ann@Example.com', 'darwin')).toBe(`/Users/Shared/HarnessGuests/${USER}/work`)
-    expect(guestWorkspaceFor('ann@example.com')).toBe(`${guestHomeRoot()}/${USER}/work`)
+    // Windows guests have ordinary profiles, made by the setup task (`C:\Users\hg_<12 hex>\work`).
+    expect(guestWorkspaceFor('ann@example.com', 'win32')).toBe(`C:\\Users\\${USER}\\work`)
+    expect(guestWorkspaceFor('ann@example.com')).toBe(
+      process.platform === 'win32' ? `C:\\Users\\${USER}\\work` : `${guestHomeRoot()}/${USER}/work`)
   })
 
   it('runs a command and hears its lines; a command that is not there is code null', async () => {
@@ -150,6 +152,27 @@ describe('a guest\'s account, through the helper', () => {
     expect(lines).toEqual(['one', 'two', 'three'])
     expect((await runGuestCommand(process.execPath, ['-e', 'process.stderr.write("no");process.exit(3)'])).code).toBe(3)
     expect((await runGuestCommand('harness-no-such-command-anywhere', [])).code).toBeNull()
+  })
+
+  // A command that answered and exited while a process it started holds its output, as one started beside it at the same
+  // moment can on Windows (#5749): an icacls that did its work, a whoami whose answer may be cut short.
+  it('ends at its deadline while another process holds its output: its exit code stands, and none of its output', async () => {
+    const pidFile = join(mkdtempSync(join(tmpdir(), 'held-')), 'holder')
+    const script = `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: ['ignore', 'inherit', 'inherit'] }); require('node:fs').writeFileSync(process.argv[1], String(c.pid)); c.unref(); console.log('answer'); process.exitCode = 3`
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let bound: NodeJS.Timeout | undefined
+    try {
+      const result = await Promise.race([
+        runGuestCommand(process.execPath, ['-e', script, pidFile], { timeoutMs: 1_000 }),
+        new Promise<never>((_, reject) => { bound = setTimeout(() => reject(new Error('still waiting after 3000 ms')), 3_000) }),
+      ])
+      expect(result).toEqual({ code: 3, stdout: '', stderr: '' })
+      expect(warn.mock.calls).toEqual([['[probe] node: output held open by another process']])
+    } finally {
+      clearTimeout(bound)
+      warn.mockRestore()
+      try { process.kill(Number.parseInt(readFileSync(pidFile, 'utf8'), 10)) } catch {}
+    }
   })
 })
 

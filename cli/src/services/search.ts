@@ -5,12 +5,15 @@
  *
  * A service on the core boundary (docs/design/2026-10-03-harnessd.md, step 13): it reads the core
  * only through `CoreApi`, the core reaches it only through `ports.search`, which stays null when
- * there is no index, and the apps through the two requests it answers.
+ * there is no index, and the apps through the two requests it answers. A purged conversation it forgets
+ * as it hears the purge, as every service that follows agents does (`CoreApi.agents.follow`), held for
+ * it while its process is down (harnessd/services.ts `hears`).
  */
 import { join } from 'node:path'
 import { createExternalSessions, type ExternalReaderOptions } from './externalSessions.js'
 import { externalProviders } from '../lib/sessionSearch/externals/index.js'
 import type { CoreApi, CorePorts, ServiceRequests } from '../core/api.js'
+import { errorKind } from '../lib/log.js'
 import type { RegisteredSession } from '../lib/registry.js'
 import { SessionSearchIndex, folderWords, type SearchSource } from '../lib/sessionSearch/indexer.js'
 import { SESSION_SEARCH_FILE, SessionSearchStore, type ExternalHit } from '../lib/sessionSearch/store.js'
@@ -39,12 +42,13 @@ export function searchRequests(index: Pick<SessionSearchIndex, 'search' | 'tail'
       }) }
     },
     // A session's latest rows, newest last; `beforeTurn` pages up from the first row the client has.
-    // The same index as `session_search`, so it reads no transcript for a preview.
+    // The same index as `session_search`, so it reads no transcript for a preview. `now`: this computer's clock, for the app
+    // to tell a row asked before it sent a message from one asked after, whatever its own clock says (#6057).
     session_tail: async (payload) => {
       const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId.slice(0, 200) : ''
       if (!sessionId) return { error: 'BAD_SESSION' }
       const tail = await index.tail(sessionId, { beforeTurn: integer(payload.beforeTurn), maxChars: integer(payload.maxChars) })
-      return tail ? { ...tail } : { error: 'NOT_INDEXED', sessionId }
+      return tail ? { ...tail, now: Date.now() } : { error: 'NOT_INDEXED', sessionId }
     },
   }
 }
@@ -55,9 +59,13 @@ export function startSearch(core: CoreApi, ports: CorePorts, options?: ExternalR
   const readers = createExternalSessions({ ...(options ?? { providers: externalProviders(), excluded: [core.dataDir], log: console.warn }),
     title: id => options?.title?.(id) ?? index?.session(id)?.title })
   index = openIndex(core, readers)
+  // Every conversation of a purged harness leaves the index: the person deleted it, and it is no longer searchable here.
+  const unfollow = core.agents.follow?.((event) => {
+    if (event.kind === 'purged') for (const sessionId of event.sessionIds) index?.deleteHistory(sessionId)
+  }, { running: false })
   ports.search = {
-    touch: id => index?.touch(id), deleteHistory: id => index?.deleteHistory(id), session: id => index?.session(id),
-    inspect: readers.inspect, stop: () => index?.stop(),
+    touch: id => index?.touch(id), session: id => index?.session(id),
+    inspect: readers.inspect, stop: () => { unfollow?.(); index?.stop() },
   }
   return index ? searchRequests(index) : {}
 }
@@ -77,8 +85,14 @@ function openIndex(core: CoreApi, readers: ReturnType<typeof createExternalSessi
       catalogMetadata: () => {
         const entries = new Map<string, ExternalHit>(readers.sessions.list().flatMap(s =>
           [s.sessionId, ...(s.aliases ?? [])].map(id => [id, { title: s.title, cwd: s.cwd, origin: s.origin }] as const)))
-        for (const s of core.agents.all()) if (s.sessionId) entries.set(s.sessionId,
-          { title: titleOf(s), cwd: s.cwd || '', origin: 'harness' })
+        // The running rows come first, then the saved stopped records: a resumed harness is in both, and the running
+        // row says what it is now (#5730).
+        const harness = new Set<string>()
+        for (const s of core.agents.all()) {
+          if (!s.sessionId || harness.has(s.sessionId)) continue
+          harness.add(s.sessionId)
+          entries.set(s.sessionId, { title: titleOf(s), cwd: s.cwd || '', origin: 'harness' })
+        }
         return entries
       },
       sources: () => {
@@ -122,7 +136,7 @@ function openIndex(core: CoreApi, readers: ReturnType<typeof createExternalSessi
     index.start()
     return index
   } catch (error) {
-    console.error('[search] could not open the session index:', error instanceof Error ? error.message : error)
+    console.error('[search] could not open the session index:', errorKind(error))
     return null
   }
 }

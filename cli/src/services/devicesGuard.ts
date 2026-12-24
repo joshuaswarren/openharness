@@ -8,14 +8,15 @@
  *   throws, or whose promise rejects, is logged, at most once a minute per part with a count of the rest,
  *   and goes no further.
  * - `start` builds a part with members the others call in line (the fleet's routing), each with its
- *   fallback. A part whose start throws is left off; a member that throws answers its fallback, and five
- *   failures in a minute switch the part off for the life of the process. A `FAIL` fallback throws
- *   `ServiceUnavailableError`, which the dial's host reads as "route this computer by yourself".
+ *   fallback. A part whose start throws is left off; a member that throws, or whose promise rejects, answers its
+ *   fallback, and five failures in a minute switch the part off for the life of the process. A `FAIL` fallback
+ *   throws (or rejects) `ServiceUnavailableError`, which the dial's host reads as "route this computer by yourself".
  *
  * `HARNESSD_TEST_FAULTS` names fail them for the end-to-end suite: `<part>` its start, or every call into
  * a notice part, and `<part>.<member>` one member.
  */
 import { FAIL, readFallback, ServiceUnavailableError, type PortFallbacks } from '../core/api.js'
+import { errorKind } from '../lib/log.js'
 
 export interface PartGuardOptions {
   log?: (line: string) => void
@@ -27,8 +28,6 @@ export interface PartGuardOptions {
 }
 
 type Member = (...args: unknown[]) => unknown
-
-const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error))
 
 export function createPartGuard(options: PartGuardOptions = {}) {
   const log = options.log ?? ((line: string) => console.error(line))
@@ -49,12 +48,12 @@ export function createPartGuard(options: PartGuardOptions = {}) {
     const at = now()
     const last = said.get(part)
     if (last && at - last.at < 60_000) { last.quiet++; return }
-    log(`[devices] ${part} failed · ${describe(error)}${last?.quiet ? ` · ${last.quiet} more since` : ''}`)
+    log(`[devices] ${part} failed · ${errorKind(error)}${last?.quiet ? ` · ${last.quiet} more since` : ''}`)
     said.set(part, { at, quiet: 0 })
   }
 
   const failed = (part: string, member: string, error: unknown, stop: (() => unknown) | undefined): void => {
-    log(`[devices] ${part}.${member} failed · ${describe(error)}`)
+    log(`[devices] ${part}.${member} failed · ${errorKind(error)}`)
     const at = now()
     const recent = [...(failures.get(part) ?? []).filter((t) => at - t < windowMs), at]
     failures.set(part, recent)
@@ -84,7 +83,7 @@ export function createPartGuard(options: PartGuardOptions = {}) {
         target = build()
       } catch (error) {
         off.add(part)
-        log(`[devices] ${part} did not start · ${describe(error)} · the devices run without it`)
+        log(`[devices] ${part} did not start · ${errorKind(error)} · the devices run without it`)
         return null
       }
       const stop = (target as { stop?: () => unknown }).stop?.bind(target)
@@ -109,7 +108,9 @@ export function createPartGuard(options: PartGuardOptions = {}) {
             failed(part, member, error, stop)
             return answer(error)
           }
-          if (!deferred) return result
+          // A member that answers at once or later (the fleet's sendTurn, when its router asks the core again) is
+          // guarded either way: an answer at once stays one, and a rejection fails as a throw does (#5598 review).
+          if (!deferred && !(result instanceof Promise)) return result
           return Promise.resolve(result).catch((error: unknown) => {
             failed(part, member, error, stop)
             return answer(error)

@@ -1,10 +1,14 @@
 /** Relay signals contribute daily fleet totals and, while sharing is on, a person's 10-day activity
  * mark (lib/productUsage.ts markActivity). Operational live presence stays in Redis.
- * No machine, agent or device history is written here. Older row types remain readable
- * during their bounded expiry window; their historical metrics must not be mixed with these totals.
+ * No machine, agent or device history is written here: the one machine fact kept is the overwritten
+ * `machines.lastSeenAt`. Older row types remain readable during their bounded expiry window; their
+ * historical metrics must not be mixed with these totals.
  */
 import { utcDayKey } from '../types/analytics.js'
-import { markActivity, recordRelayUsage } from './productUsage.js'
+import { releaseBucket } from '../types/productHealthContract.js'
+import { markActivity, recordRelayUsage, type RelayUsageMetric } from './productUsage.js'
+import { prisma } from './prisma.js'
+import { logger } from '../utils/logger.js'
 
 export interface PresenceTouchOpts { isNewConnection: boolean; countryCode?: string }
 
@@ -19,12 +23,50 @@ export async function recordRemoteUsage(userId: string, _machineId: string, now:
 export async function touchDeviceOnlineDay(userId: string, _deviceId: string, now: Date, opts: PresenceTouchOpts): Promise<void> {
   if (opts.isNewConnection) await recordRelayUsage(userId, now, 'relay_device_connections')
 }
-export async function touchMachineOnlineDay(userId: string, _machineId: string, now: Date, opts: PresenceTouchOpts): Promise<void> {
-  if (opts.isNewConnection) await recordRelayUsage(userId, now, 'relay_machine_connections')
+/** The connection facts an adapter connect reports (lib/adapterWs.ts), each a `machines` field. */
+export type MachineConnectChanges = Partial<Record<'hostname' | 'name' | 'clientVersion' | 'computerId' | 'countryCode' | 'sessionKind', string>>
+/** Those fields as the upgrade read them from the row. */
+export type MachineConnectRow = { [K in keyof MachineConnectChanges]?: string | null }
+
+/** The facts of `next` that differ from `row`: a connect rewrites only what changed (Ken's prod scan of 11-04, #2676:
+ *  every reconnect rewrote the same host, version and computer). A fact the connect did not send is left as it is. */
+export function machineConnectChanges(row: MachineConnectRow, next: MachineConnectChanges): MachineConnectChanges {
+  const changes: MachineConnectChanges = {}
+  for (const [key, value] of Object.entries(next) as Array<[keyof MachineConnectChanges, string | undefined]>) {
+    if (value !== undefined && row[key] !== value) changes[key] = value
+  }
+  return changes
 }
-export async function recordTurnStarted(userId: string, _machineId: string, _agentId: string, now: Date): Promise<void> {
-  void markActivity(userId, now, { worked: true }).catch(() => {})
-  await recordRelayUsage(userId, now, 'relay_turns_started')
+
+/** A row's `lastSeenAt` as a socket's write state: a new socket floors its stamps on the row's last stamp, so a
+ *  reconnect a minute after the last one does not stamp again. A row never stamped is due at once. */
+export function presenceStateFromRow(lastSeenAt: Date | null | undefined): PresenceWriteState {
+  return lastSeenAt ? { dayKey: utcDayKey(lastSeenAt), wroteAt: lastSeenAt.getTime() } : { dayKey: null, wroteAt: 0 }
+}
+
+export interface MachineTouchOpts extends PresenceTouchOpts {
+  /** Connection facts that changed, written in the same update as the stamp. */
+  changes?: MachineConnectChanges
+  /** false when the row's stamp is not due: only `changes` are written. */
+  stamp?: boolean
+}
+
+/** One update of the machine's row: the changed facts and its `lastSeenAt` (the caller floors it), none when both are
+ *  empty; and a connect's total. Both start together, so a failed total never costs the stamp; either failure rejects,
+ *  so the caller's floor does not advance and its next heartbeat retries. */
+export async function touchMachineOnlineDay(userId: string, machineId: string, now: Date, opts: MachineTouchOpts): Promise<void> {
+  const data = { ...opts.changes, ...(opts.stamp === false ? {} : { lastSeenAt: now }) }
+  await Promise.all([
+    Object.keys(data).length ? prisma.machine.update({ where: { machineId }, data }) : undefined,
+    opts.isNewConnection ? recordRelayUsage(userId, now, 'relay_machine_connections') : undefined,
+  ])
+}
+export async function recordTurnStarted(userId: string, now: Date): Promise<void> {
+  // Started together, so a failed mark never costs this turn's total.
+  await Promise.all([
+    markActivity(userId, now, { worked: true }).catch(err => logger.warn('turn mark skipped; this turn counts in no person\'s day', { error: String(err) })),
+    recordRelayUsage(userId, now, 'relay_turns_started'),
+  ])
 }
 
 /** Last SUCCESSFUL presence write for one open socket — `dayKey` null until the first one lands. */
@@ -48,12 +90,27 @@ export const CLIENT_SURFACES: ReadonlySet<string> = new Set<ClientSurface>(['tui
 /** Known terminal surfaces retain their platform distinction in fleet connection totals. */
 export const TUI_SURFACES: ReadonlySet<string> = new Set<ClientSurface>(['tui', 'harness-os', 'harness-os-pi'])
 
+/** What the phone says of the build that opened a socket (`?release=` and `?debug=1`, webWs.ts). */
+export interface ClientBuild { release?: string | null; debug?: boolean }
+
+/** What a phone open adds beside `relay_mobile_opens`, which still counts every one of them: a debug or
+ *  simulator build's open under `relay_mobile_debug_opens`, any other under its release's margin, the way
+ *  phone reports split by release (`breakdown:release:phone:<release>:`). The release is the public
+ *  x.y.z only; an older app that sends none, or anything else, is `unknown`. The two never overlap, so a
+ *  simulator left open cannot pass for a release. */
+export function mobileOpenMetrics(build: ClientBuild = {}): RelayUsageMetric[] {
+  return [build.debug === true ? 'relay_mobile_debug_opens'
+    : `breakdown:release:phone:${releaseBucket(build.release)}:relay_mobile_opens`]
+}
+
 /** Keep old protocol entry points while reducing only new connection events into fleet totals. */
 export async function touchClientOnlineDay(
-  userId: string, surface: ClientSurface, now: Date, opts: { isNewConnection: boolean },
+  userId: string, surface: ClientSurface, now: Date, opts: { isNewConnection: boolean; build?: ClientBuild },
 ): Promise<void> {
   void markActivity(userId, now, { surface }).catch(() => {})
-  if (opts.isNewConnection) await recordRelayUsage(userId, now, `relay_${surface}_opens`)
+  if (!opts.isNewConnection) return
+  if (surface === 'mobile') await recordRelayUsage(userId, now, 'relay_mobile_opens', mobileOpenMetrics(opts.build))
+  else await recordRelayUsage(userId, now, `relay_${surface}_opens`)
 }
 
 /**

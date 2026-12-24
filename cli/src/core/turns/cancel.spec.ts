@@ -8,16 +8,14 @@ function setup(over: Partial<CancelDeps> = {}) {
   const deps: CancelDeps = {
     resolve: (id) => id === 'a1' ? ({ agentId: 'a1', sessionId: 's1' } as RegisteredSession) : undefined,
     normalizers: { closeTurns: vi.fn((sessionId: string) => { calls.push(`close ${sessionId}`) }) },
-    cursorSubagents: { forget: vi.fn() },
-    input: { cancel: vi.fn(), cancelConfirmed: vi.fn(async () => true) },
+    input: { cancel: vi.fn(async () => true), cancelConfirmed: vi.fn(async () => true), stopReadsScreen: vi.fn(() => false) },
     device: () => service,
     stopHeartbeat: vi.fn(),
     questionWatcher: { stop: vi.fn() },
     mirror: { cancel: vi.fn() },
-    turnActivity: { observe: vi.fn(), snapshot: vi.fn(() => ({ state: 'idle' as const, epoch: 'e', revision: 2, validForMs: 0 })) },
+    turnActivity: { observe: vi.fn(() => { calls.push('observe') }) },
     turnStartedAt: new Map([['s1', 1]]),
-    agentIdFor: (sessionId) => (sessionId === 's1' ? 'a1' : sessionId),
-    clients: { send: vi.fn() },
+    tell: vi.fn(() => { calls.push('tell') }),
     ...over,
   }
   return { deps, service, calls, cancelAgent: createCancel(deps) }
@@ -28,7 +26,6 @@ describe('cancelling a turn', () => {
     const { deps, service, cancelAgent } = setup()
     expect(await cancelAgent('a1')).toBe(true)
     expect(deps.normalizers.closeTurns).toHaveBeenCalledWith('s1')
-    expect(deps.cursorSubagents.forget).toHaveBeenCalledWith('s1')
     expect(deps.input.cancel).toHaveBeenCalledWith('a1')
     expect(deps.input.cancelConfirmed).not.toHaveBeenCalled()
     expect(service.turnEnded).toHaveBeenCalledWith('a1', true)
@@ -38,18 +35,12 @@ describe('cancelling a turn', () => {
   })
 
   it('tells every window the agent is idle now, without a turn_ended that would recap a killed turn', async () => {
-    const { deps, cancelAgent } = setup()
+    const { deps, calls, cancelAgent } = setup()
     await cancelAgent('a1')
     expect(deps.turnStartedAt.has('s1')).toBe(false)
     expect(deps.turnActivity.observe).toHaveBeenCalledWith('s1', 'turn_ended')
-    expect(deps.clients.send).toHaveBeenCalledTimes(1)
-    expect(deps.clients.send).toHaveBeenCalledWith(expect.objectContaining({
-      type: 'agent_activity', agentId: 'a1', payload: expect.objectContaining({ activity: expect.objectContaining({ state: 'idle' }) }),
-    }))
-    // An agent the tracker no longer knows has no activity to report.
-    const unknown = setup({ turnActivity: { observe: vi.fn(), snapshot: vi.fn(() => undefined) } })
-    await unknown.cancelAgent('a1')
-    expect(unknown.deps.clients.send).not.toHaveBeenCalled()
+    expect(deps.tell).toHaveBeenCalledExactlyOnceWith('s1')
+    expect(calls.slice(-2)).toEqual(['observe', 'tell'])
   })
 
   it('waits for input to confirm a cancel a stop depends on, and answers with what it said', async () => {
@@ -70,6 +61,55 @@ describe('cancelling a turn', () => {
     expect(service.turnEnded).toHaveBeenCalledWith('s9', true)
     const none = setup({ device: () => undefined })
     expect(await none.cancelAgent('a1')).toBe(true)
+  })
+})
+
+// Codex's Stop reads its screen before and after its key (#6069): the turn is over only once it says so.
+describe('cancelling a turn whose Stop reads its screen', () => {
+  const closed = (deps: CancelDeps, service: { turnEnded: unknown }) => ({
+    turns: vi.mocked(deps.normalizers.closeTurns).mock.calls.length, device: vi.mocked(service.turnEnded as () => void).mock.calls.length,
+    heartbeat: vi.mocked(deps.stopHeartbeat).mock.calls.length, questions: vi.mocked(deps.questionWatcher.stop).mock.calls.length,
+    recap: vi.mocked(deps.mirror.cancel).mock.calls.length, idle: vi.mocked(deps.turnActivity.observe).mock.calls.length,
+    told: vi.mocked(deps.tell).mock.calls.length, running: deps.turnStartedAt.has('s1'),
+  })
+  const none = { turns: 0, device: 0, heartbeat: 0, questions: 0, recap: 0, idle: 0, told: 0, running: true }
+  const all = { turns: 1, device: 1, heartbeat: 1, questions: 1, recap: 1, idle: 1, told: 1, running: false }
+  const reading = () => {
+    let stop!: (stopped: boolean) => void
+    const t = setup()
+    vi.mocked(t.deps.input.stopReadsScreen).mockReturnValue(true)
+    vi.mocked(t.deps.input.cancel).mockImplementation(() => new Promise<boolean>((resolve) => { stop = resolve }))
+    return { ...t, stop: (stopped: boolean) => stop(stopped) }
+  }
+
+  it('closes the turn and tells every window idle only once the Stop says it stopped', async () => {
+    const t = reading()
+    const cancelled = t.cancelAgent('a1')
+    await Promise.resolve()
+    expect(closed(t.deps, t.service)).toEqual(none)
+    t.stop(true)
+    expect(await cancelled).toBe(true)
+    expect(closed(t.deps, t.service)).toEqual(all)
+    expect(t.calls.slice(-2)).toEqual(['observe', 'tell'])
+  })
+
+  it('closes nothing, and every window still reads the agent working, when the Stop did not stop it', async () => {
+    const t = reading()
+    const cancelled = t.cancelAgent('a1')
+    t.stop(false)
+    expect(await cancelled).toBe(false)
+    expect(closed(t.deps, t.service)).toEqual(none)
+  })
+
+  it('answers a stop that depends on it with the key pressed, and closes nothing when it threw', async () => {
+    const t = reading()
+    vi.mocked(t.deps.input.cancelConfirmed).mockResolvedValueOnce(false)
+    expect(await t.cancelAgent('a1', true)).toBe(false)
+    expect(closed(t.deps, t.service)).toEqual(all)
+    const u = reading()
+    vi.mocked(u.deps.input.cancelConfirmed).mockRejectedValueOnce(new Error('no key stops this turn as its screen stands'))
+    expect(await u.cancelAgent('a1', true)).toBe(false)
+    expect(closed(u.deps, u.service)).toEqual(none)
   })
 })
 

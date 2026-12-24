@@ -259,6 +259,41 @@ void main() {
   });
 
   testWidgets(
+    'deleting an API says what it removes, its buttons in a bar at the foot, Cancel first',
+    (tester) async {
+      final app = _App();
+      final controller = ApiConnectionsController(app, machineId: 'm')
+        ..loaded = true
+        ..connections = [_connection];
+      addTearDown(app.dispose);
+      addTearDown(controller.dispose);
+      await _mount(
+        tester,
+        ApiPickerForm(
+          controller: controller,
+          connectionId: _connection.id,
+          removing: true,
+          onClose: (_) {},
+          onFocusChanged: (_) {},
+        ),
+      );
+      expect(
+        find.textContaining('This removes the API and its saved key from '),
+        findsOneWidget,
+      );
+      final bar = find.byKey(const ValueKey('api-form:delete-bar'));
+      expect(
+        find.descendant(of: bar, matching: _api('delete')),
+        findsOneWidget,
+      );
+      expect(
+        tester.getTopLeft(_api('cancel')).dx,
+        lessThan(tester.getTopLeft(_api('delete')).dx),
+      );
+    },
+  );
+
+  testWidgets(
     'native API deletion starts on Cancel and requires choosing Delete',
     (tester) async {
       final app = _App();

@@ -7,6 +7,9 @@
  * - `GET /api/agent-messages`: the account's tabs and who is in each, as the test sets them.
  * - `PATCH /api/agent-messages/tabs/:id`: one tab's old Agent Messages flag turned, as an older window turns it
  *   through its daemon; no daemon reads it now (the account's experiment decides).
+ * - `GET /api/desk` and `POST /api/desk/ops`: the account's desk as the test sets it (`desk`). A write takes `pane.add`
+ *   alone, applied as the real one applies it (backend lib/desk.ts): an unknown tab, a pane already there or a full tab
+ *   changes nothing. Null, both are a 404.
  * - `GET`/`PATCH /api/experimental-settings`: the account's experiments, every one off until turned on, as the test
  *   or a daemon turns them; a change is `desk_changed` to every node, as the real backend publishes it.
  * - `/api/adapter-ws`: each daemon's own socket, as the node of its machine. Frames for it arrive as
@@ -14,18 +17,29 @@
  * - `/api/device-ws`: a daemon's lane to its owner's other machines, as a device holding a commander
  *   on every machine of the account (`multi_machine`). A frame tagged with a machine id goes down to
  *   that machine's node, an untagged one to the machine selected; a reply to that commander comes back
- *   up tagged with the machine it is from, which is how the device knows which session opens it.
+ *   up tagged with the machine it is from, which is how the device knows which session opens it. It is
+ *   sent the account's machines as it opens, as the real one's connect-time list.
+ * - The account's dials (#5597, backend lib/deviceWs.ts): a CLI hello's `dials` (0 to 16, anything else 1) is that
+ *   computer's while its socket is open, and an owner row of `GET /api/machines` and every row of a `machines_status`
+ *   list say `dial` while one of its sockets says more than 0. `lane=send` is the send-only lane: it says no dial, is
+ *   no commander a node counts and hears only what is addressed to it. `oldBackend` is a backend from before them:
+ *   no `dial`, `dials` and `lane` ignored.
+ * - Who read what: each computer's `GET /api/machines`, the `machines_status` lists its sockets were sent and the
+ *   send-only lanes it asked for (`machineReads`, `listsSent`, `sendLaneAsks`), and a computer cut off (`cutOff`) as one
+ *   that went away.
  *
  * - `/api/web-ws`: a phone's (or a browser's) socket, as the real hub's web clients: it starts with
  *   `connected {userId}`, `machine_select` binds it to one machine (`connected {machineId}`, then that
  *   machine's `node_status`), and from then on what it sends goes down to the machine's node under its
  *   own connection id. A broadcast from the node reaches every web client of that machine unless it is
- *   `webEligible: false`; a frame targeted at a connection reaches that one only. A web client leaving
+ *   `webEligible: false`; a frame targeted at a connection reaches that one only. A daemon's background relay
+ *   (`machine_select { relayIsolation: true }`) hears no broadcast, only what is targeted at it. A web client leaving
  *   is `__client_disconnected` to the node, and the node coming and going is `node_status {online}` to
  *   the machine's web clients, as the real backend's node role publishes them.
  *
  * Like the real relay it is blind: the machines seal everything between them end to end, and a frame
  * for a machine whose node is not connected is simply never answered, as the real hub's would not be.
+ * - `POST /api/voice/stt`: what `speech` says, for any upload, once a test sets it.
  * - `PUT`/`DELETE /api/harness-links/:id` and `/api/harness-shares/:id`: Share publishing a link or an
  *   invitation, answered 200; what a node sends to one of Share's observers (`observer:` connections) is
  *   kept in `targeted`, so a test can open what Share sealed for it.
@@ -56,6 +70,7 @@ import type { Duplex } from 'node:stream'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
 import { decodeTerminalHop, encodeTerminalHop, parseTerminalBinaryEnvelope, TerminalHopDirection } from '../../src/lib/terminalBinary.js'
 import { checkDevAck } from '../../src/lib/e2ee/deviceAck.js'
+import { DESK_MAX_PANES } from '../../src/agentClient/deskTab.js'
 import { applyDevLogEntries, DevLogError, emptyDevLogState, type DevLogEntry, type DevLogHead, type DevLogState } from '../../src/lib/e2ee/deviceLog.js'
 
 /** The account every machine and phone of a fake backend belongs to, as its device key log names it. */
@@ -74,6 +89,14 @@ export interface FakeMachine {
   pub?: string
 }
 
+/** One tab of the account's desk, as `GET /api/desk` serves it. */
+export interface FakeDeskTab { id: string; name: string; nameIsCustom?: boolean; panes: Array<{ machineId: string; agentId: string }> }
+type PaneAdd = { op: 'pane.add'; tabId: string; machineId: string; agentId: string }
+const isPaneAdd = (value: unknown): value is PaneAdd => {
+  const op = value as Partial<Record<keyof PaneAdd, unknown>> | null
+  return op?.op === 'pane.add' && typeof op.tabId === 'string' && typeof op.machineId === 'string' && typeof op.agentId === 'string'
+}
+
 /** A whole machine its owner shares (backend `MachineShare`): addresses, and the owner's domain when on. */
 interface FakeShare { emails: string[]; domain: string | null }
 
@@ -90,6 +113,9 @@ interface WebClient {
   machineId: string | null
   /** Who opened it: a machine's daemon (its account's), or a phone of FAKE_ACCOUNT. */
   by: FakeMachine
+  /** A daemon's background relay (`machine_select { relayIsolation: true }`): as the real hub, it hears only the frames
+   *  addressed to it and is no app (backend lib/registry.ts `relayIsolated`). */
+  isolated?: boolean
 }
 
 /** One device socket: a commander on every machine of the account, one connection id per machine. */
@@ -97,24 +123,47 @@ interface Device {
   ws: WebSocket
   selected: string
   conns: Map<string, string>
+  /** The computer whose daemon opened it. */
+  by: FakeMachine
+  /** `lane=send`: no commander, no dial, and nothing but what is addressed to it. */
+  sendOnly: boolean
+  /** What its last CLI hello said of its dials; null before one. */
+  dials: number | null
 }
+
+export interface FakeBackendOptions {
+  /** A backend from before #5597: rows carry no `dial`, and a hello's `dials` and `lane=send` are ignored. */
+  oldBackend?: boolean
+}
+
+/** The dials a CLI's hello says, as the real backend reads them (deviceWs.ts helloDials): 0 to 16, else 1, as an older
+ *  CLI's open socket is a dial. */
+const helloDials = (dials: unknown): number => typeof dials === 'number' && Number.isInteger(dials) && dials >= 0 && dials <= 16 ? dials : 1
 
 const json = (value: unknown): string => JSON.stringify(value)
 const bytes = (raw: RawData): Uint8Array => new Uint8Array(Array.isArray(raw) ? Buffer.concat(raw) : raw instanceof ArrayBuffer ? raw : Buffer.from(raw))
 
 export class FakeBackend {
-  /** Optional Super Tab control-plane fixture. Native creation, input and relay
-   * still go through the real daemon; database policy has its own integration suite. */
-  superTabs: ((method: string, path: string, body: Record<string, any>, machine: FakeMachine) => Promise<{
-    status?: number; data?: unknown; error?: { code: string; message: string }
-  }>) | null = null
+  /** `POST /api/auth/refresh`: each refresh token the backend takes, and what it renews to. Each is taken once, as the
+   *  real one rotates them; one it does not know is a 401 `REFRESH_TOKEN_INVALID`. */
+  readonly renewals = new Map<string, { token: string; refreshToken?: string; expiresIn?: number }>()
+  /** What `GET /api/auth/me` answers: the signed-in person; null, a 404 as before. */
+  me: { id: string; email: string } | null = null
   /** Opt-in fixture: older scenarios keep the endpoint absent, as on an older backend. */
-  productUsage: { enabled: boolean; revision: number; reports: Record<string, unknown>[]; stallReports?: boolean } | null = null
+  productUsage: { enabled: boolean; revision: number; reports: Record<string, unknown>[]; stallReports?: boolean; busySeconds?: number } | null = null
+  /** The paths answered with what reached the backend: its method, path and query, content type and body as sent. For
+   *  tests of what the daemon forwards, after the sign-in is checked. */
+  echo: RegExp | null = null
+  /** What `POST /api/voice/stt` hears in any upload, as the real route answers it (backend routes/voice.ts); null, a 404 as
+   *  before. Speech to text runs only on production, so a test that speaks to a dial hears it here. */
+  speech: string | null = null
   /** `POST /api/route/jev`, Harness's hosted Jev. Unset answers 503 JEV_BUSY, which callers treat as unavailable. */
   jev: ((body: Record<string, any>) => Record<string, unknown>) | null = null
   readonly seen: string[] = []
   /** What `GET /api/agent-messages` answers: the account's tabs and who is in each; null, a 404. */
   agentMessages: Record<string, unknown> | null = null
+  /** The account's desk: its tabs and the panes in each; null, its routes are a 404. */
+  desk: { revision: number; tabs: FakeDeskTab[] } | null = null
   /** The account's experiments (backend lib/experimentalSettings.ts): off until turned on. `setExperiment` turns one as
    *  another computer would, telling every node. */
   readonly experiments: Record<string, boolean> = {}
@@ -133,6 +182,11 @@ export class FakeBackend {
   private down = false
   /** How long everything relayed between a machine and its web clients is held, ms. */
   latencyMs = 0
+  /** How long what each machine sends up to the devices' lanes is held, ms, by machine id: a machine slow to answer
+   *  (Diego's, 10-30), not a slow relay. Its handshakes and replies come late alike; what goes down to it does not. */
+  readonly slowUp = new Map<string, number>()
+  /** What `slowUp` holds, cleared at close so nothing it held fires after the backend is gone. */
+  private readonly heldUp = new Set<NodeJS.Timeout>()
   /** What each web client sent towards its machine, as sent (sealed), by connection id. */
   readonly webSent = new Map<string, Frame[]>()
   /** What reached each web client from its machine, as relayed (sealed), by connection id. */
@@ -148,32 +202,65 @@ export class FakeBackend {
   /** Machines shared across accounts, by machine id, and who added one shared with their domain. */
   readonly shares = new Map<string, FakeShare>()
   readonly shareAdds = new Set<string>()
+  /** Each computer's `GET /api/machines`, by machine id. */
+  readonly machineReads = new Map<string, number>()
+  /** The `machines_status` lists each computer's device sockets were sent, by machine id. */
+  readonly listsSent = new Map<string, number>()
+  /** Each computer's sockets that asked to be send-only (`lane=send`), whether this backend reads it or not. */
+  readonly sendLaneAsks = new Map<string, number>()
+  /** Computers cut off: their sockets refused until `letBack`. */
+  private readonly cut = new Set<string>()
+  /** Computers let back, online again as their node connects. */
+  private readonly returning = new Set<string>()
 
-  private constructor(private readonly server: Server, readonly port: number) {}
+  private constructor(private readonly server: Server, readonly port: number, readonly old: boolean) {}
 
-  static async start(): Promise<FakeBackend> {
+  static async start(options: FakeBackendOptions = {}): Promise<FakeBackend> {
     const server = createServer()
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('the fake backend has no port')
-    const backend = new FakeBackend(server, address.port)
+    const backend = new FakeBackend(server, address.port, options.oldBackend === true)
     server.on('request', (req, res) => {
       backend.seen.push(`${req.method} ${req.url}`)
+      // A renewal carries its refresh token in its body, not a token to sign in with.
+      if (req.method === 'POST' && req.url?.split('?')[0] === '/api/auth/refresh') {
+        let raw = ''
+        req.on('data', chunk => { raw += chunk })
+        req.on('end', () => {
+          res.setHeader('content-type', 'application/json')
+          if (backend.down) { res.statusCode = 503; res.end(json({ success: false, error: { code: 'AUTH_SERVICE_UNAVAILABLE' } })); return }
+          let body: { refreshToken?: unknown }
+          try { body = JSON.parse(raw || '{}') as { refreshToken?: unknown } } catch { res.statusCode = 400; res.end(json({ success: false, error: { code: 'BAD_JSON' } })); return }
+          const asked = String(body.refreshToken ?? '')
+          const renewed = backend.renewals.get(asked)
+          backend.renewals.delete(asked)
+          if (!renewed) { res.statusCode = 401; res.end(json({ success: false, error: { code: 'REFRESH_TOKEN_INVALID' } })); return }
+          res.end(json({ success: true, data: renewed }))
+        })
+        return
+      }
       const machine = backend.byToken(req)
       res.setHeader('content-type', 'application/json')
       if (backend.down) { res.statusCode = 503; res.end(json({ success: false, error: { code: 'UNAVAILABLE' } })); return }
       if (!machine) { res.statusCode = 401; res.end(json({ success: false, error: { code: 'UNAUTHORIZED' } })); return }
-      if (backend.superTabs && req.url?.startsWith('/api/super-tabs')) {
-        const handler = backend.superTabs
+      if (backend.echo?.test(req.url?.split('?')[0] ?? '')) {
         let raw = ''
-        req.on('data', chunk => { raw += chunk })
+        req.on('data', chunk => { raw += String(chunk) })
+        req.on('end', () => res.end(json({ success: true, data: { method: req.method, url: req.url, type: req.headers['content-type'] ?? null, ...(raw ? { body: raw } : {}) } })))
+        return
+      }
+      if (backend.speech !== null && req.method === 'POST' && req.url?.split('?')[0] === '/api/voice/stt') {
+        const transcript = backend.speech
+        req.resume()
         req.on('end', () => {
-          void Promise.resolve().then(() => handler(req.method!, req.url!, JSON.parse(raw || '{}'), machine)).then(result => {
-            res.statusCode = result.status ?? 200
-            res.end(json({ success: !result.error, data: result.data, error: result.error }))
-          }, error => { res.statusCode = 500; res.end(json({ success: false, error: { code: 'FIXTURE', message: String(error) } })) })
+          const lang = new URL(req.url!, backend.httpUrl).searchParams.get('lang')
+          res.end(json({ success: true, data: { transcript, lang } }))
         })
         return
+      }
+      if (backend.me && req.method === 'GET' && req.url?.split('?')[0] === '/api/auth/me') {
+        res.end(json({ success: true, data: { user: backend.me } })); return
       }
       const usage = backend.productUsage
       if (usage && req.url === '/api/product-usage/settings' && req.method === 'GET') {
@@ -181,6 +268,13 @@ export class FakeBackend {
       }
       if (usage && req.method === 'POST' && ['/api/product-usage/settings', '/api/product-usage/report'].includes(req.url ?? '')) {
         if (usage.stallReports && req.url === '/api/product-usage/report') { req.resume(); return }
+        if (usage.busySeconds !== undefined && req.url === '/api/product-usage/report') {
+          req.resume()
+          res.statusCode = 429
+          res.setHeader('retry-after', String(usage.busySeconds))
+          res.end(json({ success: false, error: { code: 'USAGE_WRITE_CONFLICT', message: 'Usage measurement busy' } }))
+          return
+        }
         let body = ''
         req.on('data', chunk => { body += String(chunk) })
         req.on('end', () => {
@@ -198,6 +292,7 @@ export class FakeBackend {
         return
       }
       if (req.method === 'GET' && req.url?.split('?')[0] === '/api/machines') {
+        backend.machineReads.set(machine.machineId, (backend.machineReads.get(machine.machineId) ?? 0) + 1)
         res.end(json({ success: true, data: { machines: backend.rows(accountOf(machine)), sharedMachines: backend.sharedRows(machine) } }))
         return
       }
@@ -220,12 +315,39 @@ export class FakeBackend {
         })
         return
       }
+      if (backend.desk && req.method === 'GET' && req.url?.split('?')[0] === '/api/desk') {
+        res.end(json({ success: true, data: backend.desk }))
+        return
+      }
+      if (backend.desk && req.method === 'POST' && req.url?.split('?')[0] === '/api/desk/ops') {
+        let raw = ''
+        req.on('data', (chunk) => { raw += chunk })
+        req.on('end', () => {
+          let ops: unknown
+          try { ops = (JSON.parse(raw || '{}') as { ops?: unknown }).ops } catch { ops = null }
+          const desk = backend.desk
+          if (!desk || !Array.isArray(ops) || !ops.every(isPaneAdd)) { res.statusCode = 400; res.end(json({ success: false, error: { code: 'VALIDATION_ERROR' } })); return }
+          let changed = false
+          for (const op of ops) changed = backend.addPane(desk, op) || changed
+          if (changed) desk.revision++
+          res.end(json({ success: true, data: desk }))
+        })
+        return
+      }
       if (req.url?.split('?')[0] === '/api/route/jev' && req.method === 'POST') {
         let raw = ''
         req.on('data', (chunk) => { raw += chunk })
         req.on('end', () => {
           if (!backend.jev) { res.statusCode = 503; res.end(json({ success: false, error: { code: 'JEV_BUSY', message: 'Fixture Jev is off.' } })); return }
-          res.end(json({ success: true, data: { answers: backend.jev(JSON.parse(raw || '{}')) } }))
+          const body = JSON.parse(raw || '{}') as Record<string, any>
+          // As the real route validates it (backend routes/jevRoute.ts): `state` is a record of strings, four keys
+          // at most. A fixture that took anything let a state of numbers and objects through for two days, while
+          // the real route answered every one of them with a 400 (2026-10-21).
+          const state = body.state
+          const valid = !!state && typeof state === 'object' && !Array.isArray(state) && Object.keys(state).length <= 4
+            && Object.values(state).every((value) => typeof value === 'string')
+          if (!valid) { res.statusCode = 400; res.end(json({ success: false, error: { code: 'VALIDATION_ERROR', message: 'Invalid input: state is a record of at most four strings' } })); return }
+          res.end(json({ success: true, data: { answers: backend.jev(body) } }))
         })
         return
       }
@@ -267,7 +389,7 @@ export class FakeBackend {
    *  which lags the machine itself: a node that just went away is still `running` here until this says. */
   setOnline(machineId: string, online: boolean): void {
     this.online.set(machineId, online)
-    for (const device of this.devices) this.sendDevice(device, { type: 'machines_status', payload: { statuses: this.statuses() } })
+    for (const device of this.devices) this.sendStatuses(device)
   }
 
   /** Whether this machine's daemon is connected as its node right now. */
@@ -278,6 +400,34 @@ export class FakeBackend {
   /** How many device sockets are open: a daemon's lane to the other machines. */
   devicesOpen(): number {
     return [...this.devices].filter((device) => device.ws.readyState === WebSocket.OPEN).length
+  }
+
+  /** The device sockets a computer holds open, send-only or full. */
+  lanes(machineId: string): Array<{ sendOnly: boolean }> {
+    return [...this.devices].filter((device) => device.by.machineId === machineId && device.ws.readyState === WebSocket.OPEN)
+      .map(({ sendOnly }) => ({ sendOnly }))
+  }
+
+  /** Whether a computer has a dial now, as the real backend reads it: one of its open full sockets says more than 0. */
+  dial(machineId: string): boolean {
+    return !this.old && [...this.devices].some((device) => device.by.machineId === machineId && !device.sendOnly
+      && device.ws.readyState === WebSocket.OPEN && (device.dials ?? 0) > 0)
+  }
+
+  /** A computer gone, as the backend sees it: its sockets dropped and refused, and offline on the lists. */
+  cutOff(machineId: string): void {
+    this.cut.add(machineId)
+    this.returning.delete(machineId)
+    this.nodes.get(machineId)?.terminate()
+    for (const device of this.devices) if (device.by.machineId === machineId) device.ws.terminate()
+    for (const client of this.webClients) if (client.by.machineId === machineId) client.ws.terminate()
+    this.setOnline(machineId, false)
+  }
+
+  /** A computer cut off may connect again: online once its node is back, as its presence says. */
+  letBack(machineId: string): void {
+    this.cut.delete(machineId)
+    this.returning.add(machineId)
   }
 
   /** A phone or a browser of this account: the token it opens the web socket with. */
@@ -422,6 +572,8 @@ export class FakeBackend {
   }
 
   async close(): Promise<void> {
+    for (const held of this.heldUp) clearTimeout(held)
+    this.heldUp.clear()
     for (const client of this.wss.clients) client.terminate()
     await new Promise<void>((done) => this.wss.close(() => done()))
     await new Promise<void>((done) => this.server.close(() => done()))
@@ -431,6 +583,7 @@ export class FakeBackend {
     return [...this.machines.values()].filter((m) => accountOf(m) === account).map((m) => ({
       machineId: m.machineId, computerId: m.computerId, name: m.name, hostname: m.name,
       status: this.online.get(m.machineId) ? 'running' : 'offline', authMode: 'remote',
+      ...(this.old ? {} : { dial: this.dial(m.machineId) }),
     }))
   }
 
@@ -533,8 +686,17 @@ export class FakeBackend {
     return false
   }
 
-  private statuses(): Array<{ machineId: string; online: boolean }> {
-    return [...this.machines.keys()].map((machineId) => ({ machineId, online: this.online.get(machineId) === true }))
+  private statuses(): Array<{ machineId: string; online: boolean; dial?: boolean }> {
+    return [...this.machines.keys()].map((machineId) => ({
+      machineId, online: this.online.get(machineId) === true, ...(this.old ? {} : { dial: this.dial(machineId) }),
+    }))
+  }
+
+  /** The account's machines to one device socket, as a full list, counted for its computer. */
+  private sendStatuses(device: Device): void {
+    if (device.ws.readyState !== WebSocket.OPEN) return
+    this.listsSent.set(device.by.machineId, (this.listsSent.get(device.by.machineId) ?? 0) + 1)
+    this.sendDevice(device, { type: 'machines_status', payload: { full: true, statuses: this.statuses() } })
   }
 
   private byToken(req: IncomingMessage): FakeMachine | undefined {
@@ -557,6 +719,7 @@ export class FakeBackend {
     }
     if (this.down) { refuse(503, 'Service Unavailable'); return }
     if (!machine) { refuse(401, 'Unauthorized'); return }
+    if (this.cut.has(machine.machineId)) { refuse(503, 'Service Unavailable'); return }
     if (url.pathname === '/api/web-ws') {
       this.wss.handleUpgrade(req, socket, head, (ws) => this.attachWeb(ws, machine))
       return
@@ -569,7 +732,11 @@ export class FakeBackend {
       return
     }
     if (url.pathname === '/api/device-ws') {
-      this.wss.handleUpgrade(req, socket, head, (ws) => this.attachDevice(ws))
+      // Only the exact value: anything else is the ordinary socket, as on the real one.
+      const asked = url.searchParams.get('lane') === 'send'
+      if (asked) this.sendLaneAsks.set(machine.machineId, (this.sendLaneAsks.get(machine.machineId) ?? 0) + 1)
+      const sendOnly = !this.old && asked
+      this.wss.handleUpgrade(req, socket, head, (ws) => this.attachDevice(ws, machine, sendOnly))
       return
     }
     refuse(404, 'Not Found')
@@ -580,6 +747,7 @@ export class FakeBackend {
   private attachNode(machine: FakeMachine, ws: WebSocket): void {
     this.nodes.get(machine.machineId)?.terminate()
     this.nodes.set(machine.machineId, ws)
+    if (this.returning.delete(machine.machineId)) this.setOnline(machine.machineId, true)
     // What the real backend says first: the machine's name, and how many commanders are watching it.
     this.sendNode(machine.machineId, '', { type: 'machine_meta', payload: { name: machine.name } })
     this.sendClients(machine.machineId)
@@ -604,15 +772,16 @@ export class FakeBackend {
     const tagged = { ...envelope.frame, machineId }
     if (envelope.targetConnId) {
       const owner = this.connOwners.get(envelope.targetConnId)
-      if (owner?.machineId === machineId) this.sendDevice(owner.device, tagged)
+      if (owner?.machineId === machineId) this.upToDevice(owner.device, machineId, tagged)
       const web = [...this.webClients].find((client) => client.connId === envelope.targetConnId && client.machineId === machineId)
       if (web) this.toWeb(web, envelope.frame)
       if (!owner && !web) this.targeted.set(envelope.targetConnId, [...(this.targeted.get(envelope.targetConnId) ?? []), envelope.frame])
       return
     }
-    if (envelope.commanderEligible) for (const device of this.devices) this.sendDevice(device, tagged)
-    // The real hub: web clients get every broadcast that is not device-only.
-    if (envelope.webEligible !== false) this.toWebClients(machineId, envelope.frame)
+    // A send-only lane hears only what is addressed to it (backend hub.ts).
+    if (envelope.commanderEligible) for (const device of this.devices) if (!device.sendOnly) this.upToDevice(device, machineId, tagged)
+    // The real hub: web clients get every broadcast that is not device-only, but a background relay none (lib/hub.ts).
+    if (envelope.webEligible !== false) for (const client of this.webClients) if (client.machineId === machineId && !client.isolated) this.toWeb(client, envelope.frame)
   }
 
   /** The real hub strips only the hop header; the terminal body stays sealed.
@@ -624,6 +793,14 @@ export class FakeBackend {
     if (client) this.relay(() => {
       if (client.ws.readyState === WebSocket.OPEN) client.ws.send(hop.clientFrame)
     })
+  }
+
+  /** One `pane.add`, as the real desk applies it: whether it changed the desk. */
+  private addPane(desk: { tabs: FakeDeskTab[] }, op: PaneAdd): boolean {
+    const panes = desk.tabs.find((tab) => tab.id === op.tabId)?.panes
+    if (!panes || panes.length >= DESK_MAX_PANES || panes.some((pane) => pane.machineId === op.machineId && pane.agentId === op.agentId)) return false
+    panes.push({ machineId: op.machineId, agentId: op.agentId })
+    return true
   }
 
   /** The account's experiments as `GET /api/experimental-settings` answers them. */
@@ -639,6 +816,13 @@ export class FakeBackend {
     for (const machineId of this.nodes.keys()) this.sendNode(machineId, '', { type: 'desk_changed', payload: { revision: 0 } })
   }
 
+  /** Renames one of the account's machines, as the Machines list on any computer does: every node hears `machines_changed`. */
+  renameMachine(machineId: string, name: string): void {
+    const machine = this.machines.get(machineId)
+    if (machine) machine.name = name
+    for (const node of this.nodes.keys()) this.sendNode(node, '', { type: 'machines_changed', payload: { reason: 'renamed' } })
+  }
+
   private sendNode(machineId: string, connId: string, frame: Frame): boolean {
     const ws = this.nodes.get(machineId)
     if (ws?.readyState !== WebSocket.OPEN) return false
@@ -647,7 +831,7 @@ export class FakeBackend {
   }
 
   private sendClients(machineId: string): void {
-    const commanders = [...this.devices].filter((device) => device.ws.readyState === WebSocket.OPEN).length
+    const commanders = [...this.devices].filter((device) => !device.sendOnly && device.ws.readyState === WebSocket.OPEN).length
     this.sendNode(machineId, '', {
       type: '__clients',
       payload: { commander: commanders, commanderActive: commanders, commanderJoinGeneration: this.generation },
@@ -684,6 +868,7 @@ export class FakeBackend {
         return
       }
       client.machineId = machineId
+      client.isolated = frame.payload?.relayIsolation === true
       client.ws.send(json({ type: 'connected', payload: { machineId, p2p: null } }))
       client.ws.send(json({ type: 'node_status', payload: { online: this.nodeUp(machineId) } }))
       return
@@ -718,8 +903,8 @@ export class FakeBackend {
 
   // ── devices ──────────────────────────────────────────────────────────────────────────────────
 
-  private attachDevice(ws: WebSocket): void {
-    const device: Device = { ws, selected: '', conns: new Map() }
+  private attachDevice(ws: WebSocket, by: FakeMachine, sendOnly: boolean): void {
+    const device: Device = { ws, selected: '', conns: new Map(), by, sendOnly, dials: null }
     for (const machineId of this.machines.keys()) {
       const connId = `device:${randomUUID()}`
       device.conns.set(machineId, connId)
@@ -728,6 +913,8 @@ export class FakeBackend {
     this.devices.add(device)
     this.generation++
     for (const machineId of this.machines.keys()) this.sendClients(machineId)
+    // The real one's connect-time list: a send-only lane asks for none.
+    this.sendStatuses(device)
     ws.on('message', (raw, binary) => { if (!binary) this.fromDevice(device, raw) })
     ws.on('close', () => {
       this.devices.delete(device)
@@ -744,9 +931,14 @@ export class FakeBackend {
     let frame: Frame
     try { frame = JSON.parse(raw.toString()) as Frame } catch { return }
     const type = frame.type ?? ''
-    if (type === 'device_hello' || type === 'ping') return
+    if (type === 'device_hello') {
+      // Only a CLI's full socket says its computer's dials; a send-only lane's hello gives it none.
+      if (!this.old && !device.sendOnly && frame.payload?.chip === 'harness-cli') device.dials = helloDials(frame.payload.dials)
+      return
+    }
+    if (type === 'ping') return
     if (type === 'machines_watch') {
-      this.sendDevice(device, { type: 'machines_status', payload: { statuses: this.statuses() } })
+      this.sendStatuses(device)
       return
     }
     if (type === 'machine_select') {
@@ -766,6 +958,14 @@ export class FakeBackend {
     const connId = device.conns.get(machineId)
     this.deviceSent.push(frame)
     if (connId) this.sendNode(machineId, connId, frame)
+  }
+
+  /** What a machine sends up to a device, later by `slowUp` if the machine is slow: equal delays fire in order. */
+  private upToDevice(device: Device, machineId: string, frame: Frame): void {
+    const late = this.slowUp.get(machineId) ?? 0
+    if (late <= 0) { this.sendDevice(device, frame); return }
+    const held = setTimeout(() => { this.heldUp.delete(held); this.sendDevice(device, frame) }, late)
+    this.heldUp.add(held)
   }
 
   private sendDevice(device: Device, frame: Frame): void {

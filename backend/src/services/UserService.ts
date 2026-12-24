@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto'
 import { prisma } from '../lib/prisma.js'
 import { ADMIN_EMAILS } from '../config/env.js'
 import { hashPassword } from '../lib/password.js'
+import { signInsChanged } from '../lib/harnessAuthCache.js'
 import { ConflictError, NotFoundError } from '../errors/index.js'
 import type { AutonomousEnvironment } from '../lib/autonomousEnvironment.js'
 import type { SignInAttribution } from '../lib/signInAttribution.js'
@@ -56,6 +57,7 @@ async function mergeProdProvisionalUser(provisional: User, user: User): Promise<
     }),
     prisma.user.delete({ where: { id: provisional.id } }),
   ])
+  await signInsChanged(provisional.id)
 }
 
 export const userService = {
@@ -75,8 +77,12 @@ export const userService = {
    * Mirror an authenticated SSO profile. Email is the account identity; the selected environment
    * decides which SSO subject field is refreshed. Production additionally claims a device-created
    * provisional row whose externalId already equals the authenticated subject.
+   *
+   * `looked`: what the caller's own lookup just found for this profile — the row by email, else (production) the
+   * provisional row by subject, else null — so a sign-in reads its user once (DB optimization roadmap, Phase 2
+   * item 7). Read in this same request, never kept: another server may change the account at any moment.
    */
-  async upsertFromSso(input: SsoUserInput): Promise<User> {
+  async upsertFromSso(input: SsoUserInput, looked?: { existing: User | null }): Promise<User> {
     const externalId = input.externalId.trim()
     const em = normalizeUserEmail(input.email)
     if (!externalId || !em) throw new Error('SSO profile is missing its subject or email')
@@ -84,9 +90,9 @@ export const userService = {
       ? { signUpAttribution: { ...input.signUpAttribution, recordedAt: new Date() } }
       : {}
     const wantAdmin = input.roles?.includes('admin') || ADMIN_EMAILS.has(em)
-    let existing = await prisma.user.findUnique({ where: { email: em } })
+    let existing = looked ? looked.existing : await prisma.user.findUnique({ where: { email: em } })
 
-    if (!existing && input.autonomousEnv === 'prod') {
+    if (!looked && !existing && input.autonomousEnv === 'prod') {
       const byExternal = await prisma.user.findUnique({ where: { externalId } })
       if (byExternal && isProvisionalUserEmail(byExternal.email)) existing = byExternal
     }
@@ -104,7 +110,9 @@ export const userService = {
       const data = {
         ...(claimsProvisional ? signUpAttribution : {}),
         ...(existing.email !== em ? { email: em } : {}),
-        ...(input.name && existing.name !== input.name ? { name: input.name } : {}),
+        // The name is taken from SSO once, while the account has none: later sign-ins never change it, so a name set
+        // in Harness (or by an admin) stays (Ken, 2026-11-04).
+        ...(input.name && !existing.name ? { name: input.name } : {}),
         ...(existing.role !== role ? { role } : {}),
         // A new production subject on this row makes its stored Google subject (lib/googleSubject.ts)
         // somebody else's answer: forget it, so the account is unchecked until a live read of THIS
@@ -119,10 +127,13 @@ export const userService = {
       // SSO profile auth runs on every control-plane request. Avoid turning that validation into a
       // write-per-request DB hot path when the mirrored user record is already current.
       if (Object.keys(data).length === 0) return existing
-      return prisma.user.update({
+      const updated = await prisma.user.update({
         where: { id: existing.id },
         data,
       })
+      // Its email or role may have changed: a Harness sign-in each pod remembers answers them (lib/harnessAuthCache.ts).
+      await signInsChanged(existing.id)
+      return updated
     }
 
     const data = {
@@ -252,8 +263,9 @@ export const userService = {
   },
 
   async update(id: string, input: { name?: string; password?: string; role?: string; autonomousEnv?: AutonomousEnvironment }): Promise<User> {
-    if (!(await prisma.user.findUnique({ where: { id } }))) throw new NotFoundError('User')
-    return prisma.user.update({
+    const before = await prisma.user.findUnique({ where: { id } })
+    if (!before) throw new NotFoundError('User')
+    const updated = await prisma.user.update({
       where: { id },
       data: {
         ...(input.name !== undefined ? { name: input.name } : {}),
@@ -262,10 +274,13 @@ export const userService = {
         ...(input.password ? { passwordHash: hashPassword(input.password) } : {}),
       },
     })
+    await signInsChanged(id)
+    return updated
   },
 
   async remove(id: string): Promise<void> {
     if (!(await prisma.user.findUnique({ where: { id } }))) throw new NotFoundError('User')
     await prisma.user.delete({ where: { id } })
+    await signInsChanged(id)
   },
 }

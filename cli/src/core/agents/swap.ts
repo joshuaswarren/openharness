@@ -5,35 +5,48 @@
  *
  * Moved verbatim out of `runForeground` (the core boundary, step 11: docs/design/2026-10-03-harnessd.md).
  */
-import { homedir } from 'node:os'
 import { checkPidRuntime, terminateDeletedAgent } from '../../lib/deleteAgentFallback.js'
-import { buildEngineLaunchArgv } from '../../lib/engineLaunch.js'
-import type { RegisteredSession } from '../../lib/registry.js'
-import { AgentRestartCoordinator, type RestartAgentDeps } from '../../lib/restartAgent.js'
+import { engineDescendants, treeSurvivors } from '../../lib/processTree.js'
+import { buildEngineCommandArgv, buildEngineLaunchArgv, engineLaunchEnv } from '../../lib/engineLaunch.js'
+import { engineBin } from '../../lib/engineBin.js'
+import type { ClearBackgroundJob } from '../../engines/facets/backgroundJob.js'
+import { windowsLaunchRefusal } from '../../lib/windows/launch.js'
+import { isWindowsHeldPane, windowsPaneLaunch } from '../../lib/windows/engineStart.js'
+import { mergedLaunchEnv } from './launchEnv.js'
+import type { ProcessIdentity, RegisteredSession } from '../../lib/registry.js'
+import { AgentRestartCoordinator, type RelaunchArgvOptions, type RestartAgentDeps } from '../../lib/restartAgent.js'
 import { processRows } from '../../lib/terminalAgentDiscovery.js'
-import type { TmuxRuntimeRef } from '../../lib/terminalTypes.js'
-import { bypassPermissionActive, resolvePaneEngineProcess } from '../../lib/tmux.js'
+import type { RestartTarget } from '../../lib/terminalBackend.js'
+import { ENGINE_SETTLE_MS, resolvePaneEngineProcess } from '../../lib/paneEngineProcess.js'
+import { bypassPermissionActive } from '../../lib/processTable.js'
 import { sameProcessIdentity } from '../../lib/terminalRuntime.js'
-import type { TmuxBackend } from '../../lib/tmuxBackend.js'
+import { signalAgentProcess } from '../../lib/processSignals.js'
 import type { StopAgentServiceDeps } from '../../lib/stopAgentService.js'
 import { paneReadIdentity } from '../transcripts/readIdentity.js'
+import { transcriptSize, type RelaunchMarks } from '../transcripts/relaunch.js'
+import { isOtherEngine, keepsStore } from '../../engines/otherEngines.js'
+import { accountHome } from '../../lib/accountHome.js'
+import { keptArgs, type RestartAnswer } from '../../engines/worker/restartProtocol.js'
+import type { LaunchOverrides } from '../../lib/launchOverrides.js'
+import type { RunningLaunch } from './launch.js'
 
 export interface PaneSwapDeps {
   restartJobs?: AgentRestartCoordinator
   byAgent: (agentId: string) => RegisteredSession | undefined
-  /** The tmux backend; a swap only ever runs where there is one. */
-  tmuxBackend: TmuxBackend | null
-  prepareSessionResume: (session: RegisteredSession) => void
+  prepareSessionResume: (session: RegisteredSession, current: () => boolean) => Promise<unknown>
   /** Keeps a conversation a swap had to leave for a new one as a stopped harness (lib/keepAbandonedConversation.ts). */
   keepAbandonedConversation: (left: RegisteredSession) => void
   /** Release the conversation on its engine's server before replacing the terminal client. */
   stopNative: StopAgentServiceDeps['stopNative']
+  /** Stops a Claude Code background job holding the session before it is resumed, in its worker (core/engines/backgroundJobs.ts). */
+  stopBackgroundJob?: ClearBackgroundJob
+  /** Where a new engine's writing begins in its conversation, for the attach that follows (core/transcripts/relaunch.ts). */
+  relaunchMarks?: Pick<RelaunchMarks, 'note'>
+  /** What the conversation runs now, read from its own file once its old engine has stopped (core/agents/launch.ts). */
+  askRunning: (session: RegisteredSession, launch: RunningLaunch) => Promise<RestartAnswer | null>
 }
 
-/** How long a relaunched engine must stay running before a restart counts it as come up (`waitForProcess`). */
-export const SWAP_SETTLE_MS = 500
-
-export function createPaneSwap({ byAgent, tmuxBackend, prepareSessionResume, keepAbandonedConversation, stopNative, restartJobs = new AgentRestartCoordinator() }: PaneSwapDeps) {
+export function createPaneSwap({ byAgent, prepareSessionResume, keepAbandonedConversation, stopNative, stopBackgroundJob, relaunchMarks, askRunning, restartJobs = new AgentRestartCoordinator() }: PaneSwapDeps) {
   /**
    * The dependencies a pane-process swap needs, for both callers that do one.
    *
@@ -51,51 +64,114 @@ export function createPaneSwap({ byAgent, tmuxBackend, prepareSessionResume, kee
 
   const paneSwapDeps = (
     session: RegisteredSession,
-    runtime: TmuxRuntimeRef,
-    launch: { native?: import('../../engines/nativeLaunch.js').NativeLaunch; env?: Record<string, string>; extraArgs?: readonly string[]; clearEnv?: readonly string[] } = {},
+    /** The row's own pane and the backend it is on (`restartTargetOf`): a swap runs where the row is. */
+    { backend, runtime }: RestartTarget,
+    launch: { native?: import('../../engines/nativeLaunch.js').NativeLaunch; env?: Record<string, string>; extraArgs?: readonly string[]; ownerArgs?: readonly string[]; clearEnv?: readonly string[]
+      /** Names the respawn takes out of what the pane was created with, on a backend with no `clearEnv()` of its own
+       *  (the pty host): a retarget home's grid variables. */
+      clearPaneEnv?: readonly string[] } & Pick<LaunchOverrides, 'gridLaunchRecord'> = {},
     /** The mode this swap may actually ask for — the row's own, unless the engine on disk has since
      *  stopped taking its flag and the caller dropped it (`dropPermissionFlagIfUnsupported`). */
     permissionMode: string | null = session.permissionMode ?? null,
     current?: () => boolean,
+    /** A swap into another home of the engine, its record already written. */
+    into?: {
+      /** The process to stop: the record before the stop leaves none on the row. */
+      process: ProcessIdentity | null
+      /** The row as it is in the home this launch goes to: its history is prepared and its size marks the new engine. */
+      row: RegisteredSession
+      /** Told once, right before anything of the old engine ends (its server's hold on the conversation included). */
+      stopping: () => void
+      /** Told of each signal that went out to the old engine: it can leave at any moment from then on. */
+      signalled: () => void
+      /** Its background commands may end: what the old engine started ends with it, as at a Close. An engine that is killed,
+       *  or that leaves them, would otherwise have them run on beside the new one. */
+      endTree?: boolean
+    },
   ): RestartAgentDeps => {
     const target = { ...session, processIdentity: session.processIdentity && { ...session.processIdentity } }
+    const stopped = into ? { ...target, processIdentity: into.process && { ...into.process } } : target
+    const reopened = into?.row ?? session
+    const heldToken = launch.native?.token
+    /** What the conversation ran when its engine stopped, in place of the launch's own model and effort words (#6038). */
+    let kept: RestartAnswer | null = null
+    const extraArgs = () => keptArgs(session.engine, launch.extraArgs ?? [], kept)
     const identity = paneReadIdentity(target)
     const ownsOriginal = () => current?.() !== false && sameRestartTarget(target)
       && paneReadIdentity(byAgent(target.agentId)) === identity
+    const relaunchOptions = (opts: RelaunchArgvOptions) => ({
+      ...opts,
+      // A fresh start of an engine whose sessions Harness names reopens the agent's own (engineLaunch.ts `agentId`).
+      agentId: session.agentId,
+      ...(launch.native ? { native: launch.native } : {}),
+      // The mode picked at create outranks what the live argv said: `bypassPermission` is a yes/no, and
+      // Plan or Accept edits would come back as Ask without it.
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(session.cwd ? { cwd: session.cwd } : {}),
+      ...(extraArgs().length ? { extraArgs: extraArgs() } : {}),
+      // The owner's own words, which the argv builder puts last (engineLaunch.ts `ownerArgs`).
+      ...(launch.ownerArgs?.length ? { ownerArgs: launch.ownerArgs } : {}),
+      // A pane swap onto a grid has to clear the same vendor credentials a fresh create does, for the
+      // same reason and against the same failure: an engine re-exec'd with the grid's variables still
+      // sees whatever else the pane inherited, and picks its provider from all of it. This was the
+      // gap — a create cleared them, then moving that agent onto a grid from the pane header put them
+      // straight back, so the engine came up on Anthropic with a grid selected above it.
+      //
+      // Named by the caller (`buildLaunchOverrides` derives it from what the grid launch provides), so
+      // a swap that sets no grid — back to the engine's own login, or a Codex profile's CODEX_HOME —
+      // clears nothing. There the user's own variables are the point.
+      ...(launch.clearEnv?.length ? { clearEnv: launch.clearEnv } : {}),
+      ...(launch.env?.HARNESS_DSH ? { harnessNode: true } : {}),
+    })
     return {
       ...(current ? { isCurrent: current } : {}),
-      prepareResume: () => prepareSessionResume(session),
-      // The row as the swap found it: the conversation a fallback to a fresh start leaves behind.
+      // The history is replaced only while the swap holds, as `restartAgent` judges it (`isCurrent`).
+      // Then what it runs is read from that file, which no engine writes now: the relaunch passes it, whatever its account
+      // saves (#6038). A read that fails or passes its wait passes nothing, and the restart goes on.
+      prepareResume: async () => {
+        await prepareSessionResume(reopened, () => current?.() !== false)
+        kept = await askRunning(reopened, launch)
+      },
+      // The conversation the swap meant to reopen: the one a fallback to a fresh start leaves behind.
       keepAbandoned: () => keepAbandonedConversation(session),
-      respawnRefusal: () => tmuxBackend!.respawnRefusal(launch.env ? { env: launch.env } : {}),
+      // Only a backend that can refuse is asked (tmux, too old for `-e`); the pty host takes any environment.
+      ...(backend.respawnRefusal ? { respawnRefusal: () => backend.respawnRefusal!(launch.env ? { env: launch.env } : {}) } : {}),
       holdOpen: async () => {
-        const result = await tmuxBackend!.holdOpen(runtime, current)
+        const result = await backend.holdOpen(runtime, current)
         return result.state === 'succeeded'
           ? { ok: true }
           : { ok: false, reason: 'reason' in result ? result.reason : 'could not re-arm remain-on-exit' }
       },
       terminate: async (checkAfterMs) => {
         if (!ownsOriginal()) return 'not-ours'
-        // Restart used to kill only Codex's terminal client. Its shared app-server kept the writer
-        // lock after a failed turn, so the replacement stayed alive on "open in another app" and
-        // was reported resumed (2026-10-19). Use Stop Harness's conversation cleanup before any
-        // signal, for restart and retarget alike. A refusal leaves the original client running.
-        await stopNative(target, ownsOriginal)
+        into?.stopping()
+        // A failed native turn can leave the shared app-server holding its writer lock.
+        // Release that conversation before stopping its terminal client.
+        await stopNative(stopped, ownsOriginal)
         if (!ownsOriginal()) return 'not-ours'
-        return terminateDeletedAgent(target, {
+        return terminateDeletedAgent(stopped, {
           checkRuntime: checkPidRuntime,
-          kill: (pid, signal) => process.kill(pid, signal),
+          kill: (pid, signal) => { signalAgentProcess(pid, signal); into?.signalled() },
           sleep: (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.() }),
           log: (message) => console.log(message),
           current: ownsOriginal,
+          ...(into?.endTree ? { descendants: () => engineDescendants(stopped.processIdentity!), survivors: treeSurvivors } : {}),
         }, checkAfterMs)
       },
       respawn: async (argv) => {
-        const result = await tmuxBackend!.respawn(runtime, {
+        // Windows: the variables the argv's `/usr/bin/env` prefix carries elsewhere, last (engineLaunchEnv).
+        const env = mergedLaunchEnv(launch.env, engineLaunchEnv(session.engine, launch.native))
+        const result = await backend.respawn(runtime, {
           command: argv,
           ...(current ? { current } : {}),
-          cwd: homedir(),
-          ...(launch.env ? { env: launch.env } : {}),
+          cwd: accountHome(),
+          // Windows: the workspace to start in, what this launch alone must not inherit from the host (its own
+          // `clearEnv`, a grid's keys: none for a swap that sets no grid), and the shell the pane becomes after the
+          // engine (lib/windows/engineStart.ts). Never merged with `clearPaneEnv`, which only takes names out of
+          // what the pane was created with, as tmux's `set-environment -u` does.
+          ...windowsPaneLaunch(session.engine, { ...relaunchOptions({ bypassPermission: false }), held: isWindowsHeldPane(argv) }),
+          ...(env ? { env } : {}),
+          ...(launch.clearPaneEnv?.length ? { clearEnv: launch.clearPaneEnv } : {}),
         })
         return result.state === 'succeeded'
           ? { ok: true }
@@ -110,40 +186,47 @@ export function createPaneSwap({ byAgent, tmuxBackend, prepareSessionResume, kee
         while (waited < SWAP_DISCOVERY_BUDGET_MS) {
           await new Promise((resolve) => setTimeout(resolve, delayMs))
           waited += delayMs
-          const found = await resolvePaneEngineProcess(runtime.paneId, session.engine)
+          const found = await resolvePaneEngineProcess(backend, runtime, session.engine)
           if (found) {
             // Up means still up a moment later: a launch the engine refuses (`codex resume` after an update
             // dropped it) runs for an instant, and seen then, the restart said "resumed" and never fell back
             // to a fresh start (e2e/updates.e2e.ts on Linux, whose faster start put it in the first look).
-            await new Promise((resolve) => setTimeout(resolve, SWAP_SETTLE_MS))
-            waited += SWAP_SETTLE_MS
-            const still = await resolvePaneEngineProcess(runtime.paneId, session.engine)
-            if (sameProcessIdentity(still, found)) return found
+            await new Promise((resolve) => setTimeout(resolve, ENGINE_SETTLE_MS))
+            waited += ENGINE_SETTLE_MS
+            const still = await resolvePaneEngineProcess(backend, runtime, session.engine)
+            // The later look: a Node engine started as `node` (Claude Code installed with npm) renames itself
+            // (process.title) while settling, which on Linux changes its `comm`, the row's executable, and the
+            // publication's refresh compares the executable.
+            if (sameProcessIdentity(still, found)) return still
           }
           delayMs = Math.min(delayMs * 2, 750)
         }
         return null
       },
-      buildArgv: (opts) => buildEngineLaunchArgv(session.engine, {
-        ...opts,
-        ...(launch.native ? { native: launch.native } : {}),
-        // The mode picked at create outranks what the live argv said: `bypassPermission` is a yes/no, and
-        // Plan or Accept edits would come back as Ask without it.
-        ...(permissionMode ? { permissionMode } : {}),
-        ...(session.cwd ? { cwd: session.cwd } : {}),
-        ...(launch.extraArgs?.length ? { extraArgs: launch.extraArgs } : {}),
-        // A pane swap onto a grid has to clear the same vendor credentials a fresh create does, for the
-        // same reason and against the same failure: an engine re-exec'd with the grid's variables still
-        // sees whatever else the pane inherited, and picks its provider from all of it. This was the
-        // gap — a create cleared them, then moving that agent onto a grid from the pane header put them
-        // straight back, so the engine came up on Anthropic with a grid selected above it.
-        //
-        // Named by the caller (`buildLaunchOverrides` derives it from what the grid launch provides), so
-        // a swap that sets no grid — back to the engine's own login, or a Codex profile's CODEX_HOME —
-        // clears nothing. There the user's own variables are the point.
-        ...(launch.clearEnv?.length ? { clearEnv: launch.clearEnv } : {}),
-        ...(launch.env?.HARNESS_DSH ? { harnessNode: true } : {}),
-      }),
+      // The held shell this swap's own launch runs under when the guard held it: only a native launch has a token.
+      ...(heldToken && backend.isHeld ? { heldShell: () => backend.isHeld!(runtime, heldToken) } : {}),
+      buildArgv: (opts) => buildEngineLaunchArgv(session.engine, relaunchOptions(opts)),
+      // The same command, built without its launch script (no file is written), before anything is stopped.
+      launchRefusal: (opts) => {
+        try { buildEngineCommandArgv(session.engine, relaunchOptions(opts)); return null } catch (error) { return windowsLaunchRefusal(error).detail }
+      },
+      // Claude only. `launch.native` is the captured launch for every ordinary LOCAL Claude run
+      // (launchOverrides.ts), not a signal the pane is elsewhere, so it must not gate this off. A DSH
+      // agent's pane is the one case that may run on a different host entirely, whose `claude --bg`
+      // jobs this process cannot see.
+      ...(session.engine === 'claude' && !session.dsh && stopBackgroundJob ? { stopConflictingJob: () =>
+        // The exact environment the pane is about to get, the same way `respawn` above builds it: `launch.env`
+        // already carries a native launch's own CLAUDE_CONFIG_DIR (launchOverrides.ts merges `native.environment`
+        // into it), and `engineLaunchEnv` adds Windows's own-process variables.
+        stopBackgroundJob(session.engine, { bin: engineBin(session.engine), sessionId: session.sessionId,
+          env: { ...process.env, ...launch.env, ...engineLaunchEnv(session.engine, launch.native) } }, line => console.log(`[resume] ${line}`)) } : {}),
+      // A file engine only: at a mark Claude Code's and Codex's parser closes the old turn silently, so the next prompt's
+      // record, which tells its end today, would not. A store engine's worker reads no bytes to mark.
+      // Into another home, theirs is marked too, as a resume marks it: the attach that follows reads another file.
+      ...(relaunchMarks && (into || isOtherEngine(session.engine) && !keepsStore(session.engine)) ? { relaunching: () => {
+        const offset = reopened.sessionId && reopened.transcriptPath ? transcriptSize(reopened.transcriptPath) : null
+        if (offset !== null) relaunchMarks.note(reopened.sessionId, offset, true)
+      } } : {}),
       log: (message) => console.log(message),
     }
   }

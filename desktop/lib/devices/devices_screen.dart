@@ -12,11 +12,16 @@ import '../shared/widgets/skeleton.dart';
 import '../shared/widgets/app_icon_button.dart';
 import '../core/test_run.dart';
 import '../state/app_state.dart';
+import '../state/dial_status.dart';
+import '../widgets/visible_tick.dart';
 import '../widgets/desktop_chrome.dart';
+import 'device_app_offer.dart';
+import 'device_app_row.dart';
 import 'device_artwork.dart';
 import 'device_settings.dart';
 import 'device_setup_dialog.dart';
 import 'devices_controller.dart';
+import 'eye_page.dart';
 import 'pet_settings.dart';
 import 'pet_source.dart';
 import 'wifi_robots.dart';
@@ -26,13 +31,19 @@ final harnessDeviceShopUrl = Uri.parse(
 );
 
 class DevicesTab extends StatefulWidget {
-  const DevicesTab({super.key, required this.notifier});
+  const DevicesTab({super.key, required this.notifier, this.refreshEvery});
   final AppNotifier notifier;
+
+  /// How often the machines' devices are read again while the tab is seen. Null: every 10
+  /// seconds, and never under test (where a test passes its own).
+  @visibleForTesting
+  final Duration? refreshEvery;
   @override
   State<DevicesTab> createState() => _DevicesTabState();
 }
 
-class _DevicesTabState extends State<DevicesTab> {
+class _DevicesTabState extends State<DevicesTab>
+    with WidgetsBindingObserver, VisibleTick<DevicesTab> {
   late final controller = DevicesController(
     hosts: widget.notifier.deviceHosts,
     accountId: widget.notifier.currentUser?.id ?? 'guest',
@@ -45,22 +56,29 @@ class _DevicesTabState extends State<DevicesTab> {
   late final wifi = WifiRobotsController(
     onLocalNetworkBlocked: widget.notifier.localNetworkBlocked,
   );
-  Timer? _refresh;
+  late final _every =
+      widget.refreshEvery ?? (kUnderTest ? null : const Duration(seconds: 10));
   @override
   void initState() {
     super.initState();
     unawaited(widget.notifier.refreshDevices());
-    if (!kUnderTest) {
-      _refresh = Timer.periodic(
-        const Duration(seconds: 10),
-        (_) => unawaited(widget.notifier.refreshDevices()),
-      );
-    }
+    // Again on the interval while the tab can be seen, and once as it is seen again.
+    if (_every case final every?) visibleTick(every);
+  }
+
+  @override
+  void onTick() {
+    unawaited(widget.notifier.refreshDevices());
+    unawaited(widget.notifier.deviceAppOffer.refresh());
+  }
+
+  @override
+  void onScreenChanged(bool onScreen) {
+    if (onScreen && _every != null) onTick();
   }
 
   @override
   void dispose() {
-    _refresh?.cancel();
     controller.dispose();
     wifi.dispose();
     super.dispose();
@@ -72,6 +90,8 @@ class _DevicesTabState extends State<DevicesTab> {
     builder: (context, _) => DevicesScreen(
       controller: controller,
       wifi: wifi,
+      deviceAppOffer: widget.notifier.deviceAppOffer,
+      dial: widget.notifier.dial,
       showCompanion: widget.notifier.experimentalFeatures.enabled(
         ExperimentalFeature.focusBarCreature,
       ),
@@ -87,20 +107,30 @@ class DevicesScreen extends StatefulWidget {
     super.key,
     required this.controller,
     this.wifi,
+    this.deviceAppOffer,
     this.showCompanion = false,
     this.openShop,
     this.onRefresh,
     this.pickPetFile,
     this.resolvePetSource,
     this.loadPetSheet,
+    this.dial,
   });
   final DevicesController controller;
+
+  /// This computer's dial status, read for the Harness Eye alone: only this computer's windows get
+  /// `dial_status`. Null: no Eye.
+  final DialState? dial;
 
   /// The robots paired over the network. Null leaves Add device to the USB cable alone.
   final WifiRobotsController? wifi;
 
+  /// The menu-bar app's offer, as a row above a dial on this computer's settings. Null: no row.
+  final DeviceAppOffer? deviceAppOffer;
+
   /// Whether the desktop companion is on (Experimental), for the rows that follow it.
   final bool showCompanion;
+
   final Future<bool> Function(Uri)? openShop;
   final Future<void> Function()? onRefresh;
 
@@ -113,7 +143,8 @@ class DevicesScreen extends StatefulWidget {
   State<DevicesScreen> createState() => _DevicesScreenState();
 }
 
-class _DevicesScreenState extends State<DevicesScreen> {
+class _DevicesScreenState extends State<DevicesScreen>
+    with WidgetsBindingObserver, VisibleTick<DevicesScreen> {
   String? _selectedKey;
   String? _shopError;
   final _cards = ScrollController();
@@ -151,18 +182,34 @@ class _DevicesScreenState extends State<DevicesScreen> {
   void initState() {
     super.initState();
     _page.addListener(_place);
+    widget.deviceAppOffer?.addListener(_offerChanged);
     unawaited(widget.controller.load());
     widget.wifi?.start();
   }
+
+  // The robots are read again only while the screen can be seen.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    widget.wifi?.seen = onScreen;
+  }
+
+  @override
+  void onScreenChanged(bool onScreen) => widget.wifi?.seen = onScreen;
 
   @override
   void didUpdateWidget(DevicesScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) _dropPet();
+    if (oldWidget.deviceAppOffer != widget.deviceAppOffer) {
+      oldWidget.deviceAppOffer?.removeListener(_offerChanged);
+      widget.deviceAppOffer?.addListener(_offerChanged);
+    }
   }
 
   @override
   void dispose() {
+    widget.deviceAppOffer?.removeListener(_offerChanged);
     _cards.dispose();
     _page.dispose();
     _viewerTop.dispose();
@@ -173,6 +220,12 @@ class _DevicesScreenState extends State<DevicesScreen> {
 
   void _petChanged() {
     if (mounted) setState(() {});
+  }
+
+  /// The menu-bar app row rebuilds on its own as it comes, goes or shows its failure line, moving the Pet section
+  /// under a viewer placed beside it: measure again.
+  void _offerChanged() {
+    if (_beside != null) _measureSoon();
   }
 
   /// Ends the current pet edit. Disposed after the frame, once no widget
@@ -301,6 +354,17 @@ class _DevicesScreenState extends State<DevicesScreen> {
   /// The left column's width on a wide screen.
   static const _leftColumn = 340.0;
 
+  /// The Eye's place among the cards' keys; no device's key is this.
+  static const _eyeKey = 'harness-eye';
+
+  /// The computer the Eye is plugged into: this one, as the Machines list names it.
+  String get _localMachine =>
+      widget.controller.hosts?.hosts
+          .where((host) => host.local)
+          .firstOrNull
+          ?.name ??
+      'This computer';
+
   /// After this frame, measures the viewer's place when it is [beside] the
   /// Pet section, else forgets it.
   void _settle(bool beside) {
@@ -350,27 +414,20 @@ class _DevicesScreenState extends State<DevicesScreen> {
       ),
     );
     if (widget.wifi == null) return button;
-    return MenuAnchor(
+    return AppDropdown(
       controller: _addMenu,
-      consumeOutsideTap: true,
-      alignmentOffset: const Offset(0, grid.AppControl.menuGap),
-      style: grid.AppMenu.style(),
-      menuChildren: [
+      children: [
         AppMenuItem(
           key: const Key('devices-add-usb'),
           label: 'USB cable',
-          onPressed: () {
-            _addMenu.close();
-            unawaited(_setup());
-          },
+          leadingSlot: false,
+          onPressed: () => unawaited(_setup()),
         ),
         AppMenuItem(
           key: const Key('devices-add-wifi'),
           label: 'Wi-Fi code',
-          onPressed: () {
-            _addMenu.close();
-            unawaited(_pairWifi());
-          },
+          leadingSlot: false,
+          onPressed: () => unawaited(_pairWifi()),
         ),
       ],
       child: button,
@@ -390,9 +447,9 @@ class _DevicesScreenState extends State<DevicesScreen> {
   Widget build(BuildContext context) {
     grid.AppTheme.watch(context);
     return ColoredBox(
-      color: grid.AppPalette.windowBg,
+      color: grid.AppPalette.swarmWelcome,
       child: ListenableBuilder(
-        listenable: widget.controller,
+        listenable: Listenable.merge([widget.controller, widget.dial]),
         builder: (context, _) => LayoutBuilder(
           builder: (context, bounds) {
             // Keep saved identities for reconnection, but only present devices
@@ -410,8 +467,16 @@ class _DevicesScreenState extends State<DevicesScreen> {
                 devices.where((d) => d.key == _selectedKey).firstOrNull ??
                 devices.where((d) => d.status.attached).firstOrNull ??
                 devices.firstOrNull;
-            _selectedKey = selected?.key;
-            final pet = _petFor(selected);
+            // The Harness Eye, while plugged in here. It is no HarnessDevice: nothing of it is saved,
+            // renamed or sent settings, and no other computer hears of it.
+            final eye = widget.dial?.status.eye;
+            final shownEye = eye != null && eye.plugged ? eye : null;
+            final eyeSelected =
+                shownEye != null &&
+                (_selectedKey == _eyeKey || selected == null);
+            _selectedKey = eyeSelected ? _eyeKey : selected?.key;
+            final pet = _petFor(eyeSelected ? null : selected);
+            final count = devices.length + (shownEye == null ? 0 : 1);
             final pad = bounds.maxWidth < 640 ? 20.0 : 40.0;
             return SingleChildScrollView(
               key: const PageStorageKey('devices-page'),
@@ -506,15 +571,14 @@ class _DevicesScreenState extends State<DevicesScreen> {
                             radius: 18,
                           ),
                         )
-                      else if (selected == null)
-                        _EmptyDevices(
-                          onAdd: () => _setup(),
-                          onShop: _shop,
-                          returning: widget.controller.devices.isNotEmpty,
-                        )
-                      else ...[
+                      // The welcome is for a first device. Back with none connected, the page shows nothing: Add
+                      // device is in its header (an empty list shows nothing).
+                      else if (widget.controller.devices.isEmpty &&
+                          shownEye == null)
+                        _EmptyDevices(onAdd: () => _setup(), onShop: _shop)
+                      else if (selected != null || shownEye != null) ...[
                         Text(
-                          '${devices.length} ${devices.length == 1 ? 'device' : 'devices'}',
+                          '$count ${count == 1 ? 'device' : 'devices'}',
                           style: DesktopChrome.metadata(),
                         ),
                         const SizedBox(height: 12),
@@ -543,12 +607,27 @@ class _DevicesScreenState extends State<DevicesScreen> {
                                       if (i > 0) const SizedBox(width: 16),
                                       SizedBox(
                                         width: cardWidth * math.min(scale, 1.4),
-                                        child: _DeviceCard(
+                                        child: DeviceCard(
                                           device: devices[i],
                                           selected:
-                                              devices[i].key == selected.key,
+                                              !eyeSelected &&
+                                              devices[i].key == selected?.key,
                                           onPressed: () => setState(
                                             () => _selectedKey = devices[i].key,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    if (shownEye != null) ...[
+                                      if (devices.isNotEmpty)
+                                        const SizedBox(width: 16),
+                                      SizedBox(
+                                        width: cardWidth * math.min(scale, 1.4),
+                                        child: EyeCard(
+                                          machineName: _localMachine,
+                                          selected: eyeSelected,
+                                          onPressed: () => setState(
+                                            () => _selectedKey = _eyeKey,
                                           ),
                                         ),
                                       ),
@@ -562,115 +641,143 @@ class _DevicesScreenState extends State<DevicesScreen> {
                         const SizedBox(height: 22),
                         Divider(color: DesktopChrome.rim, height: 1),
                         const SizedBox(height: 26),
-                        Wrap(
-                          alignment: WrapAlignment.spaceBetween,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          spacing: 20,
-                          runSpacing: 8,
-                          children: [
-                            Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  selected.name,
-                                  style: grid.AppType.title(),
-                                ),
-                                const SizedBox(height: 5),
-                                Text(
-                                  '${selected.model.label} · ${selected.machineName} · ${selected.connectionLabel}',
-                                  style: DesktopChrome.metadata(),
-                                ),
-                              ],
-                            ),
-                            TextButton(
-                              onPressed: () => _setup(editing: selected),
-                              child: const Text('Edit details'),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 24),
-                        LayoutBuilder(
-                          builder: (context, constraints) {
-                            final wide =
-                                constraints.maxWidth >= 850 &&
-                                MediaQuery.textScalerOf(context).scale(1) <=
-                                    1.5;
-                            final beside = wide && pet != null && pet.editing;
-                            final showcase = _DeviceShowcase(device: selected);
-                            final settings = DeviceSettingsPanel(
-                              key: ValueKey(selected.key),
-                              device: selected,
-                              controller: widget.controller,
-                              petEditor: pet,
-                              petViewerBeside: beside,
-                              petKey: _petKey,
-                              petGap: beside ? _petGap : 0,
-                              pickPetFile: widget.pickPetFile,
-                              showCompanion: widget.showCompanion,
-                            );
-                            if (!wide) {
-                              _settle(false);
-                              return Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                        if (shownEye != null && eyeSelected) ...[
+                          Text(EyeCopy.name, style: grid.AppType.title()),
+                          const SizedBox(height: 5),
+                          Text(
+                            '${EyeCopy.model} · $_localMachine · ${EyeCopy.connection}',
+                            style: DesktopChrome.metadata(),
+                          ),
+                          const SizedBox(height: 24),
+                          EyePage(eye: shownEye),
+                        ] else if (selected != null) ...[
+                          Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 20,
+                            runSpacing: 8,
+                            children: [
+                              Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  showcase,
-                                  const SizedBox(height: 24),
-                                  settings,
-                                ],
-                              );
-                            }
-                            final columns = Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                SizedBox(
-                                  width: _leftColumn,
-                                  child: KeyedSubtree(
-                                    key: _showcaseKey,
-                                    child: showcase,
+                                  Text(
+                                    selected.name,
+                                    style: grid.AppType.title(),
                                   ),
-                                ),
-                                const SizedBox(width: 36),
-                                Expanded(child: settings),
-                              ],
-                            );
-                            _settle(beside);
-                            if (!beside) return columns;
-                            return Padding(
-                              padding: EdgeInsets.only(bottom: _room),
-                              child: Stack(
-                                key: _besideKey,
-                                clipBehavior: Clip.none,
-                                children: [
-                                  columns,
-                                  ValueListenableBuilder<double?>(
-                                    valueListenable: _viewerTop,
-                                    builder: (context, top, child) =>
-                                        Positioned(
-                                          left: 0,
-                                          width: _leftColumn,
-                                          top: top ?? 0,
-                                          child: Opacity(
-                                            opacity: top == null ? 0 : 1,
-                                            child: child,
-                                          ),
-                                        ),
-                                    child: KeyedSubtree(
-                                      key: _viewerKey,
-                                      child: PetRowViewer(
-                                        key: const ValueKey(
-                                          'devices-pet-viewer',
-                                        ),
-                                        editor: pet,
-                                        maxViewer: (bounds.maxHeight - 330)
-                                            .clamp(160.0, 300.0),
-                                      ),
-                                    ),
+                                  const SizedBox(height: 5),
+                                  Text(
+                                    '${selected.model.label} · ${selected.machineName} · ${selected.connectionLabel}',
+                                    style: DesktopChrome.metadata(),
                                   ),
                                 ],
                               ),
-                            );
-                          },
-                        ),
+                              TextButton(
+                                onPressed: () => _setup(editing: selected),
+                                child: const Text('Edit details'),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 24),
+                          LayoutBuilder(
+                            builder: (context, constraints) {
+                              final wide =
+                                  constraints.maxWidth >= 850 &&
+                                  MediaQuery.textScalerOf(context).scale(1) <=
+                                      1.5;
+                              final beside = wide && pet != null && pet.editing;
+                              final showcase = _DeviceShowcase(
+                                device: selected,
+                              );
+                              final panel = DeviceSettingsPanel(
+                                key: ValueKey(selected.key),
+                                device: selected,
+                                controller: widget.controller,
+                                petEditor: pet,
+                                petViewerBeside: beside,
+                                petKey: _petKey,
+                                petGap: beside ? _petGap : 0,
+                                pickPetFile: widget.pickPetFile,
+                                showCompanion: widget.showCompanion,
+                              );
+                              final offer = widget.deviceAppOffer;
+                              // The menu-bar app follows this computer's front app, so only a dial plugged in here
+                              // is offered it. One Column either way, so the panel keeps its state as the row comes
+                              // and goes.
+                              final settings = Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (offer != null &&
+                                      selected.local &&
+                                      selected.status.attached)
+                                    DeviceAppRow(offer: offer),
+                                  panel,
+                                ],
+                              );
+                              if (!wide) {
+                                _settle(false);
+                                return Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
+                                    showcase,
+                                    const SizedBox(height: 24),
+                                    settings,
+                                  ],
+                                );
+                              }
+                              final columns = Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  SizedBox(
+                                    width: _leftColumn,
+                                    child: KeyedSubtree(
+                                      key: _showcaseKey,
+                                      child: showcase,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 36),
+                                  Expanded(child: settings),
+                                ],
+                              );
+                              _settle(beside);
+                              if (!beside) return columns;
+                              return Padding(
+                                padding: EdgeInsets.only(bottom: _room),
+                                child: Stack(
+                                  key: _besideKey,
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    columns,
+                                    ValueListenableBuilder<double?>(
+                                      valueListenable: _viewerTop,
+                                      builder: (context, top, child) =>
+                                          Positioned(
+                                            left: 0,
+                                            width: _leftColumn,
+                                            top: top ?? 0,
+                                            child: Opacity(
+                                              opacity: top == null ? 0 : 1,
+                                              child: child,
+                                            ),
+                                          ),
+                                      child: KeyedSubtree(
+                                        key: _viewerKey,
+                                        child: PetRowViewer(
+                                          key: const ValueKey(
+                                            'devices-pet-viewer',
+                                          ),
+                                          editor: pet,
+                                          maxViewer: (bounds.maxHeight - 330)
+                                              .clamp(160.0, 300.0),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ],
                       ],
                     ],
                   ),
@@ -684,8 +791,10 @@ class _DevicesScreenState extends State<DevicesScreen> {
   }
 }
 
-class _DeviceCard extends StatelessWidget {
-  const _DeviceCard({
+/// A device's card on the Devices page; public for the elements gallery.
+class DeviceCard extends StatelessWidget {
+  const DeviceCard({
+    super.key,
     required this.device,
     required this.selected,
     required this.onPressed,
@@ -722,6 +831,7 @@ class _DeviceCard extends StatelessWidget {
                 child: DeviceArtwork(
                   closeUp: true,
                   square: device.hasSquareDisplay,
+                  bar: device.hasBarDisplay,
                 ),
               ),
               Padding(
@@ -796,11 +906,12 @@ class _DeviceShowcase extends StatelessWidget {
             side: true,
             closeUp: true,
             square: device.hasSquareDisplay,
+            bar: device.hasBarDisplay,
           ),
         ),
       ),
       const SizedBox(height: 16),
-      if (!device.status.isPro) ...[
+      if (!device.status.isP4) ...[
         Material(
           color: DesktopChrome.surface,
           borderRadius: BorderRadius.circular(14),
@@ -855,8 +966,9 @@ class _DeviceFacts extends StatelessWidget {
       Text(
         [
           if (device.status.fw != null) 'Firmware ${device.status.fw}',
-          if (device.status.settings != null)
-            '${device.status.settings!.face} px display',
+          // Older Pro and Max firmware reports face 0: there is no size to show.
+          if (device.status.settings?.face case final face? when face > 0)
+            '$face px display',
         ].join(' · '),
         style: DesktopChrome.metadata(),
       ),
@@ -888,13 +1000,8 @@ class _Beside {
 }
 
 class _EmptyDevices extends StatelessWidget {
-  const _EmptyDevices({
-    required this.onAdd,
-    required this.onShop,
-    this.returning = false,
-  });
+  const _EmptyDevices({required this.onAdd, required this.onShop});
   final VoidCallback onAdd, onShop;
-  final bool returning;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -905,16 +1012,12 @@ class _EmptyDevices extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              returning
-                  ? 'No devices connected'
-                  : 'A little closer\nto your work.',
+              'A little closer\nto your work.',
               style: grid.AppType.display(),
             ),
             const SizedBox(height: 18),
             Text(
-              returning
-                  ? 'Connect a device by USB-C to a computer running Harness. It will appear here automatically.'
-                  : 'Your agents, at a glance. A quiet chime when they need you. Make a home for every Harness on your desk.',
+              'Your agents, at a glance. A quiet chime when they need you. Make a home for every Harness on your desk.',
               style: DesktopChrome.text(color: DesktopChrome.muted),
             ),
             const SizedBox(height: 28),
@@ -924,9 +1027,7 @@ class _EmptyDevices extends StatelessWidget {
               children: [
                 FilledButton(
                   onPressed: onAdd,
-                  child: Text(
-                    returning ? 'Add device' : 'Add your first device',
-                  ),
+                  child: const Text('Add your first device'),
                 ),
                 TextButton(
                   onPressed: onShop,

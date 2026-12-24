@@ -92,20 +92,20 @@ void main() {
     // Where this app draws the row it carries the bell too; on a Mac that is
     // in the menu bar.
     final order = [
-      for (final control in [_search, _bell, _phone, _devices, _store, _signIn])
+      for (final control in [_search, _bell, _signIn])
         tester.getCenter(control).dx,
     ];
-    expect(
-      order,
-      [...order]..sort(),
-      reason: 'Search, Add Phone, Devices, Store, Sign in',
-    );
+    expect(order, [...order]..sort(), reason: 'Search, Notifications, Sign in');
     // The only control in the row with a word on it.
     expect(
       find.descendant(of: _signIn, matching: find.text('Sign in')),
       findsOneWidget,
     );
-    for (final icon in [_search, _phone, _devices, _store]) {
+    // They moved into the avatar menu (Quiet Swarm, screen 0).
+    for (final moved in [_phone, _devices, _store]) {
+      expect(moved, findsNothing);
+    }
+    for (final icon in [_search]) {
       expect(
         find.descendant(of: icon, matching: find.byType(Text)),
         findsNothing,
@@ -113,11 +113,8 @@ void main() {
     }
     // Icons sit side by side; nothing is drawn between them and Sign in.
     expect(tester.getRect(_search).right, tester.getRect(_bell).left);
-    expect(tester.getRect(_bell).right, tester.getRect(_phone).left);
-    expect(tester.getRect(_phone).right, tester.getRect(_devices).left);
-    expect(tester.getRect(_devices).right, tester.getRect(_store).left);
     expect(
-      tester.getRect(_signIn).left - tester.getRect(_store).right,
+      tester.getRect(_signIn).left - tester.getRect(_bell).right,
       grid.AppDesktop.controlGap,
     );
     expect(
@@ -125,7 +122,6 @@ void main() {
       1280 - grid.AppDesktop.tabBarTrailingInset,
     );
     expect(find.byTooltip('Sign in to Harness'), findsOneWidget);
-    expect(find.byTooltip('Explore Harness Store · ⌃⌘S'), findsOneWidget);
     await _capture(tester, 'tab-row-sign-in');
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
@@ -141,23 +137,15 @@ void main() {
       await tester.pump();
       expect(find.byType(SignInStep), findsOneWidget);
       expect(find.text('Continue with Google'), findsOneWidget);
-      // The quiet way in is on this sign-in too — as words, not as one more
-      // button the width of the two above it.
+      // Email, GitHub and passkey are on this sign-in too, as a button of the
+      // same width as the two above it (Scholes's test, 2026-10-31: small print
+      // hid that it leads to GitHub and passkey too).
       final email = find.byKey(const Key('sign-in-step-email'));
       expect(email, findsOneWidget);
-      expect(
-        find.ancestor(
-          of: find.text('Continue with email'),
-          matching: find.byType(TextButton),
-        ),
-        findsNothing,
-      );
+      expect(find.text('Email, GitHub or passkey'), findsOneWidget);
       expect(
         tester.getSize(email).width,
-        lessThan(
-          tester.getSize(find.byKey(const Key('login-continue-google'))).width *
-              .8,
-        ),
+        tester.getSize(find.byKey(const Key('login-continue-google'))).width,
       );
 
       expect(find.byKey(const Key('login-close-button')), findsNothing);
@@ -191,7 +179,7 @@ void main() {
       1280 - grid.AppDesktop.tabBarTrailingInset,
     );
     expect(
-      tester.getRect(_avatar).left - tester.getRect(_store).right,
+      tester.getRect(_avatar).left - tester.getRect(_bell).right,
       grid.AppDesktop.controlGap,
     );
 
@@ -358,12 +346,14 @@ void main() {
     expect(_menu, findsOneWidget);
   });
 
-  testWidgets('the menu: who, then five rows, no ellipses', (tester) async {
+  testWidgets('the menu: who, then its rows, no ellipses', (tester) async {
     await _mountMenu(tester);
     expect(find.text('Dee Example'), findsOneWidget);
     expect(find.text('dee@example.com'), findsOneWidget);
     final rows = [
       'Add Phone',
+      'Devices',
+      'Store',
       'Appearance',
       'Notifications',
       'Settings',
@@ -422,7 +412,8 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
     await tester.pump();
-    expect(chosen, AccountMenuChoice.addPhone);
+    // Profile, the person's own name and @username, heads the rows (#2654).
+    expect(chosen, AccountMenuChoice.profile);
 
     // Up from nothing is the last row, and Down from there the first again.
     await _mountMenu(tester, onChoice: answer);
@@ -441,7 +432,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pump();
     await tester.pump();
-    expect(chosen, AccountMenuChoice.customize);
+    expect(chosen, AccountMenuChoice.addPhone);
 
     await _mountMenu(tester, onChoice: answer);
     await tester.tapAt(const Offset(40, 700));
@@ -453,7 +444,7 @@ void main() {
   });
 
   testWidgets('an account with no name says its email once; Add Phone is '
-      'the first row whatever the account has', (tester) async {
+      'the row after Profile whatever the account has', (tester) async {
     await _mountMenu(tester, name: '');
     expect(find.text('dee@example.com'), findsOneWidget);
     // It was hidden once the account had a phone, which the menu learned only
@@ -465,6 +456,7 @@ void main() {
     expect(_menu, findsNothing);
     AccountMenuChoice? chosen;
     await _mountMenu(tester, onChoice: (value) => chosen = value);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);

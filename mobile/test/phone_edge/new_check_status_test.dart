@@ -199,10 +199,7 @@ void main() {
       await press(tester, 'Start');
       await press(tester, 'Check status');
 
-      expect(
-        find.textContaining('project folder is unavailable'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('is no longer on'), findsOneWidget);
       expect(find.text('Try Again'), findsOneWidget);
       expect(find.text('Check status'), findsNothing);
 
@@ -242,7 +239,7 @@ void main() {
     await frames(tester);
 
     expect(row(tester, 'agent'), 'Codex');
-    expect(find.textContaining('project folder is unavailable'), findsNothing);
+    expect(find.textContaining('is no longer on'), findsNothing);
     expect(find.text('Start'), findsOneWidget);
     expect(find.text('Try Again'), findsNothing);
 
@@ -272,7 +269,9 @@ void main() {
       find.textContaining('Installing Kilo. The harness starts once'),
       findsOneWidget,
     );
-    expect(find.text('Check status'), findsOneWidget);
+    // A bar in place of the button: it checks by itself, without flipping to Checking….
+    expect(find.byKey(const ValueKey('new-agent-held-bar')), findsOneWidget);
+    expect(find.text('Check status'), findsNothing);
     expect(find.text('Cancel request'), findsOneWidget);
 
     await press(tester, 'Cancel request');

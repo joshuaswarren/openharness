@@ -22,6 +22,7 @@ class FindRow extends StatelessWidget {
     required this.title,
     this.detail,
     this.detailColor,
+    this.detailLines = 1,
     this.branch,
     this.tail,
     this.state,
@@ -52,10 +53,14 @@ class FindRow extends StatelessWidget {
   final String? detail;
   final Color? detailColor;
 
+  /// The most lines [detail] takes. One, but for a failure, whose end says what to do: that row's
+  /// words start at its top, so line 1 stays where it is however many there are.
+  final int detailLines;
+
   /// After [detail], behind the branch icon — see [ttyBranchMark].
   final String? branch;
 
-  /// Last on line 2, after a `·`: the age, or `current`.
+  /// Last on line 2, after a `·`: a harness's account, or the engine of a conversation Harness did not start.
   final String? tail;
 
   /// `asking`, `working`, `exited` — one word, right-aligned on line 1. Null for a harness with
@@ -81,7 +86,7 @@ class FindRow extends StatelessWidget {
   /// state words stand in one column.
   final double accessoryRoom;
 
-  /// What was typed, lit green in [title] and [detail].
+  /// What was typed, lit green in [title], [detail], [branch] and [tail].
   final List<String> terms;
 
   /// The row Return opens: the raised ground behind it.
@@ -133,8 +138,11 @@ class FindRow extends StatelessWidget {
               onTap!();
             }
           : null,
-      child: ColoredBox(
+      child: Container(
         color: selected ? ttyRaised(tty) : Colors.transparent,
+        constraints: detailLines > 1
+            ? BoxConstraints(minHeight: minHeight)
+            : null,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(
             Tty.origin,
@@ -235,12 +243,14 @@ class FindRow extends StatelessWidget {
                         ttyBranchMark(tty, color: detailColor ?? tty.faint),
                         ..._lit(branch, tty),
                       ],
-                      if (tail case final tail? when tail.isNotEmpty)
-                        TextSpan(text: ' · $tail', style: _base(tty)),
+                      if (tail case final tail? when tail.isNotEmpty) ...[
+                        TextSpan(text: ' · ', style: _base(tty)),
+                        ..._lit(tail, tty),
+                      ],
                     ],
                   ),
-                  maxLines: 1,
-                  softWrap: false,
+                  maxLines: detailLines,
+                  softWrap: detailLines > 1,
                   overflow: TextOverflow.ellipsis,
                 ),
               ],
@@ -292,6 +302,7 @@ class FindRow extends StatelessWidget {
     }
 
     final one = line(TtySize.row);
+    if (detailLines > 1) return _pad + one / 2;
     final two = said != null || (detail?.isNotEmpty ?? false)
         ? _gap + line(TtySize.meta)
         : 0.0;

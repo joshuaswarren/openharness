@@ -8,12 +8,21 @@ export interface LiveTurn {
   readonly identity: string
   readonly turnOpen: boolean
   readonly continued: boolean
+  /** When the engine wrote the record that opened this turn (its own timestamp), epoch ms: a Stop hook it ran
+   *  before then is about an earlier turn (kit/stopHook.ts). Absent when the record or the engine does not say. */
+  readonly openedAt?: number
 }
 
 export interface LiveRead {
   events: LiveEvent[]
   /** Announced before this record's events, which may include its turn end. */
   failure?: string
+  /** When the engine wrote this record (its own `timestamp`), epoch ms. Absent when it says none. */
+  at?: number
+  /** This record is the engine's own word that its turn is over, and no Stop follows it: Claude Code's `turn_duration`,
+   *  its interrupt with no turn open here (it has no events), and every Codex end, whose Stop runs before the end is
+   *  written. */
+  over?: true
 }
 
 /** Core's observation and explicit closure authority; the implementation may live in a worker. */

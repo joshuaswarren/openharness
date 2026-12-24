@@ -5,6 +5,7 @@ A candidate is evidence about bytes, never permission to merge or publish. The
 release still requires the normal validation, version and publication gates.
 """
 import argparse
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -14,11 +15,17 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import zipfile
+
+# Python reads compiled files only from a new, empty folder, so what runs is the reviewed source (#5260).
+sys.pycache_prefix = tempfile.mkdtemp()
+sys.dont_write_bytecode = True
+atexit.register(shutil.rmtree, sys.pycache_prefix, True)
 
 
 def sibling(name):
@@ -29,12 +36,21 @@ def sibling(name):
 
 
 publisher = sibling('publish-desktop-manifest')
+put = sibling('gcs_put_once')
+
+
+def gcloud(*args):
+    """gcs_put_once.py's gcloud (its stderr the error), bounded at the 90 s the publisher's manifest calls take."""
+    return put.gcloud(*args, timeout=90)
+
+
 Client = sibling('record-ci-validation').Client
 verification = publisher.verification
 WORKFLOW = '.github/workflows/release-desktop.yml'
 FILES = dict(zip(verification.KEYS, (
-    'Harness-macos.zip', 'Harness-macos.dmg', 'Harness-macos-arm64.zip',
-    'Harness-macos-arm64.dmg', 'Harness-linux-x64.AppImage', 'Harness-linux-arm64.AppImage',
+    'Tim-macos.zip', 'Tim-macos.dmg', 'Tim-macos-arm64.zip',
+    'Tim-macos-arm64.dmg', 'Tim-linux-x64.AppImage', 'Tim-linux-arm64.AppImage',
+    'Tim-windows-x64.zip', 'Tim-windows-arm64.zip', 'Tim-install.exe',
 )))
 PREFIX = r'harness/desktop-candidates/([1-9][0-9]*)-([1-9][0-9]*)-[0-9a-f]{32}'
 RETENTION = timedelta(days=7)
@@ -46,7 +62,17 @@ MAX_AGE_SECONDS = 1200
 BUILD_INPUTS = {
     'desktop': 'tree',
     'scripts': 'tree',
+    # Windows: Harness.exe (pty/, with the crates it builds from) and harness-install.exe (installer/).
+    'installer': 'tree',
+    'pty': 'tree',
+    'term': 'tree',
+    'tui/vendor': 'tree',
     '.github/actions': 'tree',
+    # Linux: sign-linux's pinned minisign, and the key its signatures are checked against.
+    'device-app/scripts/release-setup.sh': 'blob',
+    'device-app/src-tauri/tauri.conf.json': 'blob',
+    # macOS: upload-desktop.sh's hash (sha256_of), which it sources.
+    'cli/scripts/lib/gcs.sh': 'blob',
     WORKFLOW: 'blob',
     'mobile/pubspec.lock': None,  # included when present in the shared pub-cache key
     '.gitattributes': None,
@@ -155,10 +181,10 @@ def check_bucket(bucket):
 
 
 def describe(uri):
-    return json.loads(publisher.gcloud('storage', 'objects', 'describe', uri, '--format=json'))
+    return json.loads(gcloud('storage', 'objects', 'describe', uri, '--format=json'))
 
 
-def seal(version, bucket, prefix, parts, identity):
+def seal(version, bucket, prefix, parts, identity, public_key=None):
     """Verify immutable source generations and retain their hashes in GitHub."""
     check_bucket(bucket)
     check_prefix(prefix, identity['run_id'], identity['run_attempt'])
@@ -170,7 +196,7 @@ def seal(version, bucket, prefix, parts, identity):
         sources[key] = f'gs://{bucket}/{name}'
     # Candidate downloads must remain removable; promotion restores immutable
     # release headers on the destination objects only.
-    publisher.gcloud('storage', 'objects', 'update', *sources.values(), '--cache-control=private, max-age=0, no-store')
+    gcloud('storage', 'objects', 'update', *sources.values(), '--cache-control=private, max-age=0, no-store')
     pinned = {}
     with ThreadPoolExecutor(max_workers=3) as pool:
         descriptions = dict(zip(sources, pool.map(describe, sources.values())))
@@ -181,7 +207,7 @@ def seal(version, bucket, prefix, parts, identity):
         require(int(metadata.get('size', -1)) == entry['size'], 'source size differs from the build manifest')
         pinned[key] = dict(entry, generation=generation, url=entry['url'] + '?generation=' + generation)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(lambda item: verification.verify_artifact(item, 90), pinned.items()))
+        results = list(pool.map(lambda item: verification.verify_artifact(item, 90, public_key), pinned.items()))
     require(all(item['status'] == 'passed' for item in results), 'candidate downloads failed verification')
     return dict(schema=2, status='passed', version=version, bucket=bucket, prefix=prefix,
                 created_at=verification.utc_now(), **identity, artifacts=pinned)
@@ -216,7 +242,7 @@ def read_receipt(artifact, archive, run, repository, version, tree, inputs, buck
     require(timestamp(run['created_at']) <= created <= now and now - created < RETENTION, 'candidate is expired or has invalid timestamps')
     prefix = check_prefix(receipt['prefix'], run['id'], run['run_attempt'])
     entries = receipt['artifacts']
-    require(isinstance(entries, dict) and set(entries) == set(FILES), 'candidate does not contain exactly six artifacts')
+    require_shape(entries)
     verification.entries_for_version(entries, version)
     for key, entry in entries.items():
         generation = entry.get('generation', '')
@@ -226,9 +252,18 @@ def read_receipt(artifact, archive, run, repository, version, tree, inputs, buck
     return receipt
 
 
-def check_jobs(run, jobs):
+def require_shape(artifacts):
+    """Tim's packages, each once, and nothing else."""
+    require(isinstance(artifacts, dict) and set(artifacts) == set(FILES), f'candidate does not contain exactly {len(FILES)} artifacts')
+
+
+def check_jobs(run, jobs, windows_signing=False):
     required = {'version', 'preflight', 'build-macos', 'build-linux (ubuntu-22.04, x64)',
-                'build-linux (ubuntu-22.04-arm, arm64)', 'candidate', 'cleanup'}
+                'build-linux (ubuntu-22.04-arm, arm64)', 'sign-linux', 'upload-linux', 'build-windows (windows-latest, x64)',
+                'build-windows (windows-11-arm, arm64)', 'upload-windows', 'candidate', 'cleanup'}
+    # While WINDOWS_SIGNING is `required`, a candidate built before it (sign-windows skipped) would ship unsigned.
+    if windows_signing:
+        required.add('sign-windows')
     require(required <= {job['name'] for job in jobs}, 'candidate build/verification jobs are missing')
     for job in jobs:
         require(job.get('run_id') == run['id'] and job.get('head_sha') == run['head_sha']
@@ -287,7 +322,7 @@ def find_candidate(client, version, inputs, bucket, current_run, wait_seconds=MA
             continue
         jobs = client.api(f'actions/runs/{run["id"]}/jobs?filter=latest&per_page=100')
         require(jobs['total_count'] == len(jobs['jobs']), 'candidate job list is incomplete')
-        check_jobs(run, jobs['jobs'])
+        check_jobs(run, jobs['jobs'], windows_signing=os.environ.get('WINDOWS_SIGNING') == 'required')
         artifacts = client.api(f'actions/runs/{run["id"]}/artifacts?per_page=100')['artifacts']
         selected = [item for item in artifacts if item['name'] == f'desktop-release-candidate-{run["run_attempt"]}']
         require(len(selected) == 1 and selected[0].get('size_in_bytes', 65537) <= 65536, 'candidate receipt is missing or too large')
@@ -316,14 +351,18 @@ def check_sources(receipt):
 
 
 def promote(receipt, destination, scratch):
-    """Copy pinned generations, never overwrite any release artifact."""
+    """Copy pinned generations, never overwrite any release artifact; a rerun skips what is there with the same bytes."""
     bucket, version = receipt['bucket'], receipt['version']
     require(destination == f'harness/desktop/{version}' or
             re.fullmatch(r'harness/desktop/\.candidate-check/[1-9][0-9]*-[1-9][0-9]*/artifacts', destination), 'invalid promotion destination')
     require(re.fullmatch(r'harness/desktop/\.ci/[1-9][0-9]*-[1-9][0-9]*', scratch), 'invalid scratch prefix')
+    require_shape(receipt['artifacts'])
+    # Publish refuses parts without a Linux signature: refuse such a receipt before the first immutable copy.
+    verification.entries_for_version(receipt['artifacts'], version)
     def copy(key):
-        publisher.gcloud('storage', 'cp', source_uri(receipt, key), f'gs://{bucket}/{destination}/{FILES[key]}',
-                         '--if-generation-match=0', '--cache-control=public, max-age=31536000, immutable')
+        artifact = receipt['artifacts'][key]
+        put.put_once(source_uri(receipt, key), f'gs://{bucket}/{destination}/{FILES[key]}', size=artifact['size'],
+                     sha256=artifact['sha256'], run=gcloud)
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(copy, FILES))
     base = 'https://cdn.autonomous.ai' if destination == f'harness/desktop/{version}' else f'https://storage.googleapis.com/{bucket}'
@@ -332,10 +371,13 @@ def promote(receipt, destination, scratch):
             entries = {key: {field: receipt['artifacts'][key][field] for field in ('version', 'size', 'sha256')} for key in keys}
             for key, entry in entries.items():
                 entry['url'] = f'{base}/{destination}/{FILES[key]}'
+                if key in verification.SIGNED:
+                    entry['signature'] = receipt['artifacts'][key]['signature']
             path = Path(folder) / name
             path.write_text(json.dumps(entries) + '\n')
-            publisher.gcloud('storage', 'cp', str(path), f'gs://{bucket}/{scratch}/{name}', '--if-generation-match=0',
-                             '--content-type=application/json', '--cache-control=no-cache, no-store, must-revalidate')
+            digest, size = put.file_digest(path)
+            put.put_once(str(path), f'gs://{bucket}/{scratch}/{name}', size=size, sha256=digest, run=gcloud,
+                         cache_control='no-cache, no-store, must-revalidate', content_type='application/json')
 
 
 def expired_objects(objects, now):
@@ -386,13 +428,13 @@ def main(argv=None):
     check_bucket(args.bucket)
     if args.operation == 'remove':
         check_prefix(args.prefix)
-        publisher.gcloud('storage', 'rm', '--recursive', f'gs://{args.bucket}/{args.prefix}/')
+        gcloud('storage', 'rm', '--recursive', f'gs://{args.bucket}/{args.prefix}/')
         return 0
     if args.operation == 'expire':
-        objects = json.loads(publisher.gcloud('storage', 'objects', 'list', f'gs://{args.bucket}/harness/desktop-candidates/**', '--raw', '--format=json'))
+        objects = json.loads(gcloud('storage', 'objects', 'list', f'gs://{args.bucket}/harness/desktop-candidates/**', '--raw', '--format=json'))
         selected = expired_objects(objects, datetime.now(timezone.utc))
         if selected:
-            publisher.gcloud('storage', 'rm', *[f'gs://{args.bucket}/{path}' for path in selected])
+            gcloud('storage', 'rm', *[f'gs://{args.bucket}/{path}' for path in selected])
         print(f'Removed {len(selected)} expired candidate objects')
         return 0
     publisher.version_tuple(args.version)
@@ -401,12 +443,13 @@ def main(argv=None):
         require(args.parts is not None, 'sealing requires platform manifests')
         receipt = seal(args.version, args.bucket, args.prefix, args.parts, identity)
         Path('desktop-release-candidate.json').write_text(json.dumps(receipt, indent=2) + '\n')
-        print('All six candidate downloads passed; no product manifest was published')
+        print(f'All {len(receipt["artifacts"])} candidate downloads passed; no product manifest was published')
         return 0
     started = time.monotonic()
     client = Client(identity['repository'], started + args.wait_seconds + 90)
     try:
-        receipt = find_candidate(client, args.version, identity['build_inputs'], args.bucket, identity['run_id'], args.wait_seconds)
+        receipt = find_candidate(client, args.version, identity['build_inputs'], args.bucket, identity['run_id'],
+                                 args.wait_seconds)
         if receipt:
             check_sources(receipt)
     except CandidatePendingError:
@@ -429,7 +472,7 @@ def main(argv=None):
                   candidate_run=receipt['run_id'], candidate_attempt=receipt['run_attempt'],
                   duration_seconds=round(time.monotonic() - started, 3))
     Path('desktop-candidate-reuse.json').write_text(json.dumps(result, indent=2) + '\n')
-    message = f'Reused all six verified packages from candidate {receipt["run_id"]} in {result["duration_seconds"]}s'
+    message = f'Reused all {len(receipt["artifacts"])} verified packages from candidate {receipt["run_id"]} in {result["duration_seconds"]}s'
     print(message)
     if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
         with open(summary, 'a') as stream:

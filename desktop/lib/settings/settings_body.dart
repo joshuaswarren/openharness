@@ -1,16 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import '../accounts/accounts_controller.dart';
 import '../state/app_state.dart';
 import 'experimental_features.dart';
 import 'sections/about_section.dart';
 import 'sections/account_section.dart';
+import 'sections/accounts/accounts_screen.dart';
 import 'sections/connectors_section.dart';
 import 'sections/debug_section.dart';
 import 'sections/experimental_section.dart';
 import 'sections/notifications_section.dart';
 import 'sections/privacy_section.dart';
-import 'sections/routing_section.dart';
 import 'sections/shortcuts_section.dart';
 import 'sections/tab_invites_section.dart';
 import 'sections/usage_section.dart';
@@ -26,18 +27,31 @@ class SettingsBody extends StatelessWidget {
     required this.section,
     required this.notifier,
     this.experimentalFeatures,
+    this.accountsOn,
+    this.signInTo,
   });
 
   final SettingsSection section;
   final AppNotifier notifier;
   final ExperimentalFeaturesStore? experimentalFeatures;
 
+  /// The computer whose accounts the Accounts page opens on, by its id.
+  final String? accountsOn;
+
+  /// The sign-in that the Accounts page is opened for.
+  final SignInFinder? signInTo;
+
   @override
   Widget build(BuildContext context) {
     final screen = switch (section) {
       SettingsSection.account => AccountSection(notifier: notifier),
-      SettingsSection.usage => const UsageSection(),
+      SettingsSection.usage => UsageSection(subscriptions: notifier.modelsMenu),
       SettingsSection.connectors => ConnectorsSection(notifier: notifier),
+      SettingsSection.accounts => AccountsScreen(
+        notifier: notifier,
+        opensOn: accountsOn,
+        signInTo: signInTo,
+      ),
       SettingsSection.customize => throw StateError(
         'Customization opens over the workspace.',
       ),
@@ -48,7 +62,6 @@ class SettingsBody extends StatelessWidget {
         notifier: notifier,
         store: experimentalFeatures ?? notifier.experimentalFeatures,
       ),
-      SettingsSection.routing => RoutingSection(notifier: notifier),
       SettingsSection.tabInvites => TabInvitesSection(notifier: notifier),
       SettingsSection.shortcuts => const ShortcutsSection(),
       SettingsSection.debug => const DebugSection(),

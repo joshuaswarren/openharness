@@ -1,3 +1,4 @@
+import { removeRegistryAgent } from '../../testing/registryFixtures.js'
 /**
  * The stop of a shared Codex conversation, end to end inside one process: the core's broker (rows, identity,
  * the grant's answers) with Codex's own control in process. These are the recorded cases of the former
@@ -6,8 +7,16 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { CodexControl } from '../../engines/codex/nativeControl.js'
 import { registry, type RegisteredSession } from '../../lib/registry.js'
-import type { ProcessRow } from '../../lib/tmux.js'
+import type { ProcessRow } from '../../lib/processTable.js'
 import { composedCodex } from '../../testing/inlineNativeControls.js'
+import { REGISTRY_WRITE_DEADLINE_MS } from '../../lib/registryPersistence.js'
+
+// A registry write the disk stalls past its deadline fails by design (the product's 5 s bound); no case here means it
+// to. A loaded runner expired one (#5240): the deadline, and the clock a write checks it on, are held off the host's.
+vi.mock('node:perf_hooks', async original => ({ ...await original<object>(), performance: { now: () => 0 } }))
+const deadline = await vi.hoisted(() => import('../../testing/registryDeadline.js'))
+vi.mock('node:fs/promises', original => deadline.slowSyncFsPromises(original))
+beforeEach(() => { deadline.holdRegistryDeadline(REGISTRY_WRITE_DEADLINE_MS) })
 
 interface CodexStopDeps {
   daemonIdentity(home: string): Promise<{ pid: number; processStartTime: string } | null>
@@ -24,8 +33,9 @@ let deps: CodexStopDeps
 let request: ReturnType<typeof vi.fn<(method: string, params?: Record<string, unknown>) => Promise<any>>>
 let close: ReturnType<typeof vi.fn<() => void>>
 let loaded: boolean
-beforeEach(() => {
-  row = registry.openPendingAgent({ engine: 'codex', runtimes: [{ backend: 'tmux', paneId: '%500' }], cwd: '/tmp', codexHome: '/tmp/fixture-home' })!
+beforeEach(async () => {
+  row = (await registry.openPendingAgent({ engine: 'codex', runtimes: [{ backend: 'tmux', paneId: '%500' }], cwd: '/tmp', codexHome: '/tmp/fixture-home' }))!
+  row = registry.byAgent(row.agentId)!
   Object.assign(row, { sessionId: 'conversation' })
   loaded = true
   request = vi.fn(async (method: string) => {
@@ -41,7 +51,7 @@ beforeEach(() => {
     connect: vi.fn(async () => ({ request, close })),
   }
 })
-afterEach(() => { for (const entry of registry.list()) registry.removeAgent(entry.agentId) })
+afterEach(async () => { for (const entry of registry.list()) (await removeRegistryAgent(registry, entry.agentId)) })
 it('stops only the named conversation and restores its disk history without restarting it', async () => {
   await stopSharedCodexSession(row, () => true, deps)
   expect(request.mock.calls.map(([method]) => method)).toEqual(['thread/read', 'thread/goal/get', 'thread/goal/set', 'thread/turns/list', 'turn/interrupt', 'thread/archive', 'thread/unarchive', 'thread/read'])

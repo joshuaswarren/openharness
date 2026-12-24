@@ -1,14 +1,21 @@
-import { rmSync } from 'node:fs'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { env } from '../config/env.js'
 import { agentSettingsPath } from './agentSettings.js'
 import { setAgentSettingsForTest, signedOutForTest } from '../testing/agentSettings.js'
 import { loadEngine } from '../engines/inProcess.js'
 import { buildLaunchOverrides, prepareLaunchOverrides, validateLaunchOverrides, type LaunchOverridesDeps } from './launchOverrides.js'
 import { DSH_SESSION_ENV } from '../dsh/launch.js'
-import { GRID_CONFLICTING_ENV_VARS, type GridLaunchOverride } from './gridLaunch.js'
+import { GRID_CONFLICTING_ENV_VARS, GRID_KEY_VAR, type GridLaunchOverride } from './gridLaunch.js'
 import { gridLaunchInProcess } from '../testing/gridLaunchInProcess.js'
-import { AGENT_ATTRIBUTION_LINE, HARNESS_INSTRUCTIONS } from './agentAttribution.js'
+import { HARNESS_INSTRUCTIONS } from './agentAttribution.js'
+import { writeMachineMcp } from './machineMcp.js'
+import { missingHookScript } from '../engines/kit/notifyHooks.js'
+import type { NativeLaunch } from '../engines/nativeLaunch.js'
+import { WindowsLaunchRefused } from './windows/launch.js'
+import { HookPreparationHeld } from '../engines/kit/hookHeld.js'
 
 const GRID: GridLaunchOverride = {
   networkId: 'grid-abc',
@@ -19,17 +26,20 @@ const GRID: GridLaunchOverride = {
 }
 
 // OpenCode's version probe is its own code, loaded for an OpenCode launch alone; a test may say it could not be.
+// Harness's status line rides every Claude launch beside what these pin (engines/claude/statusLine.spec.ts, the launch golden).
+vi.mock('../engines/kit/statusLine.js', async (original) => ({ ...await original<object>(), statusLineSetting: () => null }))
 vi.mock('../engines/inProcess.js', async (real) => {
   const actual = await real<typeof import('../engines/inProcess.js')>()
   return { ...actual, loadEngine: vi.fn(actual.loadEngine) }
 })
+vi.mock('../engines/kit/notifyHooks.js', async (real) => ({ ...await real<object>(), missingHookScript: vi.fn(() => null) }))
 
 function deps(overrides: Partial<LaunchOverridesDeps> = {}) {
   const calls: string[] = []
   const d: LaunchOverridesDeps = {
     machine: () => ({ hermesSystemManaged: false }), gridLaunch: gridLaunchInProcess(),
     writeGridConfigDir: async (key) => { calls.push(`writeConfig:${key}`); return `/state/grid-engine-config/${key}` },
-    tmuxSupportsSessionEnv: async () => true,
+    capabilities: async () => ({ sessionEnv: true }),
     installCodexHooks: (home) => { calls.push(`hooks:${home}`); return true },
     // No Codex configuration unless a test says so — otherwise every relaunch built here would
     // consult the config.toml of whoever is running the suite.
@@ -43,6 +53,26 @@ function deps(overrides: Partial<LaunchOverridesDeps> = {}) {
 // agents, and a harness another agent started adds its pull request line once the account has that on: both off by
 // default, so each relaunch below shows only what it is about. Each has its own describe, which turns it on.
 afterEach(() => { rmSync(agentSettingsPath(env.ADAPTER_DATA_DIR), { force: true }); signedOutForTest() })
+
+// Review of #3954: a resume or relaunch held by a missing notify.mjs said "Waiting to confirm…", which waiting never changes.
+describe('a resume or relaunch held because notify.mjs is missing', () => {
+  const named = 'Harness’s hook script is missing (/opt/harness/hook/notify.mjs). Reinstall Harness, then start the agent again.'
+  beforeEach(() => { vi.mocked(missingHookScript).mockReturnValue('/opt/harness/hook/notify.mjs') })
+  afterEach(() => { vi.mocked(missingHookScript).mockReturnValue(null) })
+
+  it('names the file and what to do when the native hooks are not prepared', async () => {
+    const launch = { current: () => true, environment: { HOME: '/fixture/home' } } as unknown as NativeLaunch
+    const { d } = deps({ native: async () => ({ ok: true, launch }), prepareNative: async () => false })
+    expect(await buildLaunchOverrides(d, 'claude', {}, 'agent-1')).toEqual({ ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: named })
+    expect(missingHookScript).toHaveBeenLastCalledWith('claude')
+  })
+
+  it('names the file and what to do when a Codex profile\'s hooks are not installed', async () => {
+    const { d } = deps({ installCodexHooks: () => false })
+    expect(await buildLaunchOverrides(d, 'codex', { codexHome: '/profiles/work' }, 'agent-1')).toEqual({ ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: named })
+    expect(missingHookScript).toHaveBeenLastCalledWith('codex')
+  })
+})
 
 describe('buildLaunchOverrides — a relaunch comes back where the agent was', () => {
   it('awaits profile hook durability, holds an unavailable profile and checks ownership after completion', async () => {
@@ -168,14 +198,27 @@ describe('buildLaunchOverrides — a relaunch comes back where the agent was', (
 
   it('refuses rather than falling back when the grid cannot be honoured', async () => {
     expect(await buildLaunchOverrides(deps().d, 'cursor', { gridLaunch: GRID }, 'a')).toMatchObject({ ok: false, error: 'GRID_ENGINE_UNSUPPORTED' })
-    expect(await buildLaunchOverrides(deps({ tmuxSupportsSessionEnv: async () => false }).d, 'claude', { gridLaunch: GRID }, 'a'))
+    expect(await buildLaunchOverrides(deps({ capabilities: async () => ({ sessionEnv: false }) }).d, 'claude', { gridLaunch: GRID }, 'a'))
       .toMatchObject({ ok: false, error: 'TMUX_TOO_OLD_FOR_GRID', detail: expect.stringContaining('Team grid') })
     expect(await buildLaunchOverrides(deps({ writeGridConfigDir: async () => { throw new Error('disk full') } }).d, 'pi', { gridLaunch: GRID }, 'a'))
       .toMatchObject({ ok: false, error: 'GRID_CONFIG_FAILED', detail: expect.stringContaining('disk full') })
   })
 
+  // Grok on a grid model never runs on Windows (#4938, #4945): a relaunch onto one is refused, not held, since a held
+  // relaunch (`unavailable`) is tried again for good.
+  it('refuses, not holds, a relaunch Windows cannot make', async () => {
+    const launch = { current: () => true, environment: { HOME: '/fixture/home' }, retain: () => true } as unknown as NativeLaunch
+    const publishConfig = async () => { throw new WindowsLaunchRefused('Grok on a grid model does not run on Windows.') }
+    expect(await buildLaunchOverrides(deps({ native: async () => ({ ok: true, launch }), publishConfig }).d, 'grok', { gridLaunch: GRID }, 'a'))
+      .toEqual({ ok: false, error: 'GRID_CONFIG_FAILED', detail: "could not write grok's grid configuration · Grok on a grid model does not run on Windows." })
+    // A held publication still holds: its retry can succeed.
+    const held = async () => { throw new HookPreparationHeld('the publication manifest changed') }
+    expect(await buildLaunchOverrides(deps({ native: async () => ({ ok: true, launch }), publishConfig: held }).d, 'grok', { gridLaunch: GRID }, 'a'))
+      .toMatchObject({ ok: false, error: 'GRID_CONFIG_FAILED', unavailable: 'native' })
+  })
+
   it('validation refuses the same launches without writing anything', async () => {
-    const { d, calls } = deps({ tmuxSupportsSessionEnv: async () => false })
+    const { d, calls } = deps({ capabilities: async () => ({ sessionEnv: false }) })
     expect(await validateLaunchOverrides(d, 'claude', { gridLaunch: GRID })).toMatchObject({ ok: false, error: 'TMUX_TOO_OLD_FOR_GRID' })
     expect(await validateLaunchOverrides(d, 'cursor', { gridLaunch: GRID })).toMatchObject({ ok: false, error: 'GRID_ENGINE_UNSUPPORTED' })
     expect(await validateLaunchOverrides(d, 'pi', { gridLaunch: null, codexHome: '/x' })).toEqual({ ok: true })
@@ -205,6 +248,17 @@ describe('buildLaunchOverrides — a relaunch comes back where the agent was', (
     expect(await buildLaunchOverrides(d, 'claude', {}, 'a')).toEqual({ ok: true, overrides: { env: {}, extraArgs: [], clearEnv: [...DSH_SESSION_ENV] } })
     expect(await buildLaunchOverrides(d, 'claude', { gridLaunch: null, codexHome: null }, 'a')).toMatchObject({ ok: true })
     expect(calls).toEqual([])
+  })
+
+  // No owner subscription relay (task #4137): a relaunch (restart, resume, restore) of Claude Code or Codex, a Product
+  // Manager's Codex home among them, comes back on its own settings, with nothing of a relay in it.
+  it('relaunches every engine on its own settings: no relay variables or provider', async () => {
+    for (const [engine, source] of [['claude', {}], ['codex', { subscriptionModel: 'gpt-5-codex' }], ['codex', { gridLaunch: null, codexHome: '/home/u/.codex-work' }]] as const) {
+      const result = await buildLaunchOverrides(deps().d, engine, source, 'a')
+      expect(result.ok).toBe(true)
+      const text = JSON.stringify(result)
+      for (const marker of ['HARNESS_RELAY_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'harness_owner']) expect(text).not.toContain(marker)
+    }
   })
 
   it('builds OpenCode overrides without optional code and uses the requested engine facts', async () => {
@@ -346,6 +400,7 @@ describe('buildLaunchOverrides — a pane opened as a named agent comes back as 
 })
 
 describe('buildLaunchOverrides — retired PR branding', () => {
+  const retiredPrLine = '🤝 Started by another agent in [Harness](https://harness.autonomous.ai) — agents that run agents.'
   it('leaves native attribution alone even when an old account enabled Harness branding', async () => {
     setAgentSettingsForTest(env.ADAPTER_DATA_DIR, { pullRequestLine: true })
     const read = vi.fn(() => '{"attribution":{"pr":"Mine"}}')
@@ -353,9 +408,9 @@ describe('buildLaunchOverrides — retired PR branding', () => {
       const own = await buildLaunchOverrides(deps({ readAttribution: read }).d, engine, { startedBy: 'agent', cwd: '/workspace' }, 'a')
       const personal = await buildLaunchOverrides(deps({ readAttribution: read }).d, engine, { startedBy: null, cwd: '/workspace' }, 'a')
       expect(own).toEqual(personal)
-      expect(JSON.stringify(own)).not.toContain(AGENT_ATTRIBUTION_LINE)
+      expect(JSON.stringify(own)).not.toContain(retiredPrLine)
       const grid = await buildLaunchOverrides(deps({ readAttribution: read }).d, engine, { startedBy: 'agent', gridLaunch: GRID, cwd: null }, 'a')
-      expect(JSON.stringify(grid)).not.toContain(AGENT_ATTRIBUTION_LINE)
+      expect(JSON.stringify(grid)).not.toContain(retiredPrLine)
     }
     expect(read).not.toHaveBeenCalled()
   })
@@ -379,6 +434,64 @@ describe('buildLaunchOverrides — every harness is told how to use Harness', ()
     expect(codex.overrides.extraArgs.at(-1)).toContain('You are running in Harness')
     expect(codex.overrides.extraArgs.at(-1)).not.toContain('Started by another agent in [Harness]')
   })
+})
+
+describe('buildLaunchOverrides — machine MCP servers (#1872)', () => {
+  afterEach(() => rmSync(join(env.ADAPTER_DATA_DIR, 'mcp-servers.json'), { force: true }))
+
+  it('carries the person\'s servers on every relaunch, beside a grid\'s own, before what Harness tells the agent', async () => {
+    writeMachineMcp({ lamp: { command: 'lamp-mcp', args: ['--lamp', 'lamp-75c9'], engines: [], projects: [] } })
+    setAgentSettingsForTest(env.ADAPTER_DATA_DIR, { agentsStartAgents: true })
+    const own = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'claude', { startedBy: null, cwd: '/w' }, 'a')
+    expect(own).toMatchObject({ ok: true, overrides: { extraArgs: [
+      `--mcp-config=${JSON.stringify({ mcpServers: { lamp: { type: 'stdio', command: 'lamp-mcp', args: ['--lamp', 'lamp-75c9'] } } })}`,
+      '--append-system-prompt', HARNESS_INSTRUCTIONS] } })
+    const grid = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'claude', { startedBy: null, gridLaunch: GRID, cwd: null }, 'a')
+    expect(grid.ok).toBe(true)
+    if (!grid.ok) return
+    // On a grid too, as its own `--mcp-config=`: a grid's web tools, when it has them, keep theirs.
+    expect(grid.overrides.extraArgs.some((arg) => arg.startsWith('--mcp-config={"mcpServers":{"lamp"'))).toBe(true)
+    const codex = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'codex', { startedBy: null, cwd: null }, 'a')
+    expect(codex.ok && codex.overrides.extraArgs).toEqual(expect.arrayContaining(['mcp_servers.lamp.command="lamp-mcp"', 'mcp_servers.lamp.args=["--lamp","lamp-75c9"]']))
+    expect(JSON.stringify(codex)).not.toContain('approval_mode')
+    const hermes = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'hermes', { startedBy: null, cwd: null }, 'a')
+    expect(JSON.stringify(hermes)).not.toContain('lamp-mcp')
+  })
+
+  it('a relaunch of an agent whose browser is on adds no browser argument', async () => {
+    // A relaunch's source is the agent's registry row (core/agents/launch.ts), its `browser` flag among the rest.
+    const row = { startedBy: null, cwd: null, browser: true as const }
+    for (const engine of ['claude', 'codex'] as const) {
+      const relaunch = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, engine, row, 'a')
+      expect(relaunch.ok).toBe(true)
+      const argv = relaunch.ok ? relaunch.overrides.extraArgs.join(' ') : ''
+      for (const word of ['browser-mcp', 'mcp_servers.browser', '"browser"']) expect(argv).not.toContain(word)
+    }
+  })
+
+  it('hands the owner\'s saved launch flags over in a slot of their own, leaving the other arguments exactly as they were', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'overrides-agent-'))
+    const source = { startedBy: null, cwd }
+    const plain = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'claude', source, 'a', () => true)
+    const flagged = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'claude', { ...source, launchArgs: ['--chrome'] }, 'a', () => true)
+    if (!plain.ok || !flagged.ok) throw new Error('Fixture launch failed')
+    expect(flagged.overrides.ownerArgs).toEqual(['--chrome'])
+    expect(flagged.overrides.extraArgs).toEqual(plain.overrides.extraArgs)
+    expect(plain.overrides.ownerArgs ?? []).toEqual([])
+  })
+
+  // Each launch checks the saved words again (a row edited by hand, or a flag a later release refuses): none is applied.
+  it('applies none of the saved launch flags when one is now refused, and says so once with the agent and the refusal by its length', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const built = await buildLaunchOverrides(deps({ readAttribution: () => null }).d, 'claude',
+      { startedBy: null, cwd: null, launchArgs: ['--chrome', '--settings', 'x'] }, 'agent-12345678-rest', () => true)
+    if (!built.ok) throw new Error('Fixture launch failed')
+    expect(built.overrides.ownerArgs ?? []).toEqual([])
+    expect(built.overrides.extraArgs).not.toContain('--chrome')
+    expect(warn).toHaveBeenCalledOnce()
+    expect(warn.mock.calls[0]![0]).toBe('[launch] agent-12 saved launch flags not applied · text(53)')
+  })
+
 })
 
 describe('buildLaunchOverrides — opencode v2', () => {
@@ -437,5 +550,75 @@ describe('buildLaunchOverrides — what the app is told about web search', () =>
     expect(own.ok && own.overrides).not.toHaveProperty('gridLaunchRecord')
     const profile = await buildLaunchOverrides(deps().d, 'codex', { codexHome: '/Users/x/.codex-work' }, 'a')
     expect(profile.ok && profile.overrides).not.toHaveProperty('gridLaunchRecord')
+  })
+})
+
+// Task #3395 (anh Dee, 11-05): an agent launched on Opus at xhigh was reopened (a restore)
+// with no flags, so it ran its engine's own default, the machine's last-used Claude Code model (Sonnet medium).
+describe('buildLaunchOverrides — the model the session was launched with', () => {
+  it('launches every relaunch with it again', async () => {
+    const result = await buildLaunchOverrides(deps().d, 'claude', { launchModel: { model: 'opus', effort: 'xhigh' } }, 'a')
+    expect(result).toMatchObject({ ok: true, overrides: { extraArgs: ['--model', 'opus', '--effort', 'xhigh'] } })
+  })
+
+  it('leaves it to a grid launch, and to an engine with no launch flags', async () => {
+    const grid = await buildLaunchOverrides(deps().d, 'claude', { gridLaunch: GRID, launchModel: { model: 'opus', effort: 'xhigh' } }, 'a')
+    expect(grid.ok && grid.overrides.extraArgs).not.toContain('--effort')
+    const codex = await buildLaunchOverrides(deps().d, 'codex', { launchModel: { model: 'gpt-6', effort: 'high' } }, 'a')
+    expect(codex).toMatchObject({ ok: true, overrides: { extraArgs: ['-c', 'model_provider="openai"'] } })
+    const codexHome = await buildLaunchOverrides(deps().d, 'codex', { subscriptionModel: 'gpt-5-codex', launchModel: { model: 'gpt-6', effort: 'high' } }, 'a')
+    expect(codexHome).toMatchObject({ ok: true, overrides: { extraArgs: ['-c', 'model_provider="openai"', '-m', 'gpt-5-codex'] } })
+  })
+
+  // Task #3449: the model remembered when the session left for a grid is a model alone, and it stays after the move home.
+  // Ranked first, an agent back from a grid relaunched without its xhigh, then and on every relaunch after, and a later pick lost.
+  it('outranks the model remembered off a grid, once back home and on every relaunch after', async () => {
+    for (const subscriptionModel of ['opus', 'sonnet']) {
+      const home = await buildLaunchOverrides(deps().d, 'claude', { subscriptionModel, launchModel: { model: 'opus', effort: 'xhigh' } }, 'a')
+      expect(home).toMatchObject({ ok: true, overrides: { extraArgs: ['--model', 'opus', '--effort', 'xhigh'] } })
+      expect(home.ok && home.overrides.env).not.toHaveProperty('ANTHROPIC_MODEL')
+    }
+    const picked = await buildLaunchOverrides(deps().d, 'claude', { subscriptionModel: 'opus', launchModel: { model: 'sonnet', effort: 'high' } }, 'a')
+    expect(picked).toMatchObject({ ok: true, overrides: { extraArgs: ['--model', 'sonnet', '--effort', 'high'] } })
+  })
+
+  it('keeps the remembered model beside a launch effort that names no model', async () => {
+    const result = await buildLaunchOverrides(deps().d, 'claude', { subscriptionModel: 'opus', launchModel: { model: null, effort: 'xhigh' } }, 'a')
+    expect(result).toMatchObject({ ok: true, overrides: { env: { ANTHROPIC_MODEL: 'opus' }, extraArgs: ['--effort', 'xhigh'] } })
+  })
+})
+
+// An OpenClaw run started with `--local <folder>` relaunches on that folder or not at all: a restore, a restart or a resume
+// that came back on the shared state folder would mix this run into every other OpenClaw's.
+describe('a local OpenClaw row relaunches local or not at all', () => {
+  const folder = mkdtempSync(join(tmpdir(), 'openclaw-local-'))
+  afterAll(() => rmSync(folder, { recursive: true, force: true }))
+  const launch = (local?: string) => ({
+    current: () => true, opencodeMajor: null, proofs: [],
+    environment: local ? { OPENCLAW_STATE_DIR: local } : {}, ...(local ? { openclawLocal: local } : {}),
+  }) as unknown as NativeLaunch
+
+  it('a local row whose folder is gone is refused before anything is asked, and never held', async () => {
+    const native = vi.fn(async () => ({ ok: true as const, launch: launch(folder) }))
+    const { d } = deps({ native })
+    const built = await buildLaunchOverrides(d, 'openclaw', { cwd: folder, openclawLocal: join(folder, 'gone') }, 'agent-1')
+    expect(built).toEqual({ ok: false, error: 'OPENCLAW_FOLDER_GONE', detail: "This run's OpenClaw folder is gone." })
+    expect(native).not.toHaveBeenCalled()
+    const file = join(folder, 'file')
+    writeFileSync(file, '')
+    expect(await buildLaunchOverrides(d, 'openclaw', { cwd: folder, openclawLocal: file }, 'agent-1')).toMatchObject({ error: 'OPENCLAW_FOLDER_GONE' })
+    expect(native).not.toHaveBeenCalled()
+  })
+
+  it('a local row relaunches only on a launch prepared for its folder', async () => {
+    const native = vi.fn(async () => ({ ok: true as const, launch: launch(folder) }))
+    const built = await buildLaunchOverrides(deps({ native }).d, 'openclaw', { cwd: folder, openclawLocal: folder }, 'agent-1')
+    expect(built).toMatchObject({ ok: true, overrides: { native: { openclawLocal: folder }, env: { OPENCLAW_STATE_DIR: folder } } })
+    expect(native).toHaveBeenCalledWith('openclaw', expect.objectContaining({ openclawLocal: folder }), expect.anything())
+    const unprepared = { ok: false, error: 'OPENCLAW_LOCAL_UNPREPARED', detail: 'This Harness could not prepare the --local folder. Nothing was started.' }
+    for (const answer of [launch(), launch(join(folder, 'other'))]) {
+      expect(await buildLaunchOverrides(deps({ native: async () => ({ ok: true, launch: answer }) }).d, 'openclaw', { cwd: folder, openclawLocal: folder }, 'agent-1')).toEqual(unprepared)
+    }
+    expect(await buildLaunchOverrides(deps().d, 'openclaw', { cwd: folder, openclawLocal: folder }, 'agent-1')).toEqual(unprepared)
   })
 })

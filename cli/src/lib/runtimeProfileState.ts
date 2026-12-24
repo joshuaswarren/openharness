@@ -1,14 +1,16 @@
 /** Eager state/control owner; native interpretation is supplied by engine facets. */
 import { parseRuntimeProfile } from './runtimeProfileWire.js'
 export { parseRuntimeProfile } from './runtimeProfileWire.js'
+import { launchFlagsOf } from './launchFlags.js'
 import type { RegisteredSession } from './registry.js'
-import type { RuntimeFor, RuntimeProfile, RuntimeModelOption, RuntimeState, RuntimeField, RuntimeControl, RuntimeCatalogModel } from '../engines/facets/runtime.js'
+import type { ProfileEvidence, RuntimeFor, RuntimeProfile, RuntimeModelOption, RuntimeState, RuntimeField, RuntimeControl, RuntimeCatalogModel } from '../engines/facets/runtime.js'
 import type { InlineRuntimeContext, InlineRuntimeReader } from '../engines/facets/inlineRuntime.js'
 export type { RuntimeProfile, RuntimeModelOption, RuntimeState, RuntimeField } from '../engines/facets/runtime.js'
-import { encodeRuntimeProfile, record, stripAnsi, transcriptFields, RUNTIME_EFFORTS } from '../engines/kit/runtime.js'
+import { applyProfileEvidence, encodeRuntimeProfile, fillConfiguredEffort, record, showEffort, stripAnsi, transcriptFields, RUNTIME_EFFORTS } from '../engines/kit/runtime.js'
 export { encodeRuntimeProfile, runtimeModelLabel } from '../engines/kit/runtime.js'
 import { engineNow, isOtherEngine, loadEngine } from '../engines/inProcess.js'
 import { processIdentityKey } from './terminalRuntime.js'
+import { errorKind } from './log.js'
 
 const blankState = (): RuntimeState => ({ model: null, effort: null, mode: 'unknown', cliVersion: null, observedAt: null })
 
@@ -39,6 +41,13 @@ const copyControl = (control: RuntimeControl | undefined): RuntimeControl | unde
   ...control, target: { ...control.target },
 }
 
+/** A copy of [session] for an engine to read, with the launch flags only where its process got them (launchFlagsOf). */
+function engineCopy(session: RegisteredSession): RegisteredSession {
+  const copy = { ...session }
+  if (!launchFlagsOf(session)) delete copy.launchModel
+  return copy
+}
+
 export class RuntimeProfileState {
   constructor(private readonly runtimeFor: RuntimeFor,
     private readonly resolve?: (agentId: string) => RegisteredSession | undefined) {}
@@ -47,11 +56,14 @@ export class RuntimeProfileState {
   private readonly waiters = new Map<string, Set<StateWaiter>>()
   private readonly changeTimers = new Map<string, NodeJS.Timeout>()
   private readonly readers = new Map<string, InlineRuntimeReader>()
+  private readonly workspaces = new Map<string, string>()
   private readonly failedReaders = new Set<string>()
   private readonly versions = new WeakMap<RuntimeState, number>()
   private readonly configReads = new WeakMap<RuntimeState, object>()
   private suppressNotifications = 0
   onChanged: ((sessionId: string) => void) | null = null
+  /** A row's version changed. The engines' readers write it on the row itself, so it is stored only once a save is asked for. */
+  onVersion: (() => void) | null = null
 
   private version(state: RuntimeState): number { return this.versions.get(state) ?? 0 }
   private accepted(state: RuntimeState): void { this.versions.set(state, this.version(state) + 1) }
@@ -86,7 +98,7 @@ export class RuntimeProfileState {
       return reader
     } catch (error) {
       this.failedReaders.add(engine)
-      console.warn(`[runtime-profile] ${engine} reader unavailable:`, error instanceof Error ? error.message : String(error))
+      console.warn(`[runtime-profile] ${engine} reader unavailable:`, errorKind(error))
       return null
     }
   }
@@ -121,11 +133,17 @@ export class RuntimeProfileState {
       } }
   }
 
-  private observed(session: RegisteredSession, before: string | null, silent: boolean): boolean {
+  /** What an observation may change of the session, read before it. */
+  private before(session: RegisteredSession): { profile: string | null; version: string | null } {
+    return { profile: this.selectedModel(session), version: session.cliVersion }
+  }
+
+  private observed(session: RegisteredSession, before: { profile: string | null; version: string | null }, silent: boolean): boolean {
     const after = this.selectedModel(session)
+    if (session.cliVersion !== before.version) this.onVersion?.()
     this.wake(session.sessionId)
-    if (!silent && this.suppressNotifications === 0 && before !== after && !this.controls.has(session.sessionId)) this.scheduleChanged(session.sessionId)
-    return before !== after
+    if (!silent && this.suppressNotifications === 0 && before.profile !== after && !this.controls.has(session.sessionId)) this.scheduleChanged(session.sessionId)
+    return before.profile !== after
   }
 
   ingest(session: RegisteredSession, rawLine: string, silent = false): boolean {
@@ -135,19 +153,45 @@ export class RuntimeProfileState {
     let raw: Record<string, unknown> | null
     try { raw = record(JSON.parse(rawLine)) } catch { return false }
     if (!raw) return false
-    const before = this.selectedModel(session)
     const runtime = this.runtimeFor(session.engine)
-    const context = this.observe(this.context(session, silent))
-    if (runtime) runtime.transcript(context, raw)
-    else this.readerNow(session.engine)?.transcript?.(context, raw)
+    if (!runtime) return false
+    const before = this.before(session)
+    runtime.transcript(this.observe(this.context(session, silent)), raw)
     return this.observed(session, before, silent)
+  }
+
+  /**
+   * What another engine's transcript records said of the profile, read in their worker (facets/runtime.ts
+   * `ProfileEvidence`), applied as their readers applied each record here: in order, to the state this keeps.
+   */
+  evidence(session: RegisteredSession, evidence: readonly ProfileEvidence[], silent = false): boolean {
+    const current = this.currentSession(session)
+    if (!current || !evidence.length) return false
+    session = current
+    const before = this.before(session)
+    const context = this.observe(this.context(session, silent))
+    for (const one of evidence) {
+      if (one.workspace !== undefined) {
+        if (one.workspace) this.workspaces.set(session.sessionId, one.workspace)
+        else this.workspaces.delete(session.sessionId)
+      }
+      applyProfileEvidence(context, one)
+    }
+    return this.observed(session, before, silent)
+  }
+
+  /** A fold's evidence, on a fresh state: as `hydrate` reads a transcript's lines, silently. */
+  hydrateEvidence(session: RegisteredSession, evidence: readonly ProfileEvidence[]): void {
+    if (this.unbound(session.sessionId) || !this.currentSession(session)) return
+    this.states.set(session.sessionId, freshState(session))
+    this.evidence(session, evidence, true)
   }
 
   ingestPane(session: RegisteredSession, paneText: string, silent = false): boolean {
     const current = this.currentSession(session)
     if (!current) return false
     session = current
-    const before = this.selectedModel(session)
+    const before = this.before(session)
     const runtime = this.runtimeFor(session.engine)
     const context = this.observe(this.context(session, silent))
     const text = stripAnsi(paneText)
@@ -180,12 +224,10 @@ export class RuntimeProfileState {
     const runtime = this.runtimeFor(session.engine)
     const reader = runtime ? null : await this.reader(session.engine)
     if (!current() || (!runtime?.configuredEffort && !reader?.config)) return false
-    const before = this.selectedModel(session)
-    const context = { ...this.context(session, silent), session: { ...session }, state: { ...state }, control: copyControl(control) }
-    if (runtime?.configuredEffort) {
-      context.state.effort = await runtime.configuredEffort(context.session)
-      context.state.observedAt = Date.now()
-    } else if (!await reader!.config!(context)) return false
+    const before = this.before(session)
+    const context = { ...this.context(session, silent), session: engineCopy(session), state: { ...state }, control: copyControl(control) }
+    if (runtime?.configuredEffort) fillConfiguredEffort(context.state, await runtime.configuredEffort(context.session))
+    else if (!await reader!.config!(context)) return false
     // An optional reader cannot publish into a forgotten/rebound row or replace newer evidence.
     if (!current()) return false
     Object.assign(state, context.state)
@@ -194,8 +236,11 @@ export class RuntimeProfileState {
     return this.observed(session, before, silent)
   }
 
-  supportsControl(session: RegisteredSession): boolean {
-    return !session.gateway && (this.runtimeFor(session.engine)?.supportsControl(session) ?? false)
+  async supportsControl(session: RegisteredSession): Promise<boolean> {
+    if (session.gateway) return false
+    const runtime = this.runtimeFor(session.engine)
+    if (runtime) return runtime.supportsControl(session)
+    return (await this.reader(session.engine))?.supportsControl?.(session) ?? false
   }
 
   effortAllowed(session: RegisteredSession, model: string, effort: string, listed: readonly string[] | null): boolean {
@@ -216,7 +261,7 @@ export class RuntimeProfileState {
   } {
     const previous = this.state(session.sessionId), version = this.version(previous)
     const identity = readIdentity(session), control = this.controls.get(session.sessionId)
-    const stagedSession = { ...session }, stagedControl = copyControl(control)
+    const stagedSession = engineCopy(session), stagedControl = copyControl(control)
     const staged = freshState(session)
     let committed = false, failed = false
     const current = () => !committed && !failed && !this.unbound(session.sessionId)
@@ -225,7 +270,11 @@ export class RuntimeProfileState {
     const commitWith = (install: () => boolean): boolean => {
       if (!current() || !install()) return false
       committed = true
-      this.currentSession(session, identity)!.cliVersion = stagedSession.cliVersion
+      const row = this.currentSession(session, identity)!
+      if (row.cliVersion !== stagedSession.cliVersion) {
+        row.cliVersion = stagedSession.cliVersion
+        this.onVersion?.()
+      }
       if (control) Object.assign(control, stagedControl)
       this.states.set(session.sessionId, staged)
       this.wake(session.sessionId)
@@ -243,10 +292,8 @@ export class RuntimeProfileState {
         if (!current()) return
         try {
           const runtime = this.runtimeFor(stagedSession.engine)
-          if (runtime?.configuredEffort) {
-            staged.effort = await runtime.configuredEffort(stagedSession)
-            staged.observedAt = Date.now()
-          } else if (!runtime) {
+          if (runtime?.configuredEffort) fillConfiguredEffort(staged, await runtime.configuredEffort(stagedSession))
+          else if (!runtime) {
             const reader = await this.reader(stagedSession.engine)
             if (current()) await reader?.config?.({ session: stagedSession, state: staged, control: stagedControl, refreshConfig: () => {} })
           }
@@ -268,6 +315,13 @@ export class RuntimeProfileState {
   async withoutChangeEvents<T>(operation: () => Promise<T>): Promise<T> {
     this.suppressNotifications++
     try { return await operation() } finally { this.suppressNotifications-- }
+  }
+
+  /** The engine's own workspace for this session, when its records named one (the frame's `workspace`): OpenClaw's
+   *  session header. Asked of every frame, so it reads only what is kept: building a frame never loads an engine's code. */
+  workspace(session: RegisteredSession): string | null {
+    if (this.unbound(session.sessionId)) return null
+    return this.workspaces.get(session.sessionId) ?? null
   }
 
   selectedModel(session: RegisteredSession): string | null {
@@ -321,8 +375,7 @@ export class RuntimeProfileState {
   confirmEffort(sessionId: string, effort: string): void {
     if (!EFFORTS.has(effort)) return
     const state = this.state(sessionId)
-    state.effort = effort
-    state.observedAt = Date.now()
+    showEffort(state, effort)
     this.authoritative(state)
     const control = this.controls.get(sessionId)
     if (control) control.effortConfirmed = control.target.effort === effort
@@ -332,8 +385,7 @@ export class RuntimeProfileState {
   confirmControlProfile(target: RuntimeProfile): void {
     const state = this.state(target.sessionId)
     state.model = target.model
-    state.effort = target.effort
-    state.observedAt = Date.now()
+    showEffort(state, target.effort)
     this.authoritative(state)
     const control = this.controls.get(target.sessionId)
     if (control?.target.id === target.id) {
@@ -356,6 +408,7 @@ export class RuntimeProfileState {
 
   forget(sessionId: string): void {
     this.states.delete(sessionId)
+    this.workspaces.delete(sessionId)
     this.controls.delete(sessionId)
     const timer = this.changeTimers.get(sessionId)
     if (timer) clearTimeout(timer)
@@ -371,7 +424,7 @@ export class RuntimeProfileState {
       if (this.states.has(sessionId)) return
       for (const reader of readers) {
         try { reader.forget?.(sessionId) }
-        catch (error) { console.warn(`[runtime-profile] ${reader.engine} cleanup failed:`, error instanceof Error ? error.message : String(error)) }
+        catch (error) { console.warn(`[runtime-profile] ${reader.engine} cleanup failed:`, errorKind(error)) }
       }
     })
   }
@@ -385,7 +438,13 @@ export class RuntimeProfileState {
     // Display-only through a gateway: the empty catalogue IS the mechanism (see the note above), so web
     // renders a static chip and the device picker closes instead of offering a list we cannot enumerate.
     if (session.gateway) return []
-    return this.runtimeFor(session.engine)?.models(session, this.states.get(session.sessionId)) ?? []
+    const runtime = this.runtimeFor(session.engine)
+    if (runtime) return runtime.models(session, this.states.get(session.sessionId))
+    // Another engine lists its own only where its reader can drive a pick into the pane (OpenCode's pickers): a list
+    // nothing can act on is a picker that flashes open and fails.
+    const reader = await this.reader(session.engine)
+    if (!reader?.supportsControl?.(session) || !reader.models) return []
+    return reader.models(this.context(session, true))
   }
 
   private unbound(sessionId: string): boolean {
@@ -464,9 +523,9 @@ export class RuntimeProfileState {
     return reader?.engine === 'commandcode' ? reader.target(sessionId, profileId) : null
   }
 
-  async opencodeCatalog() {
+  async opencodeCatalog(cwd?: string | null) {
     const reader = await this.reader('opencode')
-    return reader?.engine === 'opencode' ? reader.catalog() : []
+    return reader?.engine === 'opencode' ? reader.catalog(cwd) : []
   }
 
   async kiloCatalog() {

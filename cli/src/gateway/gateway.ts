@@ -14,21 +14,22 @@
  * E2EE_REQUIRED. backendSocket.spec.ts and gateway/gateway.spec.ts hold each of them.
  */
 import { env } from '../config/env.js'
-import type { GatewayEvents, GatewayPort, RemoteRole, RemoteTransport } from '../core/api.js'
+import type { BrowserRoute, GatewayEvents, GatewayPort, RemoteRole, RemoteTransport, UsageEvent, WindowRelay } from '../core/api.js'
+import { countUsage } from './usageEvents.js'
 import { launchErrorCode, type ProductUsageLaunchSignal } from '../lib/productUsageSignals.js'
 import type { LaunchErrorCode, ProductUsageMetric } from '../lib/productUsageContract.js'
 import { WINDOW_SURFACES, type LocalWindows, type WindowSurface } from '../lib/windowSurfaces.js'
 import { deviceDump } from '../lib/autonomous-device/dump.js'
-import type { AuthSessionManager } from '../lib/authSession.js'
+import type { AuthSessionManager } from '../lib/authRefresh.js'
 import { shouldReplayCommander } from '../lib/commanderReplay.js'
 import { DEVICE_RECENT_SAFE_FRAME_BYTES, fitRecentReplyPayloadForDevice } from '../lib/deviceRecentTrim.js'
 import { encryptRpcResult, rpcResultType } from '../lib/e2ee/applicationFrames.js'
-import { b64d, fingerprint, isWrapped } from '../lib/e2ee/core.js'
+import { b64d, fingerprint, isWrapped, type WrappedPayload } from '../lib/e2ee/core.js'
 import { E2eeManager, type LinkedPeer, type PairResult } from '../lib/e2ee/manager.js'
 import { MachinePeerStore } from '../lib/e2ee/machinePeers.js'
-import { logFrame, sid } from '../lib/log.js'
+import { errorKind, logFrame, sid } from '../lib/log.js'
 import { BACKEND_ONLY_DOWN_TYPES, GATEWAY_REQUEST_TYPES, isLocalClientId, logSafeType } from '../lib/relayFrames.js'
-import { encodeTerminalHop, TerminalHopDirection, type TerminalBinaryClear } from '../lib/terminalBinary.js'
+import { encodeTerminalHop, TerminalBinaryKind, TerminalHopDirection, type TerminalBinaryClear } from '../lib/terminalBinary.js'
 import {
   TerminalP2pResponderPool,
   TERMINAL_P2P_DOWN_TYPES,
@@ -36,9 +37,18 @@ import {
   type TerminalP2pData,
   type TerminalP2pSignal,
 } from '../lib/terminalP2p.js'
+import { RemoteShareWindows, SHARED_WINDOW_OPEN } from '../sharing/remoteWindows.js'
 import { UpstreamLink } from './upstream.js'
 
 type Frame = Record<string, unknown>
+
+/** The account's own app: a `web` session whose key is paired here, and not because sharing put it there (a guest of
+ *  this machine, or a machine shared with this account). Only it may open the agent browser (core/api.ts
+ *  `mayOpenBrowser`) or a share window (#5592). */
+const isAccountOwner = (role: string | null, peer: { shared?: boolean } | undefined): boolean => role === 'web' && !!peer && !peer.shared
+
+/** Agent browser opens a client may have waiting on its P2P channel: four viewers a browser, with room. */
+const BROWSER_PENDING_OPENS_MAX = 32
 
 export interface RelayGatewayOptions {
   /** Backend-resolved machine id, persisted by the SSO login preflight; in isolated unit tests, the token. */
@@ -48,14 +58,40 @@ export interface RelayGatewayOptions {
   autonomousEnv?: string
   /** The core, as the gateway tells it what happened. */
   core: GatewayEvents
+  /** A harness was shared with this account or taken back (the backend's `harness_shares`): the Share relay's list of
+   *  shared harnesses is stale, so a write invite or a switch to Can view reaches an open guest window at once. */
+  sharesChanged?: () => void
 }
+
+/** Transcript events only the terminal app (`harness tui`, Harness OS) reads in full. Desktop, the web and the phone take
+ *  them only as "the model is working" or to clear a preview line, which the next text, tool or turn end does too; so while
+ *  the account has no terminal app open they stay off the relay (one Desktop's day, 2026-10-30: about 12,700 of its
+ *  170,666 frames). Thinking stays: Desktop's "Starting up…" chip for a resting grid model ends on it. */
+export const TUI_ONLY_EVENTS: ReadonlySet<string> = new Set(['tool_end', 'subagent_finished', 'done', 'context_compact'])
+/** The longest the backend's word that a terminal app is open is taken for (backend bus.ts TUI_OPEN_FOR_MS). */
+export const TUI_OPEN_MAX_MS = 180_000
+/** A machine's live events: what an app viewing it shows as it happens, and none of it read by the backend. While the
+ *  backend counts no app on the machine they stay off the relay, a publish that reached no one (2026-11-02). `turn_started`, `agent_synced` and
+ *  `agent_deleted` are not here: the backend counts turns and keeps the machine's agents from them. An app that connects
+ *  lists the sessions itself, so what was held leaves nothing missing. */
+export const UI_GATED_EVENTS: ReadonlySet<string> = new Set([
+  'text_delta', 'tool_start', 'tool_end', 'user_message', 'thinking_delta', 'thinking_title', 'turn_heartbeat',
+  'agent_activity', 'turn_ended', 'turn_summary', 'subagent_finished', 'done', 'context_compact',
+])
+/** How long a frame from a remote app keeps live events flowing without the backend's count: an app's first frame, its
+ *  E2EE hello, comes before the `__clients` that counts it. */
+export const UI_QUIET_MS = 60_000
+/** How long the backend's "no app views this machine" is believed without being said again. It repeats `__clients` every
+ *  15 s (backend nodeRole PRESENCE_REFRESH_MS); a word six repeats old may come from a backend that stopped counting. */
+export const UI_SNAPSHOT_MAX_MS = 90_000
 
 export class RelayGateway implements GatewayPort {
   /** Optional scalar-only measurement hooks. Never hand a frame or user payload to the collector. */
   productUsage?: {
     launch?(signal: ProductUsageLaunchSignal): void
     counter?(metric: ProductUsageMetric): void
-    presence(active: boolean): void
+    /** [active]: a window is connected; [desktop]: a Desktop window is. */
+    presence(active: boolean, desktop: boolean): void
     opened(surface: WindowSurface): void
     observe(type: 'turn_started' | 'turn_ended' | 'text_delta' | 'error', agent: string, replay: boolean, interrupted?: boolean): void
     /** An agent's launch state as its `agent_synced` frame says it, the failure's code a listed name only. */
@@ -66,9 +102,24 @@ export class RelayGateway implements GatewayPort {
   readonly machineId: string
   private readonly link: UpstreamLink
   private readonly core: GatewayEvents
+  private readonly sharesChanged: () => void
   private readonly terminalP2p: TerminalP2pResponderPool
-  private readonly p2pPendingOpens = new Map<string, Set<string>>()
+  /** The `terminal_open`s a client sent over its P2P channel, by request id, each with the E2EE counter it was
+   *  sealed under: the stream its `terminal_ready` names starts on P2P, decided at that counter. */
+  private readonly p2pPendingOpens = new Map<string, Map<string, number>>()
   private readonly p2pStreams = new Map<string, Set<string>>()
+  /**
+   * Per client and stream, the E2EE counter of the frame that last decided which wire the stream's output
+   * rides. A client seals its frames in the order it decides, whichever wire carries them (one counter
+   * domain for both, lib/e2ee/replayWindow.ts), but the two wires deliver at different speeds: a relay
+   * `terminal_ack` the phone sealed just BEFORE its P2P resync arrived ~100–250ms after it, took the
+   * stream back off P2P, and the phone, seeing output on the relay again, dropped its whole channel and
+   * typed over the relay for ~4s while it dialled again (2026-10-15, `demoted · reason=relay_binary_received`
+   * 0.3–3s after `migrate · done`). A frame sealed before the decision in force is not a decision.
+   */
+  private readonly routeCounters = new Map<string, Map<string, number>>()
+  /** Streams whose stale relay frame has been logged since their last move onto P2P: once is enough. */
+  private readonly staleRouteLogged = new Set<string>()
   /**
    * The terminal streams each remote client has open, as the core's frames to it say: `terminal_ready`
    * opens one, `terminal_closed` ends it. A stream a client moves onto its P2P channel must be one it
@@ -76,8 +127,25 @@ export class RelayGateway implements GatewayPort {
    * closed meanwhile is closed again by the `terminal_closed` that follows it, which takes it off P2P.
    */
   private readonly liveStreams = new Map<string, Set<string>>()
+  /** The `agent_browser_open`s a client sent over its P2P channel, by request id: the stream its result names opens there. */
+  private readonly browserPendingOpens = new Map<string, Set<string>>()
+  /**
+   * Each client's agent browser streams, and the route each opened on, kept apart from the terminal's `p2pStreams`:
+   * a terminal survives a move between wires through its resync and keyframe, and VNC has neither (core/browserStreams.ts).
+   * A stream keeps its route until it closes; when the route goes, the stream ends.
+   */
+  private readonly browserStreams = new Map<string, Map<string, BrowserRoute>>()
   /** Cross-instance commander (device) client count, from backend `__clients` frames. */
   private commanderCount = 0
+  /** Until when a terminal app of the account counts as open, from the backend's `__tui_open`; null until it has said
+   *  (an older backend, a team account, the link not yet back), when every event is relayed as before. */
+  private tuiUntil: number | null = null
+  /** The backend's count of apps viewing this machine, from `__clients`, kept only when the backend says live events may be
+   *  held on it (`uiGate`). null until it has said so (an older backend, or its RELAY_UI_GATE off) and while the link is
+   *  down, when every event is relayed as before. */
+  private uiGate: { ui: number; at: number } | null = null
+  /** When a remote app (not a device, not the backend, not a Share viewer) last sent a frame. */
+  private lastRemoteFrameAt = 0
   /** Subset of commanderCount whose device is ACTIVELY rendering this machine (multi-attach). null = the
    *  backend doesn't send the signal (old build). */
   private commanderActive: number | null = null
@@ -86,6 +154,8 @@ export class RelayGateway implements GatewayPort {
   /** Appends to the device key log waiting for the backend's answer, by requestId. */
   private readonly devlogAppends = new Map<string, (payload: Record<string, unknown> | null) => void>()
   private readonly downChains = new Map<string, Promise<void>>()
+  /** P2P signalling, per connection, apart from `downChains` — see `enqueueDown`. */
+  private readonly signalChains = new Map<string, Promise<void>>()
   /**
    * Remote clients' frames wait here until the core is ready (`openRequests`), each in its connection's own
    * order: the port answers long before start-up has wired every handler, and a request answered in
@@ -100,6 +170,9 @@ export class RelayGateway implements GatewayPort {
   /** The Wi-Fi device sessions whose app said hello to the device service (in the core), by connection:
    *  the ones told, sealed, that they were unpaired (`onIdentityRevoked`). */
   private readonly deviceClients = new Map<string, string>()
+  /** The share windows of the account's own remote apps (#5592); null until the daemon serves them, when an open goes
+   *  to the core like any frame, and the core answers it UNSUPPORTED. */
+  private remoteWindows: RemoteShareWindows | null = null
 
   /** Answers the trust group's roster exchange (`group_sync`); null until the daemon wires it. */
   groupSync: { handle: (peerPub: string, payload: Record<string, unknown>) => Record<string, unknown> } | null = null
@@ -121,15 +194,20 @@ export class RelayGateway implements GatewayPort {
    *  `onUnknownHello`). The hello waits for this, a few seconds at most. */
   onUnknownHello: ((identityPub: string) => Promise<void>) | null = null
 
-  constructor({ machineId, auth, computerId = '', autonomousEnv = 'prod', core }: RelayGatewayOptions) {
+  constructor({ machineId, auth, computerId = '', autonomousEnv = 'prod', core, sharesChanged = () => {} }: RelayGatewayOptions) {
     this.machineId = machineId
     this.core = core
+    this.sharesChanged = sharesChanged
     this.link = new UpstreamLink({
       machineId, auth, computerId, autonomousEnv,
       events: {
         down: (frame, connId) => this.enqueueDown(frame, connId, 'relay'),
-        binary: (connId, clientFrame) => this.enqueueTerminalBinary(connId, clientFrame),
-        up: () => this.onLinkUp?.(),
+        binary: (connId, clientFrame) => this.enqueueTerminalBinary(connId, clientFrame, 'relay'),
+        up: () => {
+          // As the socket opens, before any frame on it: each app whose share window the link took hears that it ended.
+          this.remoteWindows?.linkUp()
+          this.onLinkUp?.()
+        },
         gone: () => this.linkGone(),
         status: (connected) => this.core.status(connected),
         revoked: () => this.core.revoked(),
@@ -146,15 +224,26 @@ export class RelayGateway implements GatewayPort {
       onIdentityPaired: (connId, pub) => { if (this.directDeviceSinks.has(connId)) this.directDevicePins.set(connId, pub) },
       onIdentityRevoked: identity => { this.deviceUnpaired(identity); this.onDirectDeviceRevoked?.(fingerprint(b64d(identity))) },
       onSessionOpened: (connId, role, identity) => {
+        // A new session counts from the start again: a counter kept from the last one would pin its streams.
+        this.forgetRoutes(connId)
+        this.forgetBrowserStreams(connId)
         const peer = this.e2ee.pairedPeers().find(p => p.identityPub === identity)
         this.core.client(connId, {
           role, label: this.e2ee.sessionLabel(connId), identity, direct: this.directDeviceSinks.has(connId),
-          accountOwner: role === 'web' && !!peer && !peer.shared,
+          accountOwner: isAccountOwner(role, peer),
+          ...(peer?.kind === 'machine' && peer.machineId && !peer.shared ? { machineId: peer.machineId } : {}),
           // Trusted only because this machine is shared: that account's guest, never the owner.
           ...(peer?.shared ? { guest: peer.sharedWith ?? '' } : {}),
         })
       },
-      onSessionDropped: (connId) => this.core.client(connId, null),
+      onSessionDropped: (connId) => {
+        // A new hello on the connection drops its session first (manager.ts `answerHello`), and so does its leaving
+        // (`__client_disconnected`): its share window goes with the session it was opened under.
+        this.remoteWindows?.drop(connId)
+        this.forgetRoutes(connId)
+        this.forgetBrowserStreams(connId)
+        this.core.client(connId, null)
+      },
       onPeerLinked: (peer) => {
         // The mutual half of a password link: a machine that proved this one's password is pinned back,
         // so this machine can dial it without that machine's own password.
@@ -183,7 +272,7 @@ export class RelayGateway implements GatewayPort {
     // No reconnect from here on, whatever the socket does while the channels below close.
     this.link.close()
     await this.terminalP2p.stop()
-    this.link.stop()
+    await this.link.stop()
   }
 
   /** The link went down: no device can be watching, and every remote client went with it. */
@@ -193,12 +282,19 @@ export class RelayGateway implements GatewayPort {
     // completing during the gap burns a `claude -p` recap that goes nowhere. attachAdapter always
     // re-pushes the true count via recomputeAndSendClients on reconnect (and 0→N re-fires the replay).
     this.core.linkDown()
+    this.remoteWindows?.close()
     this.setCommanderCount(0, null) // active count is unknown until the next __clients snapshot
     void this.terminalP2p.stop()
     this.p2pPendingOpens.clear()
     this.p2pStreams.clear()
     this.liveStreams.clear()
+    this.routeCounters.clear()
+    this.staleRouteLogged.clear()
+    this.browserPendingOpens.clear()
+    this.browserStreams.clear()
     this.replayCommanderOnNextSnapshot = true
+    this.tuiUntil = null
+    this.uiGate = null
   }
 
   /** The ONE place commander presence changes. Both callers — the `__clients` snapshot and the link going
@@ -231,6 +327,18 @@ export class RelayGateway implements GatewayPort {
     try { this.productUsage?.launch?.(signal) } catch { /* Optional measurement. */ }
   }
 
+  /** What the core tells of a request it measured, counted here under the report's names (gateway/usageEvents.ts). A
+   *  failure costs that event's counts and nothing else, said at most once a minute: work never waits for reporting. */
+  usage(event: UsageEvent): void {
+    try { countUsage(event, (metric) => this.usageCounter(metric), (signal) => this.usageLaunch(signal)) } catch (error) {
+      const at = Date.now()
+      if (at - this.usageFailureSaidAt < 60_000) return
+      this.usageFailureSaidAt = at
+      console.warn(`[usage] a measured request could not be counted: ${errorKind(error)}`)
+    }
+  }
+  private usageFailureSaidAt = -Infinity
+
   usageCounter(metric: ProductUsageMetric): void {
     try { this.productUsage?.counter?.(metric) } catch { /* Work never waits for reporting. */ }
   }
@@ -242,8 +350,31 @@ export class RelayGateway implements GatewayPort {
 
   localClients(windows: LocalWindows): void {
     this.localWindows = windows
-    try { this.productUsage?.presence(windows.desktop + windows.tui > 0) } catch { /* Reporting is optional. */ }
+    try { this.productUsage?.presence(windows.desktop + windows.tui > 0, windows.desktop > 0) } catch { /* Reporting is optional. */ }
     for (const surface of WINDOW_SURFACES) if (windows[surface] === 0) this.link.noLocalClients(surface)
+  }
+
+  /**
+   * One of the account's own remote apps (the phone, which has no daemon) watches and types into a harness another
+   * account shared with it through this computer's Share relay, as a window here does through its local socket (#5592).
+   * From a connection's first `shared_window_open` its frames and bytes go there, never to the core.
+   */
+  serveShareWindows(acquire: NonNullable<WindowRelay['acquireShare']>): void {
+    this.remoteWindows = new RemoteShareWindows({
+      acquire,
+      // To that connection alone, sealed for it, and over the relay only: the window's streams are the owner's, which
+      // this computer's P2P routes know nothing of. Not queued across a reconnect, as a terminal's frames are not.
+      toClient: (connId, type, payload) => {
+        const frame = this.e2ee.wrapTarget(connId, type, payload)
+        if (frame) this.link.sendBestEffort({ t: 'up', targetConnId: connId, webEligible: true, commanderEligible: false, frame })
+      },
+      binaryToClient: (connId, clear) => {
+        const sealed = this.e2ee.wrapTerminalBinary(connId, clear)
+        const packet = sealed ? encodeTerminalHop(TerminalHopDirection.up, connId, sealed) : null
+        if (packet) this.link.sendBinary(packet)
+      },
+      measure: (word) => console.log(`[sharing] ${word}`),
+    })
   }
 
   // ── out, to remote clients ───────────────────────────────────────────────────────────────────────
@@ -252,7 +383,13 @@ export class RelayGateway implements GatewayPort {
    *  [guest]: the guest whose harness the frame is about (the core reads it from the registry). The group
    *  never reaches a guest (manager.ts `groupKeyFor`, backend/src/lib/hub.ts), so its sessions are sent
    *  the frame sealed for each of them. */
-  broadcast(frame: Frame, guest?: string): void {
+  broadcast(frame: Frame, guest?: string, only?: string): void {
+    // One app's alone (core/questions.ts re-announces to an app that joins): sealed for its session, as a guest's
+    // copy is, and not measured.
+    if (only !== undefined) {
+      if (!this.link.servesThisComputerOnly()) this.sealFor(only, frame)
+      return
+    }
     if ((frame.type === 'turn_started' || frame.type === 'turn_ended' || frame.type === 'text_delta' || frame.type === 'error') && typeof frame.agentId === 'string') {
       const interrupted = frame.type === 'turn_ended' && (frame.payload as { aborted?: unknown } | undefined)?.aborted === true
       try { this.productUsage?.observe(frame.type, frame.agentId, frame.replay === true, interrupted) } catch { /* Work continues without metrics. */ }
@@ -271,13 +408,28 @@ export class RelayGateway implements GatewayPort {
       } catch { /* Work continues without metrics. */ }
     }
     if (this.link.servesThisComputerOnly()) return
-    this.link.enqueue({ t: 'up', frame: this.e2ee.wrapUp(frame) })
-    if (guest) {
-      for (const connId of this.e2ee.guestSessions(guest)) {
-        const sealed = this.e2ee.wrapFor(connId, frame)
-        if (sealed) this.link.enqueue({ t: 'up', targetConnId: connId, frame: sealed })
-      }
-    }
+    if (!this.heldForNoTerminalApp(frame.type) && !this.heldForNoUi(frame.type)) this.link.enqueue({ t: 'up', frame: this.e2ee.wrapUp(frame) })
+    if (guest) for (const connId of this.e2ee.guestSessions(guest)) this.sealFor(connId, frame)
+  }
+
+  /** [frame] to one session, sealed for it; nothing when it holds none. */
+  private sealFor(connId: string, frame: Frame): void {
+    const sealed = this.e2ee.wrapFor(connId, frame)
+    if (sealed) this.link.enqueue({ t: 'up', targetConnId: connId, frame: sealed })
+  }
+
+  /** Whether [type] is an event only a terminal app reads and the account has none open now, once the backend has said
+   *  (docs/plans/2026-10-31-live-events-relay-design.md, change 5). A guest's own sealed copy is never held. */
+  private heldForNoTerminalApp(type: unknown): boolean {
+    return this.tuiUntil !== null && Date.now() >= this.tuiUntil && typeof type === 'string' && TUI_ONLY_EVENTS.has(type)
+  }
+
+  /** Whether [type] is a live event and no app can see it now: the backend said it may be held and counts none, and no
+   *  remote app has sent a frame for a minute. A guest's own sealed copy, and every reply and targeted frame, are never held. */
+  private heldForNoUi(type: unknown): boolean {
+    return this.uiGate !== null && this.uiGate.ui === 0 && Date.now() - this.uiGate.at < UI_SNAPSHOT_MAX_MS
+      && Date.now() - this.lastRemoteFrameAt >= UI_QUIET_MS
+      && typeof type === 'string' && UI_GATED_EVENTS.has(type)
   }
 
   /** The guest a remote connection's session is (gateway/sharedTrust.ts), '' when its store did not
@@ -333,6 +485,7 @@ export class RelayGateway implements GatewayPort {
   terminal(connId: string, type: string, payload: Record<string, unknown>): boolean {
     const frame = this.e2ee.wrapTarget(connId, type, payload)
     if (!frame) return false
+    if (type.startsWith('agent_browser_')) return this.browserFrame(connId, type, payload, frame)
     this.noteLiveStream(connId, type, payload)
     if (this.routeTerminalOutputToP2p(connId, type, payload)) {
       if (this.terminalP2p.send(connId, JSON.stringify(frame))) return true
@@ -350,6 +503,7 @@ export class RelayGateway implements GatewayPort {
   /** Pairwise-encrypted binary terminal output/keyframe. The hop prefix exposes
    * only connId and direction to the opaque backend relay. */
   terminalBinary(connId: string, clear: TerminalBinaryClear): boolean {
+    if (clear.kind === TerminalBinaryKind.browser) return this.browserBinary(connId, clear)
     const clientFrame = this.e2ee.wrapTerminalBinary(connId, clear)
     if (!clientFrame) return false
     if (this.p2pStreams.get(connId)?.has(clear.streamId)) {
@@ -425,39 +579,61 @@ export class RelayGateway implements GatewayPort {
 
   // ── in, from remote clients ──────────────────────────────────────────────────────────────────────
 
+  /**
+   * A client's frame, in its connection's order. P2P signalling has an order of its own: answering an offer
+   * awaits a STUN race and ICE gathering (0.1–0.7s, 5s behind a dead STUN server), and in line with the
+   * rest it held every frame the client sent after it. An offer and its candidates still go one at a time,
+   * so a candidate never reaches a responder its offer has not built yet; a disconnect racing an offer is
+   * the pool's to settle (`offerSeq`, `stillCurrent`).
+   */
   private enqueueDown(frame: Frame, connId: string, transport: RemoteTransport): void {
     const key = connId || '__backend__'
-    const previous = this.downChains.get(key) ?? Promise.resolve()
+    const chains = TERMINAL_P2P_SIGNAL_TYPES.has(frame.type as string) ? this.signalChains : this.downChains
+    const previous = chains.get(key) ?? Promise.resolve()
     const next = previous
       .catch(() => { /* prior failure is already logged */ })
       .then(() => this.requestGate)
       .then(() => this.dispatchDown(frame, connId, transport))
       .catch((err) => {
-        console.error('[backend] down-frame dispatch failed:', err instanceof Error ? err.message : err)
+        console.error('[backend] down-frame dispatch failed:', errorKind(err))
       })
       .finally(() => {
-        if (this.downChains.get(key) === next) this.downChains.delete(key)
+        if (chains.get(key) === next) chains.delete(key)
       })
-    this.downChains.set(key, next)
+    chains.set(key, next)
   }
 
-  private enqueueTerminalBinary(connId: string, raw: Uint8Array): void {
-    const key = connId || '__backend__'
-    const previous = this.downChains.get(key) ?? Promise.resolve()
-    const next = previous
-      .catch(() => { /* prior failure is already logged */ })
-      .then(async () => {
-        const clear = this.e2ee.unwrapTerminalBinary(connId, raw)
-        if (clear) await this.core.binary(connId, clear)
-        else { const gone = this.e2ee.terminalSessionGone(connId, raw); if (gone) this.sendTo(connId, gone) }
+  /**
+   * A client's terminal bytes (keystrokes, a paste, an upload's chunks): opened as they arrive, in the order
+   * they arrive, and handed to the core at once. They used to wait in line behind the connection's JSON
+   * frames, and with them behind whatever those awaited: a P2P offer's answer here, and in one process
+   * (`HARNESSD_SERVICES=none`) the core's own handling of each frame, a resize's keyframe included.
+   * Nothing a JSON frame does is a precondition for a keystroke: a stream exists only once the client was
+   * told so (`terminal_ready`), the session that opens these bytes only once it was welcomed, and the
+   * core keeps each stream's bytes in their order (backendSocket.ts `enqueueTerminalBinary`). Opened here
+   * rather than later, a hello that replaces this connection's session cannot leave the bytes sealed under
+   * the old one unopenable.
+   */
+  private enqueueTerminalBinary(connId: string, raw: Uint8Array, via: RemoteTransport = 'relay'): void {
+    try {
+      const clear = this.e2ee.unwrapTerminalBinary(connId, raw)
+      if (!clear) { const gone = this.e2ee.terminalSessionGone(connId, raw); if (gone) this.sendTo(connId, gone); return }
+      if (env.TYPING_TRACE && (clear.kind === TerminalBinaryKind.input || clear.kind === TerminalBinaryKind.paste)) {
+        console.log(`[typing] in conn=${sid(connId)} stream=${sid(clear.streamId)} ${clear.kind === TerminalBinaryKind.paste ? 'paste' : `seq=${clear.seq}`} ${clear.bytes.length}B via=${via}`)
+      }
+      // A share window's connection: its bytes go to its window, or nowhere (#5592).
+      if (this.remoteWindows?.holds(connId)) {
+        void this.remoteWindows.binary(connId, clear).catch((err) => {
+          console.error('[sharing] remote window bytes failed:', errorKind(err))
+        })
+        return
+      }
+      void Promise.resolve(this.core.binary(connId, clear)).catch((err) => {
+        console.error('[backend] binary terminal dispatch failed:', errorKind(err))
       })
-      .catch((err) => {
-        console.error('[backend] binary terminal dispatch failed:', err instanceof Error ? err.message : err)
-      })
-      .finally(() => {
-        if (this.downChains.get(key) === next) this.downChains.delete(key)
-      })
-    this.downChains.set(key, next)
+    } catch (err) {
+      console.error('[backend] binary terminal dispatch failed:', errorKind(err))
+    }
   }
 
   /**
@@ -492,7 +668,13 @@ export class RelayGateway implements GatewayPort {
       await this.core.observer(connId, type, (frame.payload ?? {}) as Record<string, unknown>)
       return
     }
-    if (type.startsWith('observer_')) return
+    // Share's own frames reach nothing here but a share window: a connection that asked for one sends its shared agent's
+    // Chat and comments to it (#5676), sealed, through the E2EE gate below; any other is dropped.
+    if (type.startsWith('observer_') && !this.remoteWindows?.holds(connId)) return
+    // An app that connects sends its E2EE hello first, before the backend's next `__clients` counts it: live events flow
+    // again from that frame on, so it misses nothing it could open. The backend's own frames (connId '' or `__`) and a
+    // device's are no app viewing. A reconnecting device's hello, before it is known as one, opens it for a minute.
+    if (connId && !type.startsWith('__') && !this.isDeviceConn(connId)) this.lastRemoteFrameAt = Date.now()
     // E2EE control frames (pairing/handshake) are handled by the manager, never as node RPCs.
     if (type.startsWith('e2e_')) {
       const deviceBefore = deviceDump.enabled && (this.isDeviceConn(connId) || (type === 'e2e_pair_intent' && (frame.payload as { role?: unknown } | undefined)?.role === 'device'))
@@ -503,7 +685,9 @@ export class RelayGateway implements GatewayPort {
       return
     }
     if (type === 'autonomous_device_request') {
-      await this.deviceRequest(connId, frame)
+      // Taken before the E2EE gate below, and so before a share window's hold (#5592): a connection that asked for one
+      // reaches its window or nothing, never the device service in the core.
+      if (!this.remoteWindows?.holds(connId)) await this.deviceRequest(connId, frame)
       return
     }
     // ⚠️ Default-deny: the relay is NOT trusted. A frame is acted on only if it opens under this connId's
@@ -542,6 +726,25 @@ export class RelayGateway implements GatewayPort {
     // Opened under this connection's session, so it has one: its role is who asked.
     const role = this.e2ee.sessionRole(connId) as RemoteRole
     if (deviceDump.enabled && role === 'device') deviceDump.record('in', 'legacy', connId, opened)
+    // A share window's (#5592): from its first open, whatever the answer, what the connection sends goes to its window or
+    // nowhere, P2P signals too, so no direct link carries its streams. Who asks is the session's word, never the frame's.
+    if (this.remoteWindows && (type === SHARED_WINDOW_OPEN || this.remoteWindows.holds(connId))) {
+      let sent: Promise<void>
+      if (type === SHARED_WINDOW_OPEN) {
+        // Read for an open alone: it copies and searches the paired peers, and a held connection's other frames come at
+        // its terminal's pace.
+        const identity = this.e2ee.sessionIdentity(connId)
+        const peer = this.e2ee.pairedPeers().find((p) => p.identityPub === identity)
+        sent = this.remoteWindows.open(connId, opened, { accountOwner: isAccountOwner(role, peer), transport })
+      } else sent = this.remoteWindows.frame(connId, opened)
+      // Not in the connection's line: an open waits for the share list and the owner's welcome, 15 s or more (relay.ts),
+      // and there it would hold the connection's leaving and its next hello behind it. The window still takes its frames
+      // in the order they came: it hands each on before it awaits anything.
+      void sent.catch((err) => {
+        console.error('[sharing] remote window frame failed:', errorKind(err))
+      })
+      return
+    }
     if (TERMINAL_P2P_SIGNAL_TYPES.has(type)) {
       await this.terminalP2p.handleSignal(connId, type, opened.payload)
       return
@@ -568,7 +771,9 @@ export class RelayGateway implements GatewayPort {
       await this.manage(connId, type, payload)
       return
     }
-    if (type.startsWith('terminal_')) this.noteTerminalInputRoute(connId, type, payload, transport)
+    // `unwrapDown` opened it, so its envelope counter is a number.
+    if (type.startsWith('terminal_')) this.noteTerminalInputRoute(connId, type, payload, transport, (frame.payload as WrappedPayload).__e2e.n)
+    else if (type === 'agent_browser_open') this.noteBrowserOpen(connId, payload, transport)
     await this.core.frame(connId, opened, transport, role)
   }
 
@@ -577,7 +782,9 @@ export class RelayGateway implements GatewayPort {
     // Cross-instance client snapshot. Generation detects leave/join cycles that coalesce to the same
     // count; count rise remains the compatibility fallback for older backends.
     if (type === '__clients') {
-      const payload = (frame.payload ?? {}) as { commander?: number; commanderActive?: number; commanderJoinGeneration?: number }
+      const payload = (frame.payload ?? {}) as { ui?: number; commander?: number; commanderActive?: number; commanderJoinGeneration?: number; uiGate?: unknown }
+      // A count that is no number is never 0, so it holds nothing.
+      this.uiGate = payload.uiGate === true ? { ui: Number(payload.ui ?? 0), at: Date.now() } : null
       const commander = Number(payload.commander ?? 0)
       const rawGeneration = payload.commanderJoinGeneration
       const generation = typeof rawGeneration === 'number' && Number.isSafeInteger(rawGeneration) && rawGeneration >= 0
@@ -598,6 +805,12 @@ export class RelayGateway implements GatewayPort {
       }
       return
     }
+    // A terminal app of the account is open for `forMs` (backend bus.ts noteTuiPresence), or none is (0).
+    if (type === '__tui_open') {
+      const forMs = Number((frame.payload as { forMs?: unknown } | undefined)?.forMs)
+      this.tuiUntil = Date.now() + (Number.isFinite(forMs) && forMs > 0 ? Math.min(forMs, TUI_OPEN_MAX_MS) : 0)
+      return
+    }
     if (type === '__client_disconnected') {
       // The backend is authoritative for the outer connId. Drop both kinds of
       // connection-scoped state immediately; otherwise a dead Desktop keeps a
@@ -608,11 +821,20 @@ export class RelayGateway implements GatewayPort {
       this.p2pPendingOpens.delete(connId)
       this.p2pStreams.delete(connId)
       this.liveStreams.delete(connId)
+      this.forgetRoutes(connId)
+      this.forgetBrowserStreams(connId)
       await this.core.disconnected(connId)
       return
     }
     // Other backend-hub internal control frames (__clients_dirty) — not for us; drop silently.
     if (type.startsWith('__')) return
+
+    // The relay dropped one of this machine's browser frames over its budget (backend lib/adapterWs.ts). It cannot
+    // say whose: the stream is inside the ciphertext.
+    if (type === 'agent_browser_transport_error') {
+      this.core.browserTransportError()
+      return
+    }
 
     // The machine was deleted/revoked from the web → stop for good (don't reconnect) and let the CLI
     // clear the saved token. Closing the link blocks the reconnect that would otherwise fire on socket drop.
@@ -671,6 +893,8 @@ export class RelayGateway implements GatewayPort {
     // push is why it does not have to poll for that. Backend-only for the same reason as desk_changed.
     if (type === 'machines_changed') {
       const reason = (typeof frame.payload === 'object' && frame.payload !== null ? (frame.payload as { reason?: unknown }).reason : undefined)
+      // Before the windows hear it: one that re-reads at once then finds the relay's list already in doubt.
+      if (reason === 'harness_shares') this.sharesChanged()
       this.core.notice({ type: 'machines_changed', reason: typeof reason === 'string' ? reason : 'updated' })
       return
     }
@@ -737,7 +961,7 @@ export class RelayGateway implements GatewayPort {
           return
       }
     } catch (err) {
-      console.error(`[backend] dispatch ${type} failed:`, err)
+      console.error(`[backend] dispatch ${type} failed:`, errorKind(err))
       if (payload.requestId !== undefined) this.reply(connId, type, payload.requestId, { error: 'INTERNAL' })
     }
   }
@@ -759,7 +983,7 @@ export class RelayGateway implements GatewayPort {
       return
     }
     if (data.length > 512 * 1024) return
-    this.enqueueTerminalBinary(connId, data)
+    this.enqueueTerminalBinary(connId, data, 'p2p')
   }
 
   /** What the core has told a remote client about its terminal streams: one opened, one closed. */
@@ -774,50 +998,102 @@ export class RelayGateway implements GatewayPort {
       const streams = this.liveStreams.get(connId)
       streams?.delete(streamId)
       if (streams?.size === 0) this.liveStreams.delete(connId)
+      this.forgetRoutes(connId, streamId)
     }
   }
 
+  /**
+   * Which wire a client's frame says its stream's output should ride, read from the frame's E2EE
+   * [counter] — see `routeCounters`. Only a frame sealed AFTER the decision in force can change it:
+   * - a `terminal_resync` over P2P moves a live stream onto P2P (live migration: remoteRelay.ts and the
+   *   phone send a SECOND resync over the channel once it is ready, after the first, over the relay,
+   *   drained and snapshotted the stream). The live-stream check guards against promoting a streamId
+   *   whose pane was closed in the same instant the migration was in flight;
+   * - any `terminal_*` frame for the stream over the relay moves it back: a client demotes with a relay
+   *   resync, or, for one stream, by simply sending its next frame (an ack, `terminal_alive`) over the relay.
+   * A relay frame sealed before the stream moved onto P2P changes nothing, and neither does a P2P frame
+   * sealed before the client moved it back.
+   */
   private noteTerminalInputRoute(
     connId: string,
     type: string,
     payload: Record<string, unknown>,
     transport: RemoteTransport,
+    counter: number,
   ): void {
     if (type === 'terminal_open' && typeof payload.requestId === 'string') {
       let pending = this.p2pPendingOpens.get(connId)
-      if (!pending) { pending = new Set(); this.p2pPendingOpens.set(connId, pending) }
-      if (transport === 'p2p') pending.add(payload.requestId)
+      if (!pending) { pending = new Map(); this.p2pPendingOpens.set(connId, pending) }
+      if (transport === 'p2p') pending.set(payload.requestId, counter)
       else pending.delete(payload.requestId)
       return
     }
     const streamId = typeof payload.streamId === 'string' ? payload.streamId : ''
-    // Live-migration promotion: the client's remoteRelay.ts sends a SECOND terminal_resync over p2p
-    // (after the first one, over relay, already drained/snapshotted the stream) once its own p2p
-    // channel is ready — arriving here is our signal to start routing this stream's OUTPUT over p2p
-    // too, mirroring what the client just did on its side. The live-stream check guards against
-    // promoting a streamId whose pane was closed in the same instant the migration was in flight.
-    if (type === 'terminal_resync' && transport === 'p2p' && streamId
-      && this.liveStreams.get(connId)?.has(streamId)) {
-      let streams = this.p2pStreams.get(connId)
-      if (!streams) { streams = new Set(); this.p2pStreams.set(connId, streams) }
-      streams.add(streamId)
+    // Only a stream the core told this client it has has a route to decide (and a counter worth keeping).
+    if (!streamId || !this.liveStreams.get(connId)?.has(streamId)) return
+    const decided = this.routeCounters.get(connId)?.get(streamId) ?? -1
+    if (counter <= decided) {
+      if (transport !== 'p2p' && this.p2pStreams.get(connId)?.has(streamId)) this.logStaleRoute(connId, streamId, type, counter, decided)
       return
     }
-    if (transport !== 'p2p' && streamId) this.p2pStreams.get(connId)?.delete(streamId)
+    if (type === 'terminal_resync' && transport === 'p2p') {
+      this.routeToP2p(connId, streamId, counter, 'terminal_resync')
+      return
+    }
+    if (transport === 'p2p') return
+    this.decideRoute(connId, streamId, counter)
+    if (this.p2pStreams.get(connId)?.delete(streamId)) {
+      if (this.p2pStreams.get(connId)!.size === 0) this.p2pStreams.delete(connId)
+      console.log(`[terminal-p2p] conn=${sid(connId)} stream=${sid(streamId)} route=relay by=${logSafeType(type)} n=${counter}`)
+    }
+  }
+
+  private routeToP2p(connId: string, streamId: string, counter: number, by: string): void {
+    this.decideRoute(connId, streamId, counter)
+    this.staleRouteLogged.delete(`${connId}\0${streamId}`)
+    let streams = this.p2pStreams.get(connId)
+    if (!streams) { streams = new Set(); this.p2pStreams.set(connId, streams) }
+    if (streams.has(streamId)) return
+    streams.add(streamId)
+    console.log(`[terminal-p2p] conn=${sid(connId)} stream=${sid(streamId)} route=p2p by=${by} n=${counter}`)
+  }
+
+  private decideRoute(connId: string, streamId: string, counter: number): void {
+    let streams = this.routeCounters.get(connId)
+    if (!streams) { streams = new Map(); this.routeCounters.set(connId, streams) }
+    streams.set(streamId, counter)
+  }
+
+  /** A relay frame sealed before its stream moved onto P2P, kept from undoing the move: said once per move. */
+  private logStaleRoute(connId: string, streamId: string, type: string, counter: number, decided: number): void {
+    const key = `${connId}\0${streamId}`
+    if (this.staleRouteLogged.has(key)) return
+    this.staleRouteLogged.add(key)
+    console.log(`[terminal-p2p] conn=${sid(connId)} stream=${sid(streamId)} kept on p2p: relay ${logSafeType(type)} n=${counter} was sealed before the move (n=${decided})`)
+  }
+
+  /** Forget the routing decisions for one stream, or for every stream of a connection. */
+  private forgetRoutes(connId: string, streamId?: string): void {
+    if (streamId === undefined) {
+      this.routeCounters.delete(connId)
+      for (const key of this.staleRouteLogged) if (key.startsWith(`${connId}\0`)) this.staleRouteLogged.delete(key)
+      return
+    }
+    const streams = this.routeCounters.get(connId)
+    streams?.delete(streamId)
+    if (streams?.size === 0) this.routeCounters.delete(connId)
+    this.staleRouteLogged.delete(`${connId}\0${streamId}`)
   }
 
   private routeTerminalOutputToP2p(connId: string, type: string, payload: Record<string, unknown>): boolean {
     const requestId = typeof payload.requestId === 'string' ? payload.requestId : ''
     const streamId = typeof payload.streamId === 'string' ? payload.streamId : ''
     const pending = this.p2pPendingOpens.get(connId)
-    if ((type === 'terminal_ready' || type === 'terminal_error') && requestId && pending?.has(requestId)) {
-      pending.delete(requestId)
-      if (pending.size === 0) this.p2pPendingOpens.delete(connId)
-      if (type === 'terminal_ready' && streamId) {
-        let streams = this.p2pStreams.get(connId)
-        if (!streams) { streams = new Set(); this.p2pStreams.set(connId, streams) }
-        streams.add(streamId)
-      }
+    const openedAt = requestId ? pending?.get(requestId) : undefined
+    if ((type === 'terminal_ready' || type === 'terminal_error') && openedAt !== undefined) {
+      pending!.delete(requestId)
+      if (pending!.size === 0) this.p2pPendingOpens.delete(connId)
+      if (type === 'terminal_ready' && streamId) this.routeToP2p(connId, streamId, openedAt, 'terminal_open')
       return true
     }
     const streams = this.p2pStreams.get(connId)
@@ -832,7 +1108,86 @@ export class RelayGateway implements GatewayPort {
   private demoteP2pConnection(connId: string, reason: string): void {
     this.p2pPendingOpens.delete(connId)
     this.p2pStreams.delete(connId)
-    console.warn(`[terminal-p2p] conn=${sid(connId)} fallback=relay reason=${reason}`)
+    this.forgetRoutes(connId)
+    this.browserPendingOpens.delete(connId)
+    // A browser stream never falls back to the relay with its terminals: it ends, and its panel opens a new one.
+    const browser = this.browserStreams.get(connId)
+    const lost = browser ? [...browser].filter(([, route]) => route !== 'relay').map(([streamId]) => streamId) : []
+    for (const streamId of lost) browser!.delete(streamId)
+    if (browser?.size === 0) this.browserStreams.delete(connId)
+    console.warn(`[terminal-p2p] conn=${sid(connId)} fallback=relay reason=${reason}${lost.length ? ` browser_streams_closed=${lost.length}` : ''}`)
+    for (const streamId of lost) this.core.browserRouteLost(streamId)
+  }
+
+  // ── agent browser streams, each on the route it opened on ─────────────────────────────────────────
+
+  /** An open over the client's P2P channel opens its stream there. Bounded: the core answers every open. */
+  private noteBrowserOpen(connId: string, payload: Record<string, unknown>, transport: RemoteTransport): void {
+    const requestId = typeof payload.requestId === 'string' ? payload.requestId : ''
+    if (!requestId) return
+    let pending = this.browserPendingOpens.get(connId)
+    if (transport !== 'p2p') {
+      pending?.delete(requestId)
+      return
+    }
+    if (!pending) { pending = new Set(); this.browserPendingOpens.set(connId, pending) }
+    if (pending.size >= BROWSER_PENDING_OPENS_MAX) pending.delete(pending.values().next().value!)
+    pending.add(requestId)
+  }
+
+  /** A browser stream's control frame to its client: on the stream's own route, the open's result fixing it. A frame
+   *  the direct link refuses goes over the relay, ahead of the closes the lost link raises. */
+  private browserFrame(connId: string, type: string, payload: Record<string, unknown>, frame: Frame): boolean {
+    const streamId = typeof payload.streamId === 'string' ? payload.streamId : ''
+    let route: BrowserRoute | undefined
+    if (type === 'agent_browser_open_result') {
+      const requestId = typeof payload.requestId === 'string' ? payload.requestId : ''
+      const pending = this.browserPendingOpens.get(connId)
+      const opened = !!requestId && pending?.delete(requestId) === true
+      if (pending?.size === 0) this.browserPendingOpens.delete(connId)
+      // A link the responder cannot classify is paced as TURN, which is billed per GB.
+      route = !opened ? 'relay' : this.terminalP2p.transport(connId) === 'direct' ? 'direct' : 'turn'
+      if (streamId) {
+        let streams = this.browserStreams.get(connId)
+        if (!streams) { streams = new Map(); this.browserStreams.set(connId, streams) }
+        streams.set(streamId, route)
+        this.core.browserRoute(streamId, route)
+      }
+    } else {
+      const streams = this.browserStreams.get(connId)
+      route = streams?.get(streamId)
+      if (type === 'agent_browser_close' && streams?.delete(streamId) && streams.size === 0) this.browserStreams.delete(connId)
+    }
+    const direct = route === 'direct' || route === 'turn'
+    if (direct && this.terminalP2p.send(connId, JSON.stringify(frame))) return true
+    const sent = this.link.sendBestEffort({ t: 'up', targetConnId: connId, webEligible: true, commanderEligible: false, frame })
+    if (direct) this.demoteP2pConnection(connId, 'send_failed')
+    return sent
+  }
+
+  /**
+   * A browser stream's screen bytes, on its route only. One that cannot go (the direct link refused it, there is no
+   * session, the relay socket is closed, or the stream has no route here) is dropped and its stream told to end: a
+   * hole in a VNC stream corrupts it, and a move onto the other wire would reorder it.
+   */
+  private browserBinary(connId: string, clear: TerminalBinaryClear): boolean {
+    const route = this.browserStreams.get(connId)?.get(clear.streamId)
+    const sealed = route ? this.e2ee.wrapTerminalBinary(connId, clear) : null
+    if (sealed && route !== 'relay') {
+      if (this.terminalP2p.send(connId, Buffer.from(sealed))) return true
+      // The demotion ends this stream with every other one on the link.
+      this.demoteP2pConnection(connId, 'send_failed')
+      return false
+    }
+    const packet = sealed ? encodeTerminalHop(TerminalHopDirection.up, connId, sealed) : null
+    if (packet && this.link.sendBinary(packet)) return true
+    this.core.browserRouteLost(clear.streamId)
+    return false
+  }
+
+  private forgetBrowserStreams(connId: string): void {
+    this.browserPendingOpens.delete(connId)
+    this.browserStreams.delete(connId)
   }
 
   // ── the Wi-Fi device's direct links, which ride the same E2EE sessions ──────────────────────────
@@ -882,6 +1237,16 @@ export class RelayGateway implements GatewayPort {
   deviceClient(connId: string, identity: string | null): void {
     if (identity) this.deviceClients.set(connId, identity)
     else this.deviceClients.delete(connId)
+  }
+
+  /** The Wi-Fi device sessions on a direct link whose app said hello, each still its identity's device's session:
+   *  what `harness autonomous-device status` counts. */
+  directDeviceSessions(): number {
+    let count = 0
+    for (const [connId, identity] of this.deviceClients) {
+      if (this.directDeviceSinks.has(connId) && this.e2ee.sessionRole(connId) === 'device' && this.e2ee.sessionIdentity(connId) === identity) count++
+    }
+    return count
   }
 
   /**

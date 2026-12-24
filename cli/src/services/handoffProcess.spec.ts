@@ -11,9 +11,12 @@ import type { PreparedHandoff } from '../lib/handoffAuthority.js'
 import { startHandoff } from './handoff.js'
 import { handoffCoreApi, runHandoffService } from './handoffProcess.js'
 import { runServiceProcess, type ServiceProcessOptions } from './process.js'
+import { LOADED_HANDOFF_LIMITS, LOADED_HANDOFF_MS, LOADED_HANDOFF_TEST_MS } from '../testing/handoffLimits.js'
 
 vi.mock('./process.js', () => ({ runServiceProcess: vi.fn(() => ({ stop: vi.fn() })) }))
 // The SQLite binding, faked: an OpenCode store with one turn in it, and a count of the times it was loaded.
+// `ses_handoff1` is an OpenCode 1 conversation (message and part rows, nothing in session_message) and
+// `ses_handoff2` an OpenCode 2 one (session_message rows only).
 const binding = vi.hoisted(() => ({ loads: 0, reads: [] as Array<{ path: string; sql: string; params: unknown[] }> }))
 vi.mock('../lib/sqliteBuiltin.js', () => {
   binding.loads++
@@ -22,6 +25,14 @@ vi.mock('../lib/sqliteBuiltin.js', () => {
     builtinSqlite: () => class {},
     readBuiltin: (_database: unknown, path: string, sql: string, params: unknown[]) => {
       binding.reads.push({ path, sql, params })
+      if (sql.includes('FROM session_message')) {
+        const v2 = (id: string, type: string, seq: number, data: Record<string, unknown>) => ({ mid: id, mtype: type, mseq: seq, mtc: seq, mdata: JSON.stringify(data) })
+        return { ok: true, via: 'builtin', rows: params[0] === 'ses_handoff2' ? [
+          v2('msg_1', 'user', 0, { text: 'add a search box' }),
+          v2('msg_2', 'assistant', 1, { content: [{ type: 'text', text: 'Added the search box.' }], finish: 'stop' }),
+          v2('msg_3', 'idle', 2, { outcome: 'succeeded' }),
+        ] : [] }
+      }
       return { ok: true, via: 'builtin', rows: [
         { mid: 'msg_1', mtc: 1, mdata: JSON.stringify({ role: 'user' }), pid: 'prt_1', pdata: part('text', 'add a login page') },
         { mid: 'msg_2', mtc: 2, mdata: JSON.stringify({ role: 'assistant' }), pid: 'prt_2', pdata: part('text', 'Added the login page.') },
@@ -99,6 +110,7 @@ describe('the handoff in the edge host', () => {
       start: core => { api = core; return { agent_handoff_prepare: async () => ({ value: await core.conversations.resolve('a') }) } },
     })
     expect(options).toMatchObject({ name: 'handoff', socketPath: '/data/daemon-1.sock', machineId: 'm', token: 't' })
+    expect(api.daemon.machineId()).toBe('m')
     await expect(api.conversations.resolve('a')).rejects.toMatchObject({ code: 'HANDOFF_UNAVAILABLE' })
     const query = vi.fn(async () => ({ value: { agentId: 'a' } }))
     options.onConnected!({ query })
@@ -119,11 +131,12 @@ describe('the handoff in the edge host', () => {
       const agents: Record<string, Record<string, unknown>> = {
         claude: { agentId: 'claude-1', sessionId: 's1', engine: 'claude', cwd: ws, transcriptPath: null, registeredAt: Date.now() - 60_000 },
         opencode: { agentId: 'opencode-1', sessionId: 'ses_handoff1', engine: 'opencode', cwd: ws, transcriptPath: null, registeredAt: Date.now() - 60_000 },
+        opencode2: { agentId: 'opencode-2', sessionId: 'ses_handoff2', engine: 'opencode', cwd: ws, transcriptPath: null, registeredAt: Date.now() - 60_000 },
       }
       const publicationErrors: unknown[] = []
       const commit = createHandoffPublisher({ directory: join(ws, 'daemon-data'),
         resolve: id => Object.values(agents).find(agent => agent.agentId === id) as never,
-        ownedByOther: () => false, isRecentlyDeleted: () => false })
+        ownedByOther: () => false, isRecentlyDeleted: () => false, deadlineMs: LOADED_HANDOFF_MS })
       const publish = async (prepared: PreparedHandoff) => {
         try { return await commit(prepared, { current: () => true }) } catch (error) { publicationErrors.push(error); throw error }
       }
@@ -134,20 +147,35 @@ describe('the handoff in the edge host', () => {
       // The eager SQLite module does not open a database for a file-backed conversation.
       expect(core.transcripts.databaseHistory(agents.claude as never)).toBeUndefined()
       expect(core.transcripts.databaseHistory({ ...agents.claude, engine: 'codex' } as never)).toBeUndefined()
-      const prepare = startHandoff(core).agent_handoff_prepare!
+      const prepare = startHandoff(core, undefined, undefined, LOADED_HANDOFF_LIMITS).agent_handoff_prepare!
       const asker = { local: true, owner: true }
       await prepare({ agentId: 'claude-1', changeId: 'c'.repeat(32), targetEngine: 'codex' }, asker)
       expect(binding.loads).toBe(1)
       expect(binding.reads).toEqual([])
-      // OpenCode reads through the same binding and hands over the turn the store holds.
+      // OpenCode reads through the same binding and hands over the turn the store holds: OpenCode 2's
+      // session_message first, and for an OpenCode 1 conversation, which has no rows there, its message rows.
+      // Whether the store keeps OpenCode 2.4's session_part is asked of it once.
+      const database = join(env.OPENCODE_DATA_DIR, 'opencode.db')
       const handed = await prepare({ agentId: 'opencode-1', changeId: 'a'.repeat(32), targetEngine: 'claude' }, asker) as { file: string | null }
       expect(binding.loads).toBe(1)
-      expect(binding.reads).toEqual([{ path: join(env.OPENCODE_DATA_DIR, 'opencode.db'), sql: expect.stringContaining('FROM message m'), params: ['ses_handoff1'] }])
+      expect(binding.reads).toEqual([
+        { path: database, sql: expect.stringMatching(/\bFROM sqlite_master\b.*'session_part'/), params: [] },
+        { path: database, sql: expect.stringMatching(/\bFROM session_message\b/), params: ['ses_handoff1'] },
+        { path: database, sql: expect.stringMatching(/\bFROM message\b/), params: ['ses_handoff1'] },
+      ])
       expect(publicationErrors).toEqual([])
       expect(handed).toMatchObject({ file: expect.any(String) })
       expect(readFileSync(join(ws, handed.file!), 'utf8')).toContain('add a login page')
+      // An OpenCode 2 conversation is handed over from session_message alone.
+      binding.reads.length = 0
+      const handed2 = await prepare({ agentId: 'opencode-2', changeId: 'b'.repeat(32), targetEngine: 'claude' }, asker) as { file: string | null }
+      expect(binding.reads).toEqual([{ path: database, sql: expect.stringMatching(/\bFROM session_message\b/), params: ['ses_handoff2'] }])
+      expect(publicationErrors).toEqual([])
+      expect(readFileSync(join(ws, handed2.file!), 'utf8')).toContain('add a search box')
     } finally { rmSync(ws, { recursive: true, force: true }) }
-  })
+  // A real git repository and SQLite store: 1.6 s alone, 5.5 s in a full test:core run on a busy Mac (2026-11-07, #4252),
+  // past vitest's 5 s default, and past the handoff's own 5 s deadline at load 30 (testing/handoffLimits.ts).
+  }, LOADED_HANDOFF_TEST_MS)
 })
 
 it('refuses malformed read/publication replies and never sends a revoked publication', async () => {
@@ -159,6 +187,10 @@ it('refuses malformed read/publication replies and never sends a revoked publica
   expect(ask).not.toHaveBeenCalled()
   expect(await core.conversations.publish(prepared, { requestId: 'routed', current: () => true })).toEqual(result)
   expect(ask).toHaveBeenLastCalledWith('publish', { prepared, originRequestId: 'routed' })
+  // A compaction summary the record could not include is reported, not refused (lib/compactSummary.ts).
+  const unsummarized = { ...result, degraded: ['summary'] }
+  ask.mockResolvedValueOnce({ value: unsummarized })
+  expect(await core.conversations.publish(prepared, { requestId: 'routed', current: () => true })).toEqual(unsummarized)
   for (const value of [null, {}, { ...result, cwd: '/other' }, { ...result, file: 'other' }, { ...result, gitRepo: null }, { ...result, degraded: null }, { ...result, degraded: ['unknown'] }]) {
     ask.mockResolvedValueOnce({ value })
     await expect(core.conversations.publish(prepared, { current: () => true })).rejects.toMatchObject({ code: 'HANDOFF_UNAVAILABLE' })

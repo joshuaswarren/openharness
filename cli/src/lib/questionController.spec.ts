@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { screenFor } from '../engines/screens.js'
-import type { PaneView } from '../engines/facets/screen.js'
+import { parseEngineQuestionPane, screenFor } from '../engines/screens.js'
+import { parsePermissionPane, stripAnsi } from '../engines/kit/questionPane.js'
+import type { PaneAsk, PaneView, QuestionView } from '../engines/facets/screen.js'
 import type { RegisteredSession } from './registry.js'
-import { AskQuestionController, QuestionWatcher } from './questionController.js'
+import { AskQuestionController, QuestionWatcher, dialogRequestId, joinHookQuestion, partitionLabels, partitionTexts, questionRequestId, type AskQuestionDeps, type QuestionAnswerPayload } from './questionController.js'
 
 const capture = readFileSync(new URL('./__fixtures__/permission-claude.txt', import.meta.url), 'utf8')
 const view = screenFor('claude').inspect(capture).question
@@ -29,6 +30,26 @@ describe('asynchronous question evidence', () => {
     expect(apply).toHaveBeenCalledWith({ kind: 'select', row: question.rows[1], enterSubmits: undefined })
     expect(sendKey).not.toHaveBeenCalled(); expect(sendText).not.toHaveBeenCalled()
     expect(release).toHaveBeenCalledOnce()
+  })
+
+  // What lets a turn's end tell a question answered here, still drawn, from one still waiting (QuestionWatcher.noteAnswered).
+  it('says which question it answered, under each id the watcher could hold it by, and says nothing of an answer not taken', async () => {
+    const current = row(), onAnswered = vi.fn()
+    const question = { kind: 'question' as const, question: 'Drink?', multi: false, typeRow: null,
+      rows: [{ number: '1', label: 'Tea', checked: false }, { number: '2', label: 'Coffee', checked: false }] }
+    const make = (views: PaneView[]) => {
+      const readQuestion = vi.fn(async (): Promise<PaneView> => views.at(-1)!)
+      for (const view of views) readQuestion.mockResolvedValueOnce(view)
+      return new AskQuestionController({ getSession: () => current, capture: async () => capture, readQuestion,
+        sendKey: vi.fn(async () => true), sendText: vi.fn(async () => true), acquireControl: () => vi.fn(), wait: async () => {},
+        questionControlFor: () => ({ apply: async () => true }), onAnswered })
+    }
+    const requestId = questionRequestId(current.sessionId, question)
+    expect(await make([question, null]).answer({ requestId, sessionId: current.sessionId, answers: { 'Drink?': 'Tea' } })).toEqual({ ok: true })
+    expect(onAnswered).toHaveBeenCalledExactlyOnceWith(current.sessionId, requestId)
+    onAnswered.mockClear()
+    expect(await make([null]).answer({ requestId, sessionId: current.sessionId, answers: { 'Drink?': 'Tea' } })).toMatchObject({ ok: false })
+    expect(onAnswered).not.toHaveBeenCalled()
   })
 
   it('does not use the local writer after the bound native driver fails', async () => {
@@ -108,35 +129,204 @@ describe('asynchronous question evidence', () => {
     })
   })
 
+  /**
+   * A row that installs software or changes a lasting setting is answered on the computer (#5640): offered with
+   * `(answer on the computer)` after its label, and keyed by no answer, through the worker's control or without it. A
+   * screen of only such rows still rings, and every answer to it says to answer it on the computer.
+   */
+  describe('rows answered on the computer', () => {
+    const SAVE = { number: '0', label: 'Save it', checked: false, walk: 'down' as const, onComputer: true as const }
+    const KEEP = { number: '1', label: 'Keep it', checked: false, walk: 'down' as const, onComputer: true as const }
+    const only: QuestionView = { kind: 'question', question: 'Save the setup?', multi: false, typeRow: null, rows: [SAVE, KEEP] }
+    const run = async (question: PaneView, answers: Record<string, string>, native: boolean,
+      reviewed: Partial<QuestionAnswerPayload> = {}) => {
+      const apply = vi.fn(async () => true), sendKey = vi.fn(async () => true), sendText = vi.fn(async () => true)
+      const controller = new AskQuestionController({ getSession: () => row(), capture: async () => capture,
+        readQuestion: async () => question, sendKey, sendText, acquireControl: () => vi.fn(), wait: async () => {},
+        questionControlFor: () => native ? { apply } : undefined })
+      const result = await controller.answer({ agentId: 'agent', answers, ...reviewed })
+      expect(apply).not.toHaveBeenCalled(); expect(sendKey).not.toHaveBeenCalled(); expect(sendText).not.toHaveBeenCalled()
+      return result
+    }
+
+    it('rings a screen of only such rows, each offered as answered on the computer', async () => {
+      vi.useFakeTimers()
+      const current = row(), onQuestion = vi.fn()
+      const watcher = new QuestionWatcher({ getSession: () => current, capture: async () => 'pane', hasDevice: () => true,
+        readPane: async () => ({ question: only, dialog: null }), onQuestion })
+      watcher.start(current.sessionId)
+      await vi.advanceTimersByTimeAsync(1_500)
+      watcher.stopAll()
+      expect(onQuestion).toHaveBeenCalledExactlyOnceWith(current.sessionId, questionRequestId(current.sessionId, only),
+        [{ key: 'Save the setup?', q: 'Save the setup?', multi: false,
+          options: ['Save it (answer on the computer)', 'Keep it (answer on the computer)'] }], expect.anything())
+    })
+
+    it.each([true, false])('keys no answer to one, by its label or as offered, with the worker\'s control: %s', async (native) => {
+      for (const answer of ['Save it', 'Keep it (answer on the computer)']) {
+        expect(await run(only, { 'Save the setup?': answer }, native))
+          .toEqual({ ok: false, error: 'ANSWER_FAILED', detail: 'Answer it on the computer.' })
+      }
+    })
+
+    const multi: QuestionView = { ...only, multi: true, rows: [{ number: '1', label: 'Lint', checked: false },
+      { number: '2', label: 'Save it', checked: false, onComputer: true }] }
+
+    it('keys no multi-choice answer that would toggle one', async () => {
+      expect(await run(multi, { 'Save the setup?': 'Lint, Save it' }, true))
+        .toEqual({ ok: false, error: 'ANSWER_FAILED', detail: 'Answer it on the computer.' })
+    })
+
+    // A reviewed answer names the rows as it was offered them: one naming a row by its bare label names no option.
+    it('keys no reviewed answer naming one by its bare label: it matches no option', async () => {
+      const expectedQuestions = [{ key: 'Save the setup?', q: 'Save the setup?', multi: false,
+        options: ['Save it (answer on the computer)', 'Keep it (answer on the computer)'] }]
+      expect(await run(only, { 'Save the setup?': 'Save it' }, true, { expectedQuestions }))
+        .toEqual({ ok: false, error: 'ANSWER_FAILED', detail: 'That answer matches no option.' })
+    })
+
+    it('keys no reviewed multi-choice answer that would toggle one', async () => {
+      const expectedQuestions = [{ key: 'Save the setup?', q: 'Save the setup?', multi: true,
+        options: ['Lint', 'Save it (answer on the computer)'] }]
+      expect(await run(multi, { 'Save the setup?': 'Lint, Save it (answer on the computer)' }, true,
+        { expectedQuestions, selectedLabels: { 'Save the setup?': ['Lint', 'Save it (answer on the computer)'] } }))
+        .toEqual({ ok: false, error: 'ANSWER_FAILED', detail: 'Answer it on the computer.' })
+    })
+
+    // The refusal is seen in the log, by the session alone: never the row's words.
+    it('says in the log that it typed nothing, naming no row', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+      await run(only, { 'Save the setup?': 'Save it' }, true)
+      expect(warn).toHaveBeenCalledExactlyOnceWith('[question] agent answer names a row answered on the computer, nothing typed')
+    })
+  })
+
+  describe('a multi-choice answer joined with ", "', () => {
+    // The labels of the rows the answer toggled, from an unreviewed answer string.
+    const toggled = async (labels: string[], answer: string) => {
+      const question = { kind: 'question' as const, question: 'Pick?', multi: true, typeRow: null,
+        rows: labels.map((label, i) => ({ number: String(i + 1), label, checked: false })) }
+      const apply = vi.fn(async (_step: { kind: string, rows?: { label: string }[] }) => true)
+      const readQuestion = vi.fn(async (): Promise<PaneView> => null).mockResolvedValueOnce(question)
+      const controller = new AskQuestionController({ getSession: () => row(), capture: async () => capture, readQuestion,
+        sendKey: vi.fn(async () => true), sendText: vi.fn(async () => true), acquireControl: () => vi.fn(), wait: async () => {},
+        questionControlFor: () => ({ apply }) })
+      expect(await controller.answer({ agentId: 'agent', answers: { 'Pick?': answer } })).toEqual({ ok: true })
+      expect(apply).toHaveBeenCalledOnce()
+      return apply.mock.calls[0][0].rows?.map(row => row.label)
+    }
+
+    it('keeps an option whose label holds a comma whole', async () => {
+      expect(await toggled(['Yes, continue', 'No', 'Maybe'], 'Yes, continue, Maybe')).toEqual(['Yes, continue', 'Maybe'])
+      expect(await toggled(['Yes, continue', 'No', 'Maybe'], 'Yes, continue')).toEqual(['Yes, continue'])
+      // Cut on every comma, "Yes" reads as the first option it starts.
+      expect(await toggled(['Yes, continue', 'Yes, stop', 'Maybe'], 'Yes, stop, Maybe')).toEqual(['Yes, stop', 'Maybe'])
+    })
+
+    it('reads the answer as labels that spell all of it, where taking the longest label first would not', async () => {
+      expect(await toggled(['A, B', 'A', 'B, C'], 'A, B, C')).toEqual(['A', 'B, C'])
+    })
+
+    it('takes the reading with the fewest options when several spell it', async () => {
+      expect(await toggled(['A', 'B', 'A, B'], 'A, B')).toEqual(['A, B'])
+    })
+
+    it('passes over a blank piece, as the loose reading always did', async () => {
+      expect(await toggled(['Yes, continue', 'Yes, stop', 'Maybe'], 'Yes, stop, Maybe, ')).toEqual(['Yes, stop', 'Maybe'])
+      expect(await toggled(['Yes, continue', 'Yes, stop', 'Maybe'], ', Yes, stop,, Maybe')).toEqual(['Yes, stop', 'Maybe'])
+    })
+
+    it('matches each piece loosely, as before, when no labels spell the answer', async () => {
+      expect(await toggled(['Tea', 'Coffee', 'Milk'], 'tea, coff')).toEqual(['Tea', 'Coffee'])
+    })
+
+    it('reads each piece trimmed, as before, so a full stop before a space still matches', async () => {
+      // norm drops a trailing full stop before it trims: " No. " reads "no." unless the piece is trimmed first.
+      expect(await toggled(['Tea', 'Coffee', 'No'], 'tea, coff, No. ')).toEqual(['Tea', 'Coffee', 'No'])
+      expect(await toggled(['Yes, continue', 'Yes, stop', 'No'], 'Yes, stop, No. ')).toEqual(['Yes, stop', 'No'])
+    })
+
+    it('refuses an answer longer than any dialog asks for, before anything reaches the terminal', async () => {
+      const apply = vi.fn(async () => true), capture = vi.fn(async () => '')
+      const controller = new AskQuestionController({ getSession: () => row(), capture, readQuestion: async () => null,
+        sendKey: vi.fn(async () => true), sendText: vi.fn(async () => true), acquireControl: () => vi.fn(), wait: async () => {},
+        questionControlFor: () => ({ apply }) })
+      const tooLong = { ok: false, error: 'ANSWER_FAILED', detail: 'The answer is too long. Answer it in the terminal.' }
+      expect(await controller.answer({ agentId: 'agent', answers: { 'Pick?': 'A, '.repeat(2731) } })).toEqual(tooLong)
+      const many = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`Q${i}?`, 'A']))
+      expect(await controller.answer({ agentId: 'agent', answers: many })).toEqual(tooLong)
+      expect(capture).not.toHaveBeenCalled()
+      expect(apply).not.toHaveBeenCalled()
+    })
+
+    it('refuses an answer that is not text, before anything reaches the terminal', async () => {
+      const apply = vi.fn(async () => true), capture = vi.fn(async () => '')
+      const controller = new AskQuestionController({ getSession: () => row(), capture, readQuestion: async () => null,
+        sendKey: vi.fn(async () => true), sendText: vi.fn(async () => true), acquireControl: () => vi.fn(), wait: async () => {},
+        questionControlFor: () => ({ apply }) })
+      const notText = { ok: false, error: 'ANSWER_FAILED', detail: 'The answer named no agent or carried no choice.' }
+      for (const value of [5, null, ['A'], { label: 'A' }]) {
+        expect(await controller.answer({ agentId: 'agent', answers: { 'Pick?': 'A', 'Size?': value as never } })).toEqual(notText)
+      }
+      expect(capture).not.toHaveBeenCalled()
+      expect(apply).not.toHaveBeenCalled()
+    })
+
+    it('reads an answer of 4096 bytes of labels whole', async () => {
+      const answer = `A${', A'.repeat(1365)}`
+      expect(Buffer.byteLength(answer, 'utf8')).toBe(4096)
+      expect(await toggled(['A'], answer)).toHaveLength(1366)
+    })
+
+    it('reads a long answer in time that grows with its length', () => {
+      // The answer is outside text and the core reads it in line: trying every run of pieces as a label held the
+      // core 12 s on this 3 KB answer, its time growing with the cube of the pieces (2026-11-18).
+      const rows = ['Yes, continue', 'No', 'A'].map((label, i) => ({ number: String(i + 1), label, checked: false }))
+      const ms = (answer: string) => { const start = performance.now(); partitionLabels(rows, answer); return performance.now() - start }
+      expect(ms(Array(1000).fill('x').join(', '))).toBeLessThan(50)
+      expect(ms(Array(1000).fill('A').join(', '))).toBeLessThan(50)
+      expect(partitionLabels(rows, Array(1000).fill('A').join(', '))).toHaveLength(1000)
+    })
+
+    it('reads a long answer in work that grows with its length times the labels\' length, however many commas they hold', () => {
+      // A label on screen may hold many commas: trying every run of pieces up to the label with the most held the core
+      // 16 s on a 4 KB answer against a label of 2,000 commas, its work growing with the square of them (2026-11-18).
+      const texts = [`${'a,'.repeat(300)}b`, 'x'], answer = `${'a,'.repeat(2047)}a`
+      let keyed = 0
+      partitionTexts(texts, answer, (text) => { keyed += text.length; return text.trim() })
+      expect(keyed).toBeLessThanOrEqual(answer.length * texts.reduce((sum, text) => sum + text.length, 0))
+    })
+  })
+
   it('keeps a previously announced question while the screen reader is unavailable', async () => {
     vi.useFakeTimers()
     const current = row(), onQuestion = vi.fn(), onQuestionGone = vi.fn()
-    const readQuestion = vi.fn(async (): Promise<PaneView> => view)
+    const readPane = vi.fn(async (): Promise<PaneAsk> => ({ question: view, dialog: null }))
     const watcher = new QuestionWatcher({ getSession: () => current, capture: async () => capture,
-      hasDevice: () => true, readQuestion, onQuestion, onQuestionGone })
+      hasDevice: () => true, readPane, onQuestion, onQuestionGone })
     watcher.start(current.sessionId)
     await vi.advanceTimersByTimeAsync(1_500)
     expect(onQuestion).toHaveBeenCalledOnce()
-    readQuestion.mockRejectedValue(new Error('worker unavailable'))
+    readPane.mockRejectedValue(new Error('worker unavailable'))
     await vi.advanceTimersByTimeAsync(6_000)
     expect(onQuestionGone).not.toHaveBeenCalled()
-    readQuestion.mockResolvedValue(null)
+    readPane.mockResolvedValue({ question: null, dialog: null })
     await vi.advanceTimersByTimeAsync(3_000)
     expect(onQuestionGone).toHaveBeenCalledOnce()
     watcher.stopAll()
   })
   it.each(['replace', 'stop'] as const)('holds one pending interpretation and discards it after %s', async change => {
     vi.useFakeTimers()
-    const current = row(), pending = deferred<PaneView>(), onQuestion = vi.fn()
-    const readQuestion = vi.fn(() => pending.promise)
+    const current = row(), pending = deferred<PaneAsk>(), onQuestion = vi.fn()
+    const readPane = vi.fn(() => pending.promise)
     const watcher = new QuestionWatcher({ getSession: () => current, capture: async () => capture,
-      hasDevice: () => true, readQuestion, onQuestion })
+      hasDevice: () => true, readPane, onQuestion })
     watcher.start(current.sessionId)
     await vi.advanceTimersByTimeAsync(6_000)
-    expect(readQuestion).toHaveBeenCalledOnce()
+    expect(readPane).toHaveBeenCalledOnce()
     if (change === 'stop') watcher.stop(current.sessionId)
     else current.sessionId = 'replacement'
-    pending.resolve(view)
+    pending.resolve({ question: view, dialog: null })
     await vi.advanceTimersByTimeAsync(0)
     expect(onQuestion).not.toHaveBeenCalled()
     watcher.stopAll()
@@ -155,5 +345,1279 @@ describe('asynchronous question evidence', () => {
     expect(result).toMatchObject({ ok: false, error: change === 'unavailable' ? 'ANSWER_FAILED' : 'STALE_QUESTION' })
     expect(sendKey).not.toHaveBeenCalled(); expect(sendText).not.toHaveBeenCalled()
     expect(release).toHaveBeenCalledOnce()
+  })
+})
+
+describe('a hook said a dialog is coming', () => {
+  const POLL_MS = 1_500
+  // The watcher polls one session; `pane` is what each read finds there, and `device` whether anyone listens.
+  const watching = (pane: PaneView) => {
+    vi.useFakeTimers()
+    const current = row(), onQuestion = vi.fn(), onQuestionGone = vi.fn(), onClear = vi.fn()
+    const state = { device: true }
+    const capture = vi.fn(async (): Promise<string | null> => 'pane')
+    const readPane = vi.fn(async (): Promise<PaneAsk> => ({ question: pane, dialog: null }))
+    const watcher = new QuestionWatcher({ getSession: () => current, capture, hasDevice: () => state.device,
+      readPane, onQuestion, onQuestionGone, onClear })
+    watcher.start(current.sessionId)
+    return { watcher, capture, readPane, onQuestion, onQuestionGone, onClear, state, id: current.sessionId }
+  }
+
+  it('told a dialog is coming, reads nothing until the next poll', async () => {
+    const { watcher, capture, id } = watching(view)
+    watcher.awaitDialog(id)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(capture).not.toHaveBeenCalled()
+    watcher.stopAll()
+  })
+  it('two polls in a row with no dialog since it was told say the pane is clear, once', async () => {
+    const { watcher, onClear, id } = watching(null)
+    watcher.awaitDialog(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS); expect(onClear).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(POLL_MS); expect(onClear).toHaveBeenCalledExactlyOnceWith(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 4); expect(onClear).toHaveBeenCalledTimes(1)
+    watcher.stopAll()
+  })
+  it('a dialog read since ends the count: its close is a question\'s close, and nothing is called clear', async () => {
+    const { watcher, readPane, onQuestion, onQuestionGone, onClear, id } = watching(view)
+    watcher.awaitDialog(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    readPane.mockResolvedValue({ question: null, dialog: null })
+    await vi.advanceTimersByTimeAsync(POLL_MS * 6)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    expect(onClear).not.toHaveBeenCalled()
+    watcher.stopAll()
+  })
+  it.each(['a capture that fails', 'a read that fails', 'a paused poll'] as const)('%s is no read', async (kind) => {
+    const { watcher, capture, readPane, onClear, state, id } = watching(null)
+    watcher.awaitDialog(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    // A failed capture or read breaks the run; a paused poll reads nothing, so it neither counts nor breaks it.
+    if (kind === 'a capture that fails') capture.mockResolvedValueOnce(null)
+    if (kind === 'a read that fails') readPane.mockRejectedValueOnce(new Error('worker unavailable'))
+    if (kind === 'a paused poll') state.device = false
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onClear).not.toHaveBeenCalled()
+    state.device = true
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onClear).toHaveBeenCalledExactlyOnceWith(id)
+    watcher.stopAll()
+  })
+  it('not told: polls with no dialog call nothing, as today', async () => {
+    const { watcher, onQuestionGone, onClear } = watching(null)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 6)
+    expect(onClear).not.toHaveBeenCalled()
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    watcher.stopAll()
+  })
+  it.each(['stop', 'stopAll', 'never watched'] as const)('%s forgets what was told', async (kind) => {
+    const { watcher, onClear, id } = watching(null)
+    if (kind === 'never watched') watcher.stop(id)
+    watcher.awaitDialog(id)
+    if (kind === 'stop') watcher.stop(id)
+    if (kind === 'stopAll') watcher.stopAll()
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 4)
+    expect(onClear).not.toHaveBeenCalled()
+    watcher.stopAll()
+  })
+})
+
+// An engine can draw a dialog as its turn ends, after the turn's end is read (#5326), and an attach finds a session
+// with no turn known: both are watched for a while, not until the next turn nor forever.
+describe('the watch after a turn ends, and from an attach', () => {
+  const POLL_MS = 1_500, AFTER_TURN_MS = 10_000
+  // Past its window a kept question is read once every SLOW_MS for KEPT_MS; a window with no client ends after NO_CLIENT_MS.
+  const SLOW_MS = 30_000, KEPT_MS = 30 * 60_000, NO_CLIENT_MS = 10 * 60_000
+  /** What the pane shows: a question, or a dialog the person answers in the terminal (#5479). */
+  type PaneState = { view: PaneView; dialog: PaneAsk['dialog'] }
+  const watching = () => {
+    vi.useFakeTimers()
+    const current = row(), onQuestion = vi.fn(), onQuestionGone = vi.fn(), onDialog = vi.fn()
+    const pane: PaneState = { view: null, dialog: null }, state = { device: true }
+    const capture = vi.fn(async (): Promise<string | null> => 'pane')
+    const watcher = new QuestionWatcher({ getSession: () => current, capture, hasDevice: () => state.device,
+      readPane: async () => ({ question: pane.view, dialog: pane.dialog }), onQuestion, onQuestionGone, onDialog })
+    // What a minute more of the clock reads: nothing, once the watch has stopped.
+    const readsIn = async (ms: number) => { const before = capture.mock.calls.length; await vi.advanceTimersByTimeAsync(ms); return capture.mock.calls.length - before }
+    return { watcher, capture, pane, state, current, onQuestion, onQuestionGone, onDialog, readsIn, id: current.sessionId }
+  }
+  // Another dialog than `view`: drawn after the turn that asked `view` ended.
+  const other: PaneView = { kind: 'question', question: 'What do you want to do?', multi: false, typeRow: null,
+    rows: [{ number: '1', label: 'Wait', checked: false }, { number: '2', label: 'Stop', checked: false }] }
+
+  it('announces a dialog drawn after its turn ended, inside the window', async () => {
+    const { watcher, pane, onQuestion, id } = watching()
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('with no dialog, reads nothing once the window has passed', async () => {
+    const { watcher, readsIn, id } = watching()
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.linger(id, 'turn')
+    expect(await readsIn(AFTER_TURN_MS)).toBeGreaterThan(0)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(await readsIn(60_000)).toBe(0)
+  })
+  it('a turn that starts inside the window is watched on until it ends', async () => {
+    const { watcher, readsIn, id } = watching()
+    watcher.start(id)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3)
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await readsIn(POLL_MS)).toBe(1)
+    watcher.stopAll()
+  })
+  it('the pane ending inside the window ends the watch at once', async () => {
+    const { watcher, current, readsIn, id } = watching()
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    current.active = false
+    expect(await readsIn(60_000)).toBe(0)
+  })
+  // Announced in the window, not at a turn's end: kept as the window passes all the same, and read slowly (KEPT_MS).
+  it('a question drawn in the window and open when it passes is read slowly until it closes, and then the watch stops', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, readsIn, id } = watching()
+    watcher.linger(id, 'turn')
+    pane.view = other
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2)
+    expect(await readsIn(60_000)).toBe(2)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(SLOW_MS + POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    expect(await readsIn(60_000)).toBe(0)
+    expect(onQuestion).toHaveBeenCalledOnce()
+  })
+  // The turn ending is the answer to its question, or its end: as when the turn's end stopped the watch.
+  it('a question of the turn gone from the pane as the turn ends is closed then, with no client to read it', async () => {
+    const { watcher, pane, state, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    state.device = false
+    pane.view = null
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  // An engine can draw a dialog inside its turn whose end is read while it still waits (a turn that stops on a limit).
+  // (i) The race the dialog wins: a poll announced it before the turn's end was read.
+  it('a question of the turn still waiting as the turn ends stays announced through the window and after, read only slowly after it', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, readsIn, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2)
+    expect(await readsIn(60_000)).toBe(2)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  // An answer to a kept question can start no turn ("Stop and wait"): it reads one window again to see the dialog go.
+  it('a kept question answered through the daemon after its reads are spent is read for one window more, and closed once it leaves', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, readsIn, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2 + KEPT_MS + SLOW_MS)
+    expect(await readsIn(60_000)).toBe(0)
+    watcher.noteAnswered(id, onQuestion.mock.calls[0][1])
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    // The rest of that window is read, and nothing after it.
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS)
+    expect(await readsIn(60_000)).toBe(0)
+  })
+  // Answered here and left drawn, as a turn's end closes one (endTurn): answered, not waiting.
+  it('a kept question answered through the daemon and still drawn after one window more is closed as that window ends, and not announced again', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, readsIn, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2)
+    watcher.noteAnswered(id, onQuestion.mock.calls[0][1])
+    expect(await readsIn(AFTER_TURN_MS)).toBeGreaterThan(0)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    expect(await readsIn(60_000)).toBe(0)
+    expect(onQuestion).toHaveBeenCalledOnce()
+  })
+  // (ii) Answered by hand in the terminal, not through the daemon, and left drawn: nothing tells it from one waiting.
+  it('a question answered by hand and left drawn past its slow reads stays announced until the next turn, which closes it once two reads find it gone', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, readsIn, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2 + KEPT_MS + SLOW_MS)
+    pane.view = null
+    expect(await readsIn(60_000)).toBe(0)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    watcher.start(id)
+    watcher.noteTurnStart(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('a question of the turn answered through the daemon and still drawn as the turn ends is closed then, and not announced again', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, readsIn, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.noteAnswered(id, onQuestion.mock.calls[0][1])
+    watcher.linger(id, 'turn')
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2)
+    expect(await readsIn(60_000)).toBe(0)
+    expect(onQuestion).toHaveBeenCalledOnce()
+  })
+  it('a read at the turn\'s end that a poll overlapped, and a turn started over, leaves nothing to hide that turn\'s dialog', async () => {
+    const { watcher, pane, capture, onQuestion, onQuestionGone, id } = watching()
+    const poll = deferred<string | null>(), atEnd = deferred<string | null>()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    capture.mockImplementationOnce(() => poll.promise).mockImplementationOnce(() => atEnd.promise)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.linger(id, 'turn')
+    expect(capture).toHaveBeenCalledTimes(3)
+    // The next turn starts while both reads run, with no dialog on the pane; the same one is drawn in it later.
+    pane.view = null
+    watcher.start(id)
+    watcher.noteTurnStart(id)
+    poll.resolve('pane'); atEnd.resolve('pane')
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    watcher.stopAll()
+  })
+  it('an answer to a question that closed is not kept for the same dialog drawn again, still waiting as the turn ends', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.noteAnswered(id, onQuestion.mock.calls[0][1])
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    expect(onQuestion.mock.calls[1][1]).toBe(onQuestion.mock.calls[0][1])
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('reads the pane once as the turn ends, with no client too, and keeps the question when that read fails', async () => {
+    const { watcher, pane, state, capture, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    state.device = false
+    capture.mockResolvedValueOnce(null)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(capture).toHaveBeenCalledTimes(2)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    watcher.stopAll()
+  })
+  // One read at the turn's end is one read: one that fails or finds nothing mid-repaint is not the question's end.
+  it('a read at the turn\'s end that fails keeps its question, with a client: it stays announced, said once', async () => {
+    const { watcher, pane, capture, onQuestion, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    capture.mockResolvedValueOnce(null)
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('a read at the turn\'s end taken mid-repaint closes nothing: the next read finds the question, said once', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.view = null
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('a dialog that flickers as the turn ends is said once and not closed: no second ring', async () => {
+    const { watcher, pane, onDialog, onQuestionGone, id } = watching()
+    pane.dialog = 'account'
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onDialog).toHaveBeenCalledOnce()
+    pane.dialog = null
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    pane.dialog = 'account'
+    await vi.advanceTimersByTimeAsync(POLL_MS * 3)
+    expect(onDialog).toHaveBeenCalledOnce()
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    watcher.stopAll()
+  })
+  it('a question gone as the turn ends, with a client, is closed once the next read agrees, and drawn again it is said again', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.view = null
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    watcher.stopAll()
+  })
+  // A read that finds it drawn ends a run of misses, as a poll's does: one flicker after is one miss, not a close.
+  // One ring: pushed again after a miss under the one id, which a device drops as a repeat (announce).
+  it('a poll\'s miss, then a read at the turn\'s end that finds the question drawn, then one flicker: still open, under one id', async () => {
+    const { watcher, pane, onQuestion, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.view = view
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    expect(new Set(onQuestion.mock.calls.map((call) => call[1])).size).toBe(1)
+    watcher.stopAll()
+  })
+  it('a dialog in a question\'s place leaves nothing of the question to the turn\'s end: the dialog closes when the question is what is drawn', async () => {
+    const { watcher, pane, state, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.view = null
+    pane.dialog = 'account'
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    state.device = false
+    pane.dialog = null
+    pane.view = view
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onQuestionGone).toHaveBeenCalledTimes(2)
+    expect(onQuestionGone).toHaveBeenLastCalledWith(id, dialogRequestId(id, 'account'))
+    watcher.stopAll()
+  })
+  it('a question in a dialog\'s place closes when the dialog is what is drawn as the turn ends', async () => {
+    const { watcher, pane, state, onQuestion, onQuestionGone, id } = watching()
+    pane.dialog = 'account'
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    pane.dialog = null
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    state.device = false
+    pane.view = null
+    pane.dialog = 'account'
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onQuestionGone).toHaveBeenCalledTimes(2)
+    expect(onQuestionGone).toHaveBeenLastCalledWith(id, onQuestion.mock.calls[0][1])
+    watcher.stopAll()
+  })
+  it('drops the turn\'s hook questions as the turn ends', () => {
+    const { watcher, id } = watching()
+    watcher.start(id)
+    watcher.noteHookQuestions(id, HOOK)
+    watcher.linger(id, 'turn')
+    expect(watcher.hookQuestions(id)).toBeUndefined()
+    watcher.stopAll()
+  })
+  it('a session no longer running as its turn ends keeps nothing of the question it closed: an attach announces it again', async () => {
+    const { watcher, pane, current, onQuestion, onQuestionGone, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    current.active = false
+    watcher.linger(id, 'turn')
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    current.active = true
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    watcher.stopAll()
+  })
+  it('another dialog drawn after the turn\'s question closed is announced', async () => {
+    const { watcher, pane, onQuestion, id } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.noteAnswered(id, onQuestion.mock.calls[0][1])
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    pane.view = other
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    expect(onQuestion.mock.calls[1][2][0].q).toBe('What do you want to do?')
+    watcher.stopAll()
+  })
+  // A daemon restarted with a dialog up and no client yet: the window is the reads, and a paused poll reads nothing.
+  it('an attach with a dialog open and no client for 30 s announces it when a client connects', async () => {
+    const { watcher, pane, state, capture, onQuestion, id } = watching()
+    state.device = false
+    pane.view = view
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(capture).not.toHaveBeenCalled()
+    state.device = true
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('a read in flight as the window ends completes, and announces what it found', async () => {
+    const { watcher, pane, capture, onQuestion, id } = watching()
+    const slow = deferred<string | null>()
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(POLL_MS * 5)
+    capture.mockImplementationOnce(() => slow.promise)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 4)
+    pane.view = view
+    slow.resolve('pane')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  // The window's end stops the reads only: what a hook said of the next turn is that turn's, which may start after it.
+  it('hook questions noted inside the window outlive its end, and make a cut dialog whole when the turn starts', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const { watcher, pane, readsIn, onQuestion, id } = watching()
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    watcher.noteHookQuestions(id, HOOK)
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS * 2)
+    expect(await readsIn(POLL_MS * 2)).toBe(0)
+    watcher.start(id)
+    pane.view = CUT
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    expect(onQuestion.mock.calls[0][2][0].q).toBe(REGION)
+    watcher.stopAll()
+  })
+  it('an attach announces a dialog already open at its first read', async () => {
+    const { watcher, pane, onQuestion, id } = watching()
+    pane.view = view
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('an attach announces a dialog drawn inside its window', async () => {
+    const { watcher, pane, onQuestion, id } = watching()
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS - POLL_MS)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    watcher.stopAll()
+  })
+  it('an attach to a session whose turn is open leaves that turn watched until it ends', async () => {
+    const { watcher, readsIn, id } = watching()
+    watcher.start(id)
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(await readsIn(POLL_MS)).toBe(1)
+    watcher.stopAll()
+  })
+  // A dialog the person answers in the terminal (#5479) still drawn as the turn ends waits as a question does: it stays
+  // said, once, through the window and past it, and its close is said once when it leaves. Closed at the turn's end and
+  // read again in the window, it rang each dial twice.
+  it('a dialog still drawn as the turn ends stays open, said once; its leaving later is said once', async () => {
+    const { watcher, pane, onDialog, onQuestionGone, readsIn, id } = watching()
+    pane.dialog = 'account'
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onDialog).toHaveBeenCalledOnce()
+    watcher.linger(id, 'turn')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 4 + KEPT_MS + SLOW_MS)
+    expect(onDialog).toHaveBeenCalledOnce()
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    expect(await readsIn(60_000)).toBe(0)
+    // Its next turn reads it again, and sees it leave.
+    watcher.start(id)
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    pane.dialog = null
+    await vi.advanceTimersByTimeAsync(POLL_MS * 4)
+    expect(onDialog).toHaveBeenCalledOnce()
+    expect(onQuestionGone).toHaveBeenCalledExactlyOnceWith(id, dialogRequestId(id, 'account'))
+    watcher.stopAll()
+  })
+  // Past its window a question kept open past its turn is read once every 30 s, for 30 minutes at most, while a client
+  // is there to tell; a window with no client ends after 10 minutes; a client that joins has both read again.
+  /** A question announced in its turn, still drawn as the turn ends, and its window passed: kept, unread. */
+  const keptPastWindow = async () => {
+    const t = watching()
+    t.watcher.start(t.id)
+    t.pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    t.watcher.linger(t.id, 'turn')
+    await vi.advanceTimersByTimeAsync(AFTER_TURN_MS + POLL_MS * 2)
+    return t
+  }
+  it('a kept question that leaves the pane after its window is closed within 30 s', async () => {
+    const { pane, onQuestionGone, readsIn } = await keptPastWindow()
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(SLOW_MS + POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    expect(await readsIn(60 * 60_000)).toBe(0)
+  })
+  it('a kept question still drawn is read once every 30 s past its window, and not after 30 minutes', async () => {
+    const { onQuestion, onQuestionGone, readsIn } = await keptPastWindow()
+    expect(await readsIn(60_000)).toBe(2)
+    await vi.advanceTimersByTimeAsync(KEPT_MS)
+    expect(await readsIn(60 * 60_000)).toBe(0)
+    expect(onQuestionGone).not.toHaveBeenCalled()
+    expect(onQuestion).toHaveBeenCalledOnce()
+  })
+  it('a kept question still drawn as its last slow read misses is closed by the next poll\'s read, not left announced', async () => {
+    const { pane, onQuestionGone, readsIn } = await keptPastWindow()
+    // Between the last slow read but one and the last.
+    await vi.advanceTimersByTimeAsync(KEPT_MS - SLOW_MS / 2)
+    pane.view = null
+    await vi.advanceTimersByTimeAsync(SLOW_MS + POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+    expect(await readsIn(60 * 60_000)).toBe(0)
+  })
+  it('a client coming while a kept question is read slowly leaves its 30 minutes as they are', async () => {
+    const { watcher, readsIn } = await keptPastWindow()
+    const before = await readsIn(KEPT_MS / 2)
+    watcher.clientCame()
+    expect(before + await readsIn(60 * 60_000)).toBe(KEPT_MS / SLOW_MS)
+  })
+  // M2: a question announced in a window, not kept by a turn's end, is bounded as a kept one is.
+  it('a question an attach finds drawn is read slowly past its window, and not after 30 minutes', async () => {
+    const { watcher, pane, onQuestion, readsIn, id } = watching()
+    pane.view = view
+    watcher.linger(id, 'attach')
+    expect([await readsIn(60 * 60_000), await readsIn(60 * 60_000)]).toEqual([7 + KEPT_MS / SLOW_MS, 0])
+    expect(onQuestion).toHaveBeenCalledOnce()
+  })
+  it('a dialog an attach finds drawn is read slowly past its window, and not after 30 minutes', async () => {
+    const { watcher, pane, onDialog, readsIn, id } = watching()
+    pane.dialog = 'account'
+    watcher.linger(id, 'attach')
+    expect([await readsIn(60 * 60_000), await readsIn(60 * 60_000)]).toEqual([7 + KEPT_MS / SLOW_MS, 0])
+    expect(onDialog).toHaveBeenCalledOnce()
+  })
+  it('a new question a slow read finds is read slowly too, within the same 30 minutes', async () => {
+    const { pane, onQuestion, readsIn } = await keptPastWindow()
+    pane.view = other
+    expect(await readsIn(60_000)).toBe(2)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    expect(2 + await readsIn(60 * 60_000)).toBe(KEPT_MS / SLOW_MS)
+  })
+  it('a kept question is not read with no client', async () => {
+    const { state, readsIn } = await keptPastWindow()
+    state.device = false
+    expect(await readsIn(NO_CLIENT_MS - POLL_MS)).toBe(0)
+  })
+  it('a kept question whose session goes while it is read slowly is closed', async () => {
+    const { current, onQuestionGone } = await keptPastWindow()
+    current.active = false
+    await vi.advanceTimersByTimeAsync(POLL_MS * 2)
+    expect(onQuestionGone).toHaveBeenCalledOnce()
+  })
+  it('a client joining has a kept question no longer read read again, for one window, and said again', async () => {
+    const { watcher, onQuestion, readsIn } = await keptPastWindow()
+    await vi.advanceTimersByTimeAsync(KEPT_MS + SLOW_MS)
+    expect(await readsIn(60_000)).toBe(0)
+    watcher.reset()
+    expect(await readsIn(AFTER_TURN_MS + POLL_MS)).toBe(7)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    expect(onQuestion.mock.calls[1][1]).toBe(onQuestion.mock.calls[0][1])
+    watcher.stopAll()
+  })
+  it('after 10 minutes with no client a window ends unread, and a client joining starts a new one', async () => {
+    const { watcher, state, readsIn, id } = watching()
+    state.device = false
+    watcher.linger(id, 'attach')
+    await vi.advanceTimersByTimeAsync(NO_CLIENT_MS + POLL_MS)
+    state.device = true
+    expect(await readsIn(60_000)).toBe(0)
+    watcher.reset()
+    expect(await readsIn(60_000)).toBe(7)
+  })
+  // A window on this computer is a client as a device is (someoneCanAnswer). It is sent what is open as it attaches
+  // (localWsServer.ts), so nothing already said is said again: the reads alone start again.
+  it('a window attaching starts a new window for a session read by none, and says nothing already said again', async () => {
+    const { watcher, state, pane, readsIn, id, onQuestion } = watching()
+    watcher.start(id)
+    pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    expect(onQuestion).toHaveBeenCalledTimes(1)
+    watcher.linger(id, 'turn')
+    state.device = false
+    await vi.advanceTimersByTimeAsync(NO_CLIENT_MS + POLL_MS)
+    state.device = true
+    expect(await readsIn(60_000)).toBe(0)
+    watcher.clientCame()
+    // The window's 7; the question still drawn, its slow reads follow (above).
+    expect(await readsIn(AFTER_TURN_MS + POLL_MS)).toBe(7)
+    expect(onQuestion).toHaveBeenCalledTimes(1)
+  })
+  // The measure of the slow reads: one idle agent with a question kept past its turn, in its first hour and the next.
+  // The read at the turn's end is taken as linger is called, so it is not in this count: 7 in the window, 60 slowly.
+  it('reads one idle agent with a kept question 67 times in the hour after its turn, 60 of them slowly, and never in the next', async () => {
+    const t = watching()
+    t.watcher.start(t.id)
+    t.pane.view = view
+    await vi.advanceTimersByTimeAsync(POLL_MS)
+    t.watcher.linger(t.id, 'turn')
+    expect([await t.readsIn(60 * 60_000), await t.readsIn(60 * 60_000)]).toEqual([67, 0])
+  })
+  // The measure of #5326: the reads of one idle attached agent in its first minute, and in each minute after. An attach
+  // watched it as an open turn (start), read every POLL_MS forever; it is now watched for the window only.
+  it('reads one idle attached agent 7 times in its first minute and never after, where a watch with no end read it 40 times a minute', async () => {
+    const before = watching()
+    before.watcher.start(before.id)
+    expect([await before.readsIn(60_000), await before.readsIn(60_000)]).toEqual([40, 40])
+    before.watcher.stopAll()
+    const after = watching()
+    after.watcher.linger(after.id, 'attach')
+    expect([await after.readsIn(60_000), await after.readsIn(60_000)]).toEqual([7, 0])
+  })
+})
+
+// Claude Code's account dialog, a trust or sign-in screen, Codex's update or model prompt: the engine waits on the person,
+// who answers in its terminal. Said on the question path as a code, and closed as a question is (#5479).
+describe('a dialog that waits on the person (#5479)', () => {
+  const POLL_MS = 1_500
+  const D = dialogRequestId('s1', 'account')
+  const DIALOG: PaneAsk = { question: null, dialog: 'account' }
+  const NONE: PaneAsk = { question: null, dialog: null }
+  const drink: QuestionView = { kind: 'question', question: 'Which drink?', multi: false, typeRow: null,
+    rows: [{ number: '1', label: 'Tea', checked: false }, { number: '2', label: 'Coffee', checked: false }] }
+  const Q = questionRequestId('s1', drink)
+  // A watcher whose reads find `panes` in turn, then the last one again; every call it makes, in order.
+  const watching = (...panes: PaneAsk[]) => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const current = { ...row(), sessionId: 's1' } as RegisteredSession
+    const calls: Array<[string, string, string?]> = []
+    const readPane = vi.fn(async (): Promise<PaneAsk> => panes.at(-1)!)
+    for (const pane of panes) readPane.mockResolvedValueOnce(pane)
+    const onQuestion = vi.fn((_s: string, requestId: string) => { calls.push(['question', requestId]) })
+    const onDialog = vi.fn((_s: string, requestId: string, dialog: string) => { calls.push(['dialog', requestId, dialog]) })
+    const onQuestionGone = vi.fn((_s: string, requestId: string) => { calls.push(['gone', requestId]) })
+    const watcher = new QuestionWatcher({ getSession: () => current, capture: async () => 'pane', hasDevice: () => true,
+      readPane, onQuestion, onDialog, onQuestionGone })
+    watcher.start('s1')
+    return { watcher, readPane, calls, onQuestion, onDialog, onQuestionGone, ticks: (n: number) => vi.advanceTimersByTimeAsync(POLL_MS * n) }
+  }
+
+  it('names it by its session and kind alone', () => {
+    expect(D).toMatch(/^d_[0-9a-f]+$/)
+    expect(dialogRequestId('s1', 'account')).toBe(D)
+    expect(dialogRequestId('s1', 'trust')).not.toBe(D)
+    expect(dialogRequestId('s2', 'account')).not.toBe(D)
+  })
+  it('announces it once, by its kind, under a stable id', async () => {
+    const t = watching(DIALOG, DIALOG, DIALOG)
+    await t.ticks(5)
+    expect(t.onDialog).toHaveBeenCalledExactlyOnceWith('s1', D, 'account')
+    expect(t.onQuestion).not.toHaveBeenCalled()
+    t.watcher.stopAll()
+  })
+  it('closes it after two misses, once, and nothing rings after', async () => {
+    const t = watching(DIALOG, NONE, NONE, NONE)
+    await t.ticks(2)
+    expect(t.onQuestionGone).not.toHaveBeenCalled()
+    await t.ticks(1)
+    expect(t.onQuestionGone).toHaveBeenCalledExactlyOnceWith('s1', D)
+    await t.ticks(6)
+    expect(t.calls).toEqual([['dialog', D, 'account'], ['gone', D]])
+    t.watcher.stopAll()
+  })
+  it('a one-tick flicker says it again under the same id and closes nothing', async () => {
+    const t = watching(DIALOG, NONE, DIALOG)
+    await t.ticks(5)
+    expect(t.calls).toEqual([['dialog', D, 'account'], ['dialog', D, 'account']])
+    expect(t.onQuestionGone).not.toHaveBeenCalled()
+    t.watcher.stopAll()
+  })
+  it('back after its close, it is announced again under its id, once however long it stays', async () => {
+    const t = watching(DIALOG, NONE, NONE, DIALOG)
+    await t.ticks(10)
+    expect(t.calls).toEqual([['dialog', D, 'account'], ['gone', D], ['dialog', D, 'account']])
+    t.watcher.stopAll()
+  })
+  it('a dialog in a question\'s place closes the question first, and the other way', async () => {
+    const asked: PaneAsk = { question: drink, dialog: null }
+    const t = watching(asked, DIALOG, asked)
+    await t.ticks(5)
+    expect(t.calls).toEqual([['question', Q], ['gone', Q], ['dialog', D, 'account'], ['gone', D], ['question', Q]])
+    t.watcher.stopAll()
+  })
+  it('a dialog of another kind in its place closes it first', async () => {
+    const t = watching(DIALOG, { question: null, dialog: 'trust' })
+    await t.ticks(4)
+    const trust = dialogRequestId('s1', 'trust')
+    expect(t.calls).toEqual([['dialog', D, 'account'], ['gone', D], ['dialog', trust, 'trust']])
+    t.watcher.stopAll()
+  })
+  it('the turn\'s end keeps a dialog still drawn open, said once; a stop closes it', async () => {
+    const t = watching(DIALOG)
+    await t.ticks(1)
+    t.watcher.linger('s1', 'turn')
+    await t.ticks(3)
+    expect(t.calls).toEqual([['dialog', D, 'account']])
+    t.watcher.stop('s1')
+    expect(t.calls).toEqual([['dialog', D, 'account'], ['gone', D]])
+    t.watcher.stopAll()
+  })
+  it('a device joining has it said again, under its id', async () => {
+    const t = watching(DIALOG)
+    await t.ticks(2)
+    t.watcher.reset()
+    await t.ticks(2)
+    expect(t.calls).toEqual([['dialog', D, 'account'], ['dialog', D, 'account']])
+    t.watcher.stopAll()
+  })
+  // A question drawn before the turn may be one answered and still drawn; a dialog drawn is one still waiting.
+  it('a dialog already on the pane when the turn starts is announced all the same', async () => {
+    const t = watching(DIALOG)
+    t.watcher.noteTurnStart('s1')
+    await t.ticks(2)
+    expect(t.calls).toEqual([['dialog', D, 'account']])
+    t.watcher.stopAll()
+  })
+  it('an answer to a dialog\'s id types nothing', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const sendKey = vi.fn(async () => true), sendText = vi.fn(async () => true)
+    const controller = new AskQuestionController({ getSession: () => ({ ...row(), sessionId: 's1' }) as RegisteredSession,
+      capture: async () => 'pane', readQuestion: async () => null, sendKey, sendText, wait: async () => {},
+      questionControlFor: () => undefined })
+    expect(await controller.answer({ requestId: D, sessionId: 's1', answers: { x: 'y' } })).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
+    expect(sendKey).not.toHaveBeenCalled()
+    expect(sendText).not.toHaveBeenCalled()
+  })
+})
+
+describe('the log of an answer that was not keyed', () => {
+  // The question and the answer are the person's words: the log names the harness and their sizes, never the words.
+  const QUESTION = 'SECRET-QUESTION-MARKER?'
+  const question = { kind: 'question' as const, question: QUESTION, multi: false, typeRow: null,
+    rows: [{ number: '1', label: 'Tea', checked: false }, { number: '2', label: 'Coffee', checked: false }] }
+  const warned = async (answer: { answers: Record<string, string>, requestId?: string }) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const controller = new AskQuestionController({ getSession: () => row(), capture: async () => capture,
+      readQuestion: async () => question, sendKey: vi.fn(async () => true), sendText: vi.fn(async () => true),
+      acquireControl: () => vi.fn(), wait: async () => {}, questionControlFor: () => ({ apply: async () => true }) })
+    await controller.answer({ agentId: 'agent', ...answer })
+    return warn.mock.calls.map(([line]) => String(line))
+  }
+
+  it.each([
+    ['stuck on the dialog', { answers: { [QUESTION]: 'Coffee' } }, 'dialog stuck'],
+    ['the dialog changed', { answers: { [QUESTION]: 'Coffee' }, requestId: 'req-1' }, 'req=req-1'],
+    ['no answer names the question', { answers: { 'Other?': 'Coffee' } }, 'no answer names'],
+    ['no option matches the answer', { answers: { [QUESTION]: 'SECRET-ANSWER-MARKER' } }, 'no option matched'],
+  ])('says the harness and sizes, not the words, when %s', async (_, answer, says) => {
+    const lines = (await warned(answer)).filter(line => line.includes(says))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('[question] agent ')
+    expect(lines[0]).toMatch(/\d+ chars/)
+    expect(lines[0]).not.toContain('SECRET')
+  })
+})
+
+const REGION = 'Which region should the deploy use?'
+const HOOK = [{ question: REGION, options: ['us-east-1', 'eu-west-1', 'ap-south-1', 'sa-east-1'] }]
+const option = (number: string, label: string, checked = false) => ({ number, label, checked })
+// Rows 1-2 and the question scrolled off; Claude Code's own rows at the bottom, kept in the rows here (the Claude reader
+// keeps its Type something row apart and drops Chat about this: both are joined alike, below).
+const CUT: QuestionView = { kind: 'question', partial: true, question: '', multi: false, typeRow: null,
+  rows: [option('3', 'ap-south-1'), option('4', 'sa-east-1'), option('5', 'Type something.'), option('6', 'Chat about this')] }
+const WHOLE: QuestionView = { kind: 'question', question: REGION, multi: false, typeRow: option('5', 'Type something.'),
+  rows: [option('1', 'us-east-1'), option('2', 'eu-west-1'), option('3', 'ap-south-1'), option('4', 'sa-east-1')] }
+
+describe('joinHookQuestion', () => {
+  const row = option
+
+  it('joins a cut dialog to the hook question whose options its rows show, by number', () => {
+    expect(joinHookQuestion(CUT, HOOK)).toEqual(WHOLE)
+    // The reader may keep its type row apart, as a whole view does: the same join.
+    expect(joinHookQuestion({ ...CUT, rows: CUT.rows.filter((r) => r.number !== '5'), typeRow: row('5', 'Type something.') }, HOOK)).toEqual(WHOLE)
+  })
+
+  // Real captures of Claude Code 2.1.327-2.1.339 in a pane that cuts the question (engines/claude/__fixtures__/README.md).
+  it('joins the cut view the Claude reader makes of a real dialog, and not one with its Type something row off screen', () => {
+    const cache = (options: number) => [{ question: 'Which cache should the session store use?', options: ['Redis', 'Postgres', 'In-process', 'Measure first'].slice(0, options) }]
+    const cut = (name: string) => screenFor('claude').inspect(readFileSync(new URL(`../engines/claude/__fixtures__/${name}.txt`, import.meta.url), 'utf8')).question as QuestionView
+    for (const [name, typeRow] of [['question-4opt-2.1.337-60x20', 'Type something.'], ['question-4opt-2.1.339-60x20', 'Type something else']] as const) {
+      expect(cut(name)).toMatchObject({ partial: true, rows: [{ number: '2' }, { number: '3' }, { number: '4' }] })
+      expect(joinHookQuestion(cut(name), cache(4))).toEqual({ kind: 'question', question: cache(4)[0].question, multi: false,
+        rows: cache(4)[0].options.map((label, i) => option(String(i + 1), label)), typeRow: option('5', typeRow) })
+    }
+    // Two questions of one call: the cut one's rows fit only its own.
+    expect(joinHookQuestion(cut('question-tabs-2.1.339-60x20'), [{ question: 'Which queue?', options: ['NATS', 'Kafka', 'SQS', 'Redis streams'] }, ...cache(4)])?.question)
+      .toBe(cache(4)[0].question)
+    // A pane that cuts the dialog's bottom too: no Type something row on screen, so nothing tells it from a permission prompt.
+    expect(cut('question-2opt-2.1.339-60x12')).toMatchObject({ partial: true, typeRow: null })
+    expect(joinHookQuestion(cut('question-2opt-2.1.339-60x12'), cache(2))).toBeNull()
+  })
+
+  it('matches a label the screen shows the start of, whitespace folded, and the reader\'s cut mark dropped', () => {
+    const hook = [{ question: REGION, options: ['us-east-1', 'eu-west-1', 'Use the staging environment variables', 'sa-east-1'] }]
+    for (const shown of ['Use the staging environment', 'Use  the   staging', 'Use the staging…']) {
+      expect(joinHookQuestion({ ...CUT, rows: [row('3', shown), ...CUT.rows.slice(1)] }, hook)?.rows[2].label).toBe(hook[0].options[2])
+    }
+  })
+
+  it('joins nothing when a row is not the hook\'s option of its number', () => {
+    for (const rows of [
+      [row('3', 'eu-west-1'), row('4', 'sa-east-1')],                             // another label at 3
+      [row('4', 'sa-east-1')],                                                     // fewer than two option rows
+      [row('3', 'ap-south-1'), row('4', 'sa-east-1'), row('5', 'me-central-1')],   // a row past the hook's 4
+      [row('3', '(3) ap-south-1'), row('4', 'sa-east-1')],                         // masks that differ: the screen's prefix
+      [row('3', 'ap-south-1x'), row('4', 'sa-east-1')],                            // longer than the hook's label
+      [row('3', 'ap-south-1'), row('3', 'ap-south-1'), row('4', 'sa-east-1')],     // a number twice
+      [row('3', '…'), row('4', 'sa-east-1')],                                      // only the cut mark
+    ]) expect(joinHookQuestion({ ...CUT, rows: [...rows, row(String(Number(rows.at(-1)!.number) + 1), 'Type something.')] }, HOOK)).toBeNull()
+  })
+
+  it('never joins a cut dialog with no Type something row, or with Claude Code\'s own rows at other numbers', () => {
+    const yesNo = [{ question: 'Ship it?', options: ['Yes', 'No'] }]
+    expect(joinHookQuestion({ ...CUT, rows: [row('1', 'Yes'), row('2', 'No')] }, yesNo)).toBeNull()   // a cut permission prompt
+    expect(joinHookQuestion({ ...CUT, rows: [...CUT.rows.slice(0, 2), row('6', 'Type something.')] }, HOOK)).toBeNull()
+    expect(joinHookQuestion({ ...CUT, rows: [...CUT.rows.slice(0, 3), row('7', 'Chat about this')] }, HOOK)).toBeNull()
+    expect(joinHookQuestion({ ...CUT, rows: CUT.rows.slice(0, 2), typeRow: row('6', 'Type something.') }, HOOK)).toBeNull()
+  })
+
+  it('joins nothing when two hook questions match with other words, and one when they are the same', () => {
+    const twice = [{ question: REGION, options: HOOK[0].options }, { question: 'And the backup region?', options: HOOK[0].options }]
+    expect(joinHookQuestion(CUT, twice)).toBeNull()
+    expect(joinHookQuestion(CUT, [HOOK[0], HOOK[0]])).toEqual(WHOLE)
+    // The other question of the call does not match: the one that does is joined.
+    expect(joinHookQuestion(CUT, [{ question: 'Size?', options: ['S', 'M'] }, HOOK[0]])).toEqual(WHOLE)
+  })
+
+  it('joins a multi-select cut dialog only with every option row on screen, keeping each row\'s checked state', () => {
+    const multi = { ...CUT, multi: true }
+    expect(joinHookQuestion(multi, HOOK)).toBeNull()
+    const all = { ...multi, rows: [row('1', 'us-east-1', true), row('2', 'eu-west-1'), row('3', 'ap-south-1', true), row('4', 'sa-east-1'),
+      row('5', 'Type something'), row('6', 'Chat about this')] }
+    expect(joinHookQuestion(all, HOOK)).toMatchObject({ multi: true, rows: [{ checked: true }, { checked: false }, { checked: true }, { checked: false }] })
+  })
+
+  it('joins nothing for a whole view of other words, a permission prompt, or no hook question', () => {
+    expect(joinHookQuestion({ ...WHOLE, question: 'Which zone should the deploy use?' }, HOOK)).toBeNull()
+    expect(joinHookQuestion({ ...CUT, permission: true }, HOOK)).toBeNull()
+    expect(joinHookQuestion(CUT, [])).toBeNull()
+  })
+})
+
+describe('a cut Claude Code dialog and its hook question', () => {
+  const session = (engine: RegisteredSession['engine'] = 'claude') => ({ agentId: 'a1', sessionId: 's1', engine, active: true }) as RegisteredSession
+  const tick = (w: QuestionWatcher) => (w as unknown as { tick: (id: string) => Promise<void> }).tick('s1')
+  // A watcher whose reads find `views` in turn, then the last one again.
+  const watching = (views: PaneView[], engine: RegisteredSession['engine'] = 'claude') => {
+    const readPane = vi.fn(async (): Promise<PaneAsk> => ({ question: views.at(-1)!, dialog: null }))
+    for (const view of views) readPane.mockResolvedValueOnce({ question: view, dialog: null })
+    const onQuestion = vi.fn()
+    const w = new QuestionWatcher({ getSession: () => session(engine), capture: async () => 'pane', hasDevice: () => true, readPane, onQuestion })
+    return { w, onQuestion }
+  }
+  // A controller whose reads find `views` in turn, then no dialog: the answer went in.
+  const answering = (views: PaneView[], hookQuestions: AskQuestionDeps['hookQuestions'], engine: RegisteredSession['engine'] = 'claude') => {
+    const apply = vi.fn(async (_step: unknown) => true)
+    const readQuestion = vi.fn(async (): Promise<PaneView> => null)
+    for (const view of views) readQuestion.mockResolvedValueOnce(view)
+    const controller = new AskQuestionController({ getSession: () => session(engine), capture: async () => 'pane', readQuestion,
+      sendKey: vi.fn(async () => true), sendText: vi.fn(async () => true), acquireControl: () => vi.fn(), wait: async () => {},
+      questionControlFor: () => ({ apply }), hookQuestions })
+    return { controller, apply }
+  }
+  const quiet = () => { vi.spyOn(console, 'warn').mockImplementation(() => {}); return vi.spyOn(console, 'log').mockImplementation(() => {}) }
+  const lines = (log: ReturnType<typeof quiet>) => log.mock.calls.map(([line]) => String(line))
+  const ID = questionRequestId('s1', joinHookQuestion(CUT, HOOK)!)
+  const ASKED = [{ key: REGION, q: REGION, options: HOOK[0].options, multi: false, canText: true }]
+  // The person scrolled: row 2 is in view now, the rows' numbers unchanged.
+  const SCROLLED: QuestionView = { ...CUT, rows: [option('2', 'eu-west-1'), ...CUT.rows] }
+
+  it('announces a cut Claude Code dialog whole, with its hook question\'s words, once', async () => {
+    const log = quiet()
+    const { w, onQuestion } = watching([CUT])
+    w.noteHookQuestions('s1', HOOK)
+    await tick(w); await tick(w)
+    expect(onQuestion).toHaveBeenCalledExactlyOnceWith('s1', ID, ASKED, { permission: false, dialog: REGION })
+    expect(lines(log)).toEqual(['[question] s1 cut dialog announced from its hook question'])
+  })
+
+  it('a cut dialog that scrolls keeps its id and is not announced again', async () => {
+    quiet()
+    const { w, onQuestion } = watching([CUT, SCROLLED])
+    w.noteHookQuestions('s1', HOOK)
+    await tick(w); await tick(w)
+    expect(onQuestion).toHaveBeenCalledOnce()
+    // A device that joins is told it again, under the same id.
+    w.reset(); await tick(w)
+    expect(onQuestion).toHaveBeenCalledTimes(2)
+    expect(onQuestion.mock.calls[1][1]).toBe(ID)
+    // An answer to the id announced on the first rows is keyed into the scrolled ones.
+    const { controller, apply } = answering([SCROLLED], () => HOOK)
+    expect(await controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'us-east-1' } })).toEqual({ ok: true })
+    expect(apply).toHaveBeenCalledExactlyOnceWith({ kind: 'select', row: option('1', 'us-east-1'), enterSubmits: undefined })
+  })
+
+  it('announces nothing for a cut dialog with no hook question, or none that matches, and says so once', async () => {
+    const log = quiet()
+    const { w, onQuestion } = watching([CUT])
+    await tick(w); await tick(w)
+    w.noteHookQuestions('s1', [{ question: 'Which size?', options: ['small', 'medium', 'large'] }])
+    await tick(w); await tick(w)
+    expect(onQuestion).not.toHaveBeenCalled()
+    expect(lines(log)).toEqual([
+      '[question] s1 cut dialog not announced · no hook question',
+      '[question] s1 cut dialog not announced · no hook question matches',
+    ])
+  })
+
+  it('never joins another engine\'s cut dialog', async () => {
+    const log = quiet()
+    const { w, onQuestion } = watching([CUT], 'codex')
+    w.noteHookQuestions('s1', HOOK)
+    await tick(w)
+    expect(onQuestion).not.toHaveBeenCalled()
+    expect(log).not.toHaveBeenCalled()
+    const { controller, apply } = answering([CUT], () => HOOK, 'codex')
+    expect(await controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'us-east-1' } }))
+      .toEqual({ ok: false, error: 'ANSWER_FAILED', detail: 'The question is scrolled out of view.' })
+    expect(apply).not.toHaveBeenCalled()
+  })
+
+  it('announces a whole dialog from the screen, not from its hook question', async () => {
+    const { w, onQuestion } = watching([WHOLE])
+    w.noteHookQuestions('s1', [{ question: 'Other words?', options: HOOK[0].options }])
+    await tick(w)
+    expect(onQuestion).toHaveBeenCalledExactlyOnceWith('s1', questionRequestId('s1', WHOLE), ASKED, { permission: false, dialog: REGION })
+  })
+
+  it('drops the hook questions at the turn\'s end, on forget and on stopAll', async () => {
+    quiet()
+    for (const drop of ['stop', 'forget', 'stopAll'] as const) {
+      const { w, onQuestion } = watching([CUT])
+      w.noteHookQuestions('s1', HOOK)
+      if (drop === 'stop') w.stop('s1')   // turn_ended
+      if (drop === 'forget') w.forgetHookQuestions('s1')
+      if (drop === 'stopAll') w.stopAll()
+      expect(w.hookQuestions('s1')).toBeUndefined()
+      await tick(w)
+      expect(onQuestion).not.toHaveBeenCalled()
+    }
+    // A device that joins ends nothing: the question is still asked.
+    const { w } = watching([CUT])
+    w.noteHookQuestions('s1', HOOK)
+    w.reset()
+    expect(w.hookQuestions('s1')).toEqual(HOOK)
+  })
+
+  it('a newer hook question replaces the older one', async () => {
+    quiet()
+    const { w, onQuestion } = watching([CUT])
+    // An earlier AskUserQuestion of the turn, answered at once in the terminal, with the same options.
+    w.noteHookQuestions('s1', [{ question: 'An earlier question?', options: HOOK[0].options }])
+    w.noteHookQuestions('s1', HOOK)
+    expect(w.hookQuestions('s1')).toEqual(HOOK)
+    await tick(w)
+    expect(onQuestion).toHaveBeenCalledExactlyOnceWith('s1', ID, ASKED, { permission: false, dialog: REGION })
+  })
+
+  // A newer AskUserQuestion's wait comes with none (hookServer.ts): its words did not come, and the cut dialog is not
+  // announced rather than announced with the words of the one before it.
+  it('a newer hook with no questions leaves none of the older one', async () => {
+    const log = quiet()
+    const { w, onQuestion } = watching([CUT])
+    w.noteHookQuestions('s1', HOOK)
+    w.noteHookQuestions('s1', [])
+    await tick(w)
+    expect(onQuestion).not.toHaveBeenCalled()
+    expect(lines(log)).toEqual(['[question] s1 cut dialog not announced · no hook question'])
+  })
+
+  it('keeps at most 64 sessions\' hook questions, dropping the oldest', () => {
+    const { w } = watching([])
+    for (let i = 0; i < 64; i++) w.noteHookQuestions(`s${i}`, HOOK)
+    w.noteHookQuestions('s0', HOOK)   // noted again: the newest now
+    w.noteHookQuestions('s64', HOOK)
+    expect(w.hookQuestions('s1')).toBeUndefined()
+    for (const id of ['s0', 's2', 's63', 's64']) expect(w.hookQuestions(id)).toEqual(HOOK)
+  })
+
+  it('keys an option scrolled off screen by its number', async () => {
+    quiet()
+    const hookQuestions = vi.fn(() => HOOK)
+    const picked = answering([CUT], hookQuestions)
+    expect(await picked.controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'us-east-1' } })).toEqual({ ok: true })
+    expect(picked.apply).toHaveBeenCalledExactlyOnceWith({ kind: 'select', row: option('1', 'us-east-1'), enterSubmits: undefined })
+    expect(hookQuestions).toHaveBeenCalledWith('s1')
+    // The form reviewed on a device: the question as announced, every option the hook's.
+    const reviewed = answering([CUT], () => HOOK)
+    expect(await reviewed.controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'us-east-1' },
+      expectedQuestions: ASKED, selectedLabels: { [REGION]: ['us-east-1'] } })).toEqual({ ok: true })
+    expect(reviewed.apply).toHaveBeenCalledExactlyOnceWith({ kind: 'select', row: option('1', 'us-east-1'), enterSubmits: undefined })
+    // Words that name no option go to Claude Code's own Type something row.
+    const typed = answering([CUT], () => HOOK)
+    expect(await typed.controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'me-central-1' } })).toEqual({ ok: true })
+    expect(typed.apply).toHaveBeenCalledExactlyOnceWith({ kind: 'text', row: option('5', 'Type something.'), text: 'me-central-1' })
+  })
+
+  it('refuses an answer once the turn\'s end dropped the hook question', async () => {
+    quiet()
+    const { w } = watching([CUT])
+    w.noteHookQuestions('s1', HOOK)
+    w.stop('s1')
+    const { controller, apply } = answering([CUT], (id) => w.hookQuestions(id))
+    expect(await controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'us-east-1' } }))
+      .toEqual({ ok: false, error: 'ANSWER_FAILED', detail: 'The question is scrolled out of view.' })
+    expect(apply).not.toHaveBeenCalled()
+  })
+
+  it('answers the first question of a cut call and leaves the next cut one for its own announce', async () => {
+    quiet()
+    const SIZE = { question: 'Which size?', options: ['small', 'medium', 'large'] }
+    const CALL = [HOOK[0], SIZE]
+    const NEXT: QuestionView = { ...CUT, rows: [option('2', 'medium'), option('3', 'large'), option('4', 'Type something.'), option('5', 'Chat about this')] }
+    const { controller, apply } = answering([CUT, NEXT], () => CALL)
+    expect(await controller.answer({ requestId: ID, sessionId: 's1', answers: { [REGION]: 'sa-east-1' } })).toEqual({ ok: true })
+    expect(apply).toHaveBeenCalledExactlyOnceWith({ kind: 'select', row: option('4', 'sa-east-1'), enterSubmits: undefined })
+    const { w, onQuestion } = watching([CUT, NEXT])
+    w.noteHookQuestions('s1', CALL)
+    await tick(w); await tick(w)
+    expect(onQuestion.mock.calls.map(([, , [asked]]) => asked.q)).toEqual([REGION, SIZE.question])
+  })
+
+  // A pane that grows or shrinks past the dialog's height while it is asked: whole, the reader takes the question's last
+  // line only, so a question that wraps reads other words than its hook's. Real captures of Claude Code 2.1.337, the
+  // question made to wrap at 60 columns.
+  describe('going between cut and whole', () => {
+    const fixture = (name: string) => readFileSync(new URL(`../engines/claude/__fixtures__/${name}.txt`, import.meta.url), 'utf8')
+    const LONG = 'Which cache should the session store use for the binder and the relay, now and next week?'
+    const CACHE = [{ question: LONG, options: ['Redis', 'Postgres', 'In-process', 'Measure first'] }]
+    const read = (capture: string) => screenFor('claude').inspect(capture).question as QuestionView
+    const cut = read(fixture('question-4opt-2.1.337-60x20'))
+    const whole = read(fixture('question-4opt-2.1.337-60x27')
+      .replace('Which cache should the session store use?', 'Which cache should the session store use for the binder\nand the relay, now and next week?'))
+    const id = questionRequestId('s1', joinHookQuestion(cut, CACHE)!)
+    const asked = [{ key: LONG, q: LONG, options: CACHE[0].options, multi: false, canText: true }]
+
+    it('is one question under one id, in its hook\'s words, whichever way the pane goes', async () => {
+      quiet()
+      expect(whole).toMatchObject({ question: 'and the relay, now and next week?' })
+      for (const views of [[cut, whole, cut], [whole, cut, whole]]) {
+        const { w, onQuestion } = watching(views)
+        w.noteHookQuestions('s1', CACHE)
+        await tick(w); await tick(w); await tick(w)
+        expect(onQuestion).toHaveBeenCalledExactlyOnceWith('s1', id, asked, { permission: false, dialog: LONG })
+      }
+    })
+
+    it('takes the answer to the cut dialog\'s id once the dialog is whole, and the other way', async () => {
+      quiet()
+      for (const view of [whole, cut]) {
+        const { controller, apply } = answering([view], () => CACHE)
+        expect(await controller.answer({ requestId: id, sessionId: 's1', answers: { [LONG]: 'Postgres' },
+          expectedQuestions: asked, selectedLabels: { [LONG]: ['Postgres'] } })).toEqual({ ok: true })
+        expect(apply).toHaveBeenCalledExactlyOnceWith({ kind: 'select', row: option('2', 'Postgres'), enterSubmits: undefined })
+      }
+    })
+
+    it('reads a whole dialog from the screen when its question line ends no hook question, or an option is not on screen', async () => {
+      expect(joinHookQuestion(whole, [{ ...CACHE[0], question: 'Which cache should the session store use?' }])).toBeNull()
+      expect(joinHookQuestion({ ...whole, rows: whole.rows.slice(1) }, CACHE)).toBeNull()
+      const { w, onQuestion } = watching([whole])
+      w.noteHookQuestions('s1', [{ ...CACHE[0], question: 'Which cache should the session store use?' }])
+      await tick(w)
+      expect(onQuestion.mock.calls[0][2][0].q).toBe('and the relay, now and next week?')
+    })
+  })
+})
+
+// Claude Code 2.1.347's own safety prompt on `rm -rf "$X"/*`, in bypass mode, counts down to an automatic block: the
+// clock ticks every second, and the pane's width decides where it and the reason wrap. One such dialog was announced as
+// 80 questions in 2 minutes (#5599). Real captures, engines/claude/__fixtures__/README.md.
+describe('a dialog that counts down to an automatic block (#5599)', () => {
+  const read = (name: string) => parseEngineQuestionPane('claude', readFileSync(new URL(`../engines/claude/__fixtures__/${name}.txt`, import.meta.url), 'utf8')) as QuestionView
+  const wide = read('autoblock-2.1.347-100x30'), ticked = read('autoblock-ticked-2.1.347-100x30'), narrow = read('autoblock-2.1.347-60x30')
+  const id = (view: QuestionView) => questionRequestId('s1', view)
+  const COMMAND = ' rm -rf "$X"/*\n'
+  const edited = (view: QuestionView, from: string | RegExp, to: string): QuestionView => {
+    const dialog = view.dialog!.replace(from, to)
+    expect(dialog).not.toBe(view.dialog)
+    return { ...view, dialog }
+  }
+
+  it('keeps one id while its clock ticks', () => {
+    expect(ticked.dialog).not.toBe(wide.dialog)
+    expect(id(ticked)).toBe(id(wide))
+    expect(id(edited(wide, 'in 2:00', 'in 1:59:59'))).toBe(id(wide))
+  })
+
+  it('keeps that id in a narrower pane, where its reason and its clock wrap elsewhere', () => {
+    expect(id(narrow)).toBe(id(wide))
+  })
+
+  it('keeps the question line under the notice, also with no blank line between them', () => {
+    const close = edited(narrow, /session\n+/, 'session\n')
+    expect(id(close)).toBe(id(narrow))
+    expect(id(edited(close, 'Do you want to proceed?', 'Do you want to continue?'))).not.toBe(id(close))
+  })
+
+  it('is another question when an option, the command or the reason differs', () => {
+    expect(id({ ...wide, rows: [wide.rows[0], { ...wide.rows[1], label: 'No, and tell Claude what to do differently' }] })).not.toBe(id(wide))
+    expect(id(edited(wide, COMMAND, ' rm -rf "$HOME"/*\n'))).not.toBe(id(wide))
+    expect(id(edited(narrow, COMMAND, `${COMMAND} rm -rf ~\n`))).not.toBe(id(narrow))
+    // A command's line break is meaning: two commands are not one command with two arguments.
+    expect(id(edited(wide, COMMAND, ' rm -rf a\n b\n'))).not.toBe(id(edited(wide, COMMAND, ' rm -rf a b\n')))
+    expect(id(edited(wide, 'possibly-empty variable', 'unset variable'))).not.toBe(id(wide))
+    expect(id(edited(narrow, '│ path)', '│ path) twice'))).not.toBe(id(narrow))
+  })
+
+  it('keeps every word of a command that holds a clock', () => {
+    const run = (command: string) => id(edited(wide, COMMAND, ` ${command}\n`))
+    expect(run('echo at 10:30')).not.toBe(run('echo at 11:30'))
+    expect(run('echo in 1:30')).not.toBe(run('echo in 1:31'))
+  })
+
+  it('keeps a warning that counts nothing down', () => {
+    const warned = (words: string) => id(edited(wide, COMMAND, `${COMMAND} ⚠ ${words}\n`))
+    expect(warned('this deletes\n the folder')).not.toBe(warned('this deletes\n the home folder'))
+  })
+
+  // A heredoc or a commit message can start a command's line with `⚠` and hold a clock: only the clock may go.
+  it('keeps every word of a command line that starts with a warning and holds a clock', () => {
+    const run = (lines: string) => id(edited(wide, COMMAND, lines))
+    expect(run(' ⚠ deploy in 1:30\n rm -rf ~\n')).not.toBe(run(' ⚠ deploy in 1:30\n ls ~\n'))
+    expect(run(' ⚠ deploy in 1:30\n')).not.toBe(run(' ⚠ release in 1:30\n'))
+    expect(run(' ⚠ backup at 10:30:00\n')).not.toBe(run(' ⚠ backup at 11:30:00\n'))
+    expect(run(' ⚠ wait in 1:30\n sleep 5s\n')).not.toBe(run(' ⚠ wait in 1:30\n sleep 6s\n'))
+    expect(run(' ⚠ wait in 1:30\n 5s\n')).not.toBe(run(' ⚠ wait in 1:30\n 6s\n'))
+  })
+
+  // A status-shaped line drops only itself: joined into the notice, it would take the warning and the command with it.
+  it('keeps the command lines around a status-shaped line under a warning that holds a clock', () => {
+    const run = (lines: string) => id(edited(wide, COMMAND, lines))
+    expect(run(' ⚠ deploy in 1:30\n rm -rf ~\n sleep 1 (5s)\n')).not.toBe(run(' ⚠ deploy in 1:30\n ls ~\n sleep 1 (5s)\n'))
+    expect(run(' ⚠ deploy in 1:30\n rm -rf ~\n esc to interrupt\n')).not.toBe(run(' ⚠ deploy in 1:30\n ls ~\n esc to interrupt\n'))
+    expect(run(' ⚠ deploy in 1:30 (5s)\n rm -rf ~\n')).not.toBe(run(' ⚠ deploy in 1:30 (5s)\n ls ~\n'))
+  })
+
+  // Codex's queued-question line and its hint (#5520), drawn under the notice: the hint starts lowercase, as a notice's
+  // wrap does, but the `?` line ends the notice first, so neither is joined into it and the queue's words stay.
+  it('keeps a queued-question line under the notice as its own line', () => {
+    const queued = (view: QuestionView, count: string) =>
+      edited(view, /session\n/, `session\n  ? ${count}\n    shift+← to answer\n`)
+    expect(id(queued(ticked, '2 questions'))).toBe(id(queued(wide, '2 questions')))
+    expect(id(queued(narrow, '2 questions'))).toBe(id(queued(wide, '2 questions')))
+    expect(id(queued(wide, '1 question'))).not.toBe(id(queued(wide, '2 questions')))
+    expect(id(queued(wide, '2 questions'))).not.toBe(id(wide))
+  })
+})
+
+// A permission prompt was read from rows that touch: a row the pane wraps put its second line between two rows, the walk
+// up stopped short of row 1, and the prompt was no question, so nothing rang. A teammate's prompt in its lead's pane is
+// one (#5622). Real captures: engines/claude/__fixtures__/README.md, and Codex 0.178.0's approval, which
+// engines/codex/screenHolds.spec.ts reads too.
+describe('a permission prompt whose row wraps (#5622)', () => {
+  const fixture = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
+  const labels = (lines: string[]) => parsePermissionPane(lines)?.view.rows.map(row => row.label) ?? null
+  const FOOTER = ' Esc to cancel · Tab to amend'
+
+  it.each(['100x30', '120x34', '60x20'])('reads all 4 rows of a teammate\'s prompt at %s', (size) => {
+    const view = parseEngineQuestionPane('claude', fixture(`../engines/claude/__fixtures__/teammate-permission-2.1.351-${size}.txt`)) as QuestionView
+    expect(view?.rows.map(row => row.number)).toEqual(['1', '2', '3', '4'])
+  })
+
+  it('reads all 3 rows of a Codex prompt whose row 2 wraps onto an indented line', () => {
+    expect(labels(stripAnsi(fixture('../engines/codex/__fixtures__/codex-0.178.0-approval-100x30.txt')).split('\n'))).toEqual([
+      'Yes, proceed (y)',
+      "Yes, and don't ask again for commands that start with `python3 -c 'import time; time.sleep(40)'` (p)",
+      'No, and tell Codex what to do differently (esc)',
+    ])
+  })
+
+  // Rows, not lines: five rows of three lines each are one prompt.
+  it('reads a prompt whose wrapped rows take more than 12 lines', () => {
+    const wrapped = (row: string) => [row, '      in the build folder', '      of this project']
+    expect(labels([
+      ...wrapped(' ❯ 1. Yes'), ...wrapped('   2. Yes, and allow reads'), ...wrapped('   3. Yes, and allow writes'),
+      ...wrapped('   4. Yes, and allow every command'), '   5. No', '', FOOTER,
+    ])?.length).toBe(5)
+  })
+
+  it('reads no prompt from numbered prose with a line at the edge between its rows', () => {
+    expect(labels(['1. Yes, the cache is warm', 'and the relay keeps a copy of it.', '2. No, the store is cold', '', FOOTER])).toBeNull()
+  })
+
+  // A blank line is blank whether it is empty or spaces alone, as a capture keeps the blanks a row was drawn with
+  // (`capture-pane -J`, lib/tmuxCapture.ts): numbered prose with a blank line between its rows is no prompt.
+  it('reads no prompt where a line of spaces alone sits between its rows', () => {
+    expect(labels([' ❯ 1. Yes', '   2. Yes, and allow reads', '          ', '   3. No', '', FOOTER])).toBeNull()
+  })
+
+  it('reads no prompt where the line under a row starts left of its label', () => {
+    expect(labels([' ❯ 1. Yes', '   2. Yes, and always allow access to', '    <home>/work from this project', '   3. No', '', FOOTER])).toBeNull()
+  })
+
+  it('reads no prompt where more than three lines sit under a row', () => {
+    expect(labels([' ❯ 1. Yes', '   2. Yes, and allow', '      a', '      b', '      c', '      d', '   3. No', '', FOOTER])).toBeNull()
+  })
+})
+
+// #6063: a command's card says its command apart, for the dial, which shows it alone.
+describe('a command card\'s detail', () => {
+  it('carries its command and whether it is whole', async () => {
+    const pane = readFileSync(new URL('../engines/claude/__fixtures__/permission-rows-cut-2.1.357-100x12.txt', import.meta.url), 'utf8')
+    const card = screenFor('claude').inspect(pane).question as QuestionView
+    const onQuestion = vi.fn()
+    const w = new QuestionWatcher({ getSession: () => ({ agentId: 'a1', sessionId: 's1', engine: 'claude', active: true }) as RegisteredSession,
+      capture: async () => 'pane', hasDevice: () => true, readPane: async (): Promise<PaneAsk> => ({ question: card, dialog: null }), onQuestion })
+    await (w as unknown as { tick: (id: string) => Promise<void> }).tick('s1')
+    expect(onQuestion.mock.calls[0][3]).toMatchObject({ permission: true, command: 'done\nls out', whole: false })
+    expect(onQuestion.mock.calls[0][2][0].q).toBe('Not the whole command: Approve Bash command: done\nls out')
   })
 })

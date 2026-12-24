@@ -20,6 +20,20 @@ import { createHandoffDependencies } from './core/handoffDependencies.js'
 import { env } from './config/env.js'
 import type { LiveEvent } from './lib/normalize.js'
 import type { RegisteredSession } from './lib/registry.js'
+import { RUN_CAP } from './lib/sessionSearch/sessionTurns.js'
+
+/** The longest whitespace-free run the shared denylist was handed: its work, which is cubic in that run. */
+const denylist = vi.hoisted(() => ({ longestRun: 0 }))
+vi.mock('./lib/redactSecrets.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('./lib/redactSecrets.js')>()
+  return {
+    ...real,
+    redactSecretsInText: (input: string) => {
+      for (const run of input.match(/\S+/g) ?? []) denylist.longestRun = Math.max(denylist.longestRun, run.length)
+      return real.redactSecretsInText(input)
+    },
+  }
+})
 
 type Frame = { type: string; payload: Record<string, unknown> }
 
@@ -154,11 +168,30 @@ describe('agent_handoff_prepare, socket + real provider', () => {
   it('carries BUSY for a second change of an agent still being prepared, and TIMEOUT without writing', async () => {
     // A database engine whose history never arrives holds the first preparation until its deadline.
     const hung = new Promise<readonly LiveEvent[]>(() => {})
-    wire([session({ engine: 'opencode', transcriptPath: null })], { readHistory: () => () => hung, deadlineMs: 300 })
-    ask('r1', 'agent-1', CHANGE)
-    ask('r2', 'agent-1', OTHER)
-    expect(await reply('r2')).toMatchObject({ requestId: 'r2', error: 'BUSY', held: true, retryable: true })
-    expect(await reply('r1')).toMatchObject({ requestId: 'r1', error: 'TIMEOUT', held: true, retryable: true })
+    const agent = session({ engine: 'opencode', transcriptPath: null })
+    // A slow runner: the registry answers the first lookup at once and every later one (r2's) 400 ms late.
+    let lookups = 0
+    const resolve = async (): Promise<RegisteredSession> => {
+      if (lookups++ > 0) await new Promise((done) => setTimeout(done, 400))
+      return agent
+    }
+    wire([agent], { resolve, readHistory: () => () => hung, deadlineMs: 60_000 })
+    // Fake clock: a real 300 ms deadline lost to a slow CI runner, freeing r1 before r2 met it in flight. Polling
+    // r2's reply advances at most 8 s of it, far from the deadline, which only the explicit advance passes.
+    // Only these two: the turn read yields with setImmediate and checks the deadline on the real Date.now; a full fake holds both.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      ask('r1', 'agent-1', CHANGE)
+      ask('r2', 'agent-1', OTHER)
+      expect(await reply('r2')).toMatchObject({ requestId: 'r2', error: 'BUSY', held: true, retryable: true })
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(await reply('r1')).toMatchObject({ requestId: 'r1', error: 'TIMEOUT', held: true, retryable: true })
+    } finally {
+      // r1's deadline is on this clock and the in-flight map is the module's: dropping the clock with the deadline
+      // pending, after a failed expectation above, held agent-1 in flight and failed five later tests CHANGE_CONFLICT.
+      await vi.runOnlyPendingTimersAsync()
+      vi.useRealTimers()
+    }
     expect(existsSync(join(ws, '.harness'))).toBe(false)
   })
 
@@ -209,17 +242,13 @@ describe('agent_handoff_prepare, socket + real provider: hostile text (R2S1)', (
     git('commit', '-q', '-m', `?token=hunter2secretvalue${run}`)
     // The production deadline (5 s): a TIMEOUT here means the redaction ate it.
     wire([session({ transcriptPath: talk(`please ${run}`, `done ${run}`) })], { lastFullText: () => `done ${run}` })
-    let worst = 0
-    let last = performance.now()
-    const probe = setInterval(() => { const now = performance.now(); worst = Math.max(worst, now - last); last = now }, 5)
-    const started = performance.now()
-    let r: Record<string, unknown>
-    try {
-      ask('r1', 'agent-1')
-      r = await reply('r1')
-    } finally { clearInterval(probe) }
-    expect(performance.now() - started).toBeLessThan(5_000)
-    expect(worst).toBeLessThan(1_000)
+    // The thread is measured by the work the redaction is handed, not by wall time: a slow disk flush of the
+    // publication stalls a loaded runner's loop as long, and has nothing to do with the redaction.
+    denylist.longestRun = 0
+    ask('r1', 'agent-1')
+    const r = await reply('r1')
+    expect(denylist.longestRun).toBeGreaterThan(0)
+    expect(denylist.longestRun).toBeLessThanOrEqual(RUN_CAP)
     expect(r).toEqual({ requestId: 'r1', agentId: 'agent-1', file: `.harness/handoff/agent-1-${CHANGE}.md`, gitRepo: true, cwd: ws, degraded: [] })
     const md = readFileSync(join(ws, '.harness', 'handoff', `agent-1-${CHANGE}.md`), 'utf8')
     const transcriptFile = readFileSync(join(ws, '.harness', 'handoff', `agent-1-${CHANGE}.transcript.md`), 'utf8')

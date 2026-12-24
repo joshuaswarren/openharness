@@ -33,9 +33,10 @@ impl crate::cmdparse::Env for App {
     fn expand(&mut self, format: &str) -> String { crate::format::expand_nojobs(self, format) }
     fn home(&self, user: Option<&str>) -> Option<String> {
         if user.is_none() { if let Some(h) = self.var("HOME").filter(|h| !h.is_empty()) { return Some(h) } }
-        let pw = unsafe { match user { Some(u) => { let c = std::ffi::CString::new(u).ok()?; libc::getpwnam(c.as_ptr()) } None => libc::getpwuid(libc::getuid()) } };
-        if pw.is_null() { return None }
-        Some(unsafe { std::ffi::CStr::from_ptr((*pw).pw_dir) }.to_string_lossy().into_owned())
+        match user {
+            Some(user) => crate::sys::home_of(user),
+            None => std::env::var_os("HOME").map(std::path::PathBuf::from).or_else(|| crate::sys::home_of(&crate::sys::username())),
+        }.map(|home| home.to_string_lossy().into_owned())
     }
 }
 
@@ -107,6 +108,9 @@ pub fn scroll_settle_in(scrolled_at: Option<Instant>, now: Instant) -> Option<Du
 
 /// A frame that wrote more cells than this, one by one, is a burst worth one settle rewrite.
 pub const SETTLE_CELLS: usize = 400;
+
+/// The card on a pane of a machine this computer's daemon has no link to (NO_PEER_LINK).
+pub const NOT_LINKED: &str = "This machine is not linked here";
 
 /// When the next settle repaint was last owed: now when the overlay drawn last frame is gone or no
 /// longer covers where it was (it closed, shrank or moved: cells under its old edge may be kept
@@ -217,7 +221,7 @@ pub fn state_dir() -> std::path::PathBuf {
     #[cfg(test)]
     return std::env::temp_dir().join(format!("hn-test-{}", std::process::id())).join("tui");
     #[allow(unreachable_code)]
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".harness").join("tui")
+    crate::harness_home::harness_path(std::env::var("HOME").unwrap_or_default(), crate::harness_home::Entry::Tui)
 }
 
 /// The agent a reply is about (`agentId`).
@@ -1389,14 +1393,54 @@ impl App {
             }
             // This computer first, then the ones that are up.
             app.fleet.machines.sort_by_key(|m| (!m.local, !m.online(), m.name.to_lowercase()));
-            let ids: Vec<String> = app.fleet.machines.iter()
-                .filter(|m| m.online() && (matches!(m.reach, Reach::Unknown | Reach::Error(_)) || (m.reach == Reach::NeedsLink && app.fleet.shares.contains_key(&m.id))))
-                .map(|m| m.id.clone()).collect();
-            for id in ids { app.connect(&id) }
-            for machine in app.fleet.machines.iter_mut() { if !machine.online() && machine.reach == Reach::Unknown { machine.reach = Reach::Offline } }
+            app.dial_listed();
             crate::workspace_controls::refresh_workspace(app);
             crate::input::refill(app);
         });
+    }
+
+    /// The machines the list says are up that hn has no link to are dialled; the others are offline.
+    /// Offline is among them: a link that dropped while the list read the machine offline (its daemon
+    /// restarting for an update, the Mac asleep) is given up (redial_due), and only this dials it again.
+    /// Left out, the machine read "offline" while up until hn restarted (a shared Mac, 2026-10-22).
+    pub fn dial_listed(&mut self) {
+        let ids: Vec<String> = self.fleet.machines.iter()
+            .filter(|m| m.online() && (matches!(m.reach, Reach::Unknown | Reach::Error(_) | Reach::Offline) || (m.reach == Reach::NeedsLink && self.fleet.shares.contains_key(&m.id))))
+            .map(|m| m.id.clone()).collect();
+        for id in ids { self.connect(&id) }
+        for machine in self.fleet.machines.iter_mut() { if !machine.online() && machine.reach == Reach::Unknown { machine.reach = Reach::Offline } }
+    }
+
+    /// "Not linked" is what this computer's daemon answered then (NO_PEER_LINK, from its own pins), and a daemon
+    /// back from a restart or a sign-in may answer otherwise: signed out for a minute (a phone's Sign out, then
+    /// signed in again, 2026-10-28), it said so of every machine, and hn never dialled them again. A Mac in the
+    /// same trust group sat "Connecting…" and asked for its remote password until hn restarted. So each machine
+    /// read not linked is dialled once more when the daemon connects, its "not linked" card a connecting pane
+    /// again: one still unlinked answers at once, with no backend round trip, and the card comes back.
+    pub fn redial_unlinked(&mut self) {
+        let ids: Vec<String> = self.fleet.machines.iter()
+            .filter(|m| !m.local && m.reach == Reach::NeedsLink && !self.fleet.shares.contains_key(&m.id))
+            .map(|m| m.id.clone()).collect();
+        for id in ids {
+            if let Some(machine) = self.fleet.machine_mut(&id) { machine.reach = Reach::Unknown }
+            let name = self.fleet.machine_name(&id);
+            for pane in self.panes.values_mut().filter(|p| p.machine_id == id) {
+                if matches!(&pane.phase, Phase::Card { title, .. } if title == NOT_LINKED) {
+                    pane.phase = Phase::Connecting(format!("Connecting to {name}…"));
+                    pane.dirty = true;
+                }
+            }
+            if self.fleet.machine(&id).is_some_and(Machine::online) { self.connect(&id) }
+        }
+    }
+
+    /// Dial [machine_id] when nothing is dialling it: no link, no retry pending (its backoff decides when), and this
+    /// computer's daemon, which every link goes through, is up. For a dial asked on demand (composition `wake`),
+    /// which a waiting command asks again every 100 ms.
+    pub fn dial_if_idle(&mut self, machine_id: &str) -> bool {
+        if self.daemon_down || self.links.get(machine_id).is_some_and(|s| s.link.is_some() || s.retry_at.is_some()) { return false }
+        self.connect(machine_id);
+        true
     }
 
     pub fn connect(&mut self, machine_id: &str) {
@@ -1513,7 +1557,11 @@ impl App {
                 // seen.json again when its list comes back.
                 self.seen_rostered.remove(&machine_id);
                 if let Some(machine) = self.fleet.machine_mut(&machine_id) { machine.reach = Reach::Ready }
-                if machine_id == self.fleet.local_id && !crate::local::is_local(&machine_id) { self.daemon_down = false; crate::dial::reconnected(self) }
+                if machine_id == self.fleet.local_id && !crate::local::is_local(&machine_id) {
+                    self.daemon_down = false;
+                    crate::dial::reconnected(self);
+                    self.redial_unlinked();
+                }
                 self.relist(&machine_id);
                 self.push_theme();
                 // Its plans now, not at the next five-minute read: on a machine shared with this account
@@ -1594,7 +1642,7 @@ impl App {
                     pane.open_token += 1;
                     if !matches!(pane.phase, Phase::Card { .. }) {
                         pane.phase = if needs_link {
-                            Phase::Card { title: "This machine is not linked here".into(), detail: format!("Link it once with its remote password (machines, then C-l), or run:\nharness link connect {machine_id}"), keys: vec![("enter".into(), "retry".into()), (self.keymap.hint("choose-tree -m").unwrap_or_default(), "machines".into())] }
+                            Phase::Card { title: NOT_LINKED.into(), detail: format!("Link it once with its remote password (machines, then C-l), or run:\nharness link connect {machine_id}"), keys: vec![("enter".into(), "retry".into()), (self.keymap.hint("choose-tree -m").unwrap_or_default(), "machines".into())] }
                         } else {
                             Phase::Connecting(format!("Reconnecting to {}…", self.fleet.machine_name(&machine_id)))
                         };
@@ -1760,6 +1808,12 @@ impl App {
                 let flag = |k: &str| payload.get(k).and_then(Value::as_bool).unwrap_or(false);
                 let (replay, subagent) = (flag("replay"), flag("subagent"));
                 let aborted = payload.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                // Harness OS: hn is the screen and always focused, so no notification reaches anyone.
+                // Its bell, which the OS's terminal plays as a sound (foot.ini [bell]), says a harness
+                // out of sight is done — rung as a window's is: not with bell-action none, nor visual-bell on.
+                let ring = self.os_session
+                    && self.options.get("bell-action", "", None).as_deref() != Some("none")
+                    && self.options.get("visual-bell", "", None).as_deref() != Some("on");
                 if let Some(agent) = self.fleet.event_agent(machine_id, &payload) {
                     agent.working = false; agent.activity.unknown = false; agent.activity.until = None;
                     if !subagent { agent.subagents.clear() }
@@ -1788,6 +1842,7 @@ impl App {
                         if mine && failed && !visible.contains(&key) { self.say(what.clone(), theme::DANGER) }
                     } else if looking.as_ref() == Some(&key) { self.mark_seen_key(key) }
                     if mine && !self.terminal_focused && !replay && !subagent { crate::notify("Harness", &what) }
+                    if ring && mine && !replay && !subagent && !aborted && !visible.contains(&hook_key) { crate::bell() }
                     if !replay && !subagent && !failed { crate::commands::notify_harness(self, "harness-done", &hook_key) }
                 }
             }
@@ -3296,7 +3351,7 @@ impl App {
         };
         // Named as tmux names a new window, for what it runs (the shell), until automatic-rename.
         let shell = self.options.get("default-shell", "", None).filter(|s| !s.is_empty()).or_else(|| std::env::var("SHELL").ok()).unwrap_or_else(|| "sh".into());
-        let program = command.as_deref().and_then(|c| c.split_whitespace().next()).unwrap_or(&shell).rsplit('/').next().unwrap_or("sh").to_string();
+        let program = crate::sys::shell_label(command.as_deref().and_then(|c| c.split_whitespace().next()).unwrap_or(&shell)).to_string();
         let mut tab = Tab::new(window.unwrap_or(&program));
         tab.first_named = true;
         if window.is_some() {
@@ -5188,7 +5243,7 @@ impl App {
     pub fn open_pipe(&mut self, pane: u64, command: &str, input: bool, output: bool) {
         use std::process::Stdio;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut c = tokio::process::Command::new("/bin/sh");
+        let mut c = tokio::process::Command::new(crate::sys::sh());
         crate::ipc::set_job_env(&mut c, &crate::ipc::job_environ(&self.global_env, &self.session_env));
         c.arg("-c").arg(command)
             .stdin(if output { Stdio::piped() } else { Stdio::null() })
@@ -6204,7 +6259,7 @@ impl App {
     /// with the most votes names it, then the one fewer other tabs share, then type, project,
     /// machine in that order. A tab with no harness the app knows is `New Tab`.
     pub fn desk_tab_names(&self) -> HashMap<String, String> {
-        const CODE: [&str; 14] = ["claude", "codex", "cursor", "opencode", "pi", "hermes", "commandcode", "devin", "muse", "amp", "kilo", "grok", "copilot", "agy"];
+        const CODE: [&str; 15] = ["claude", "codex", "cursor", "opencode", "pi", "hermes", "commandcode", "devin", "muse", "amp", "kilo", "grok", "copilot", "agy", "openclaw"];
         let mut candidates: Vec<(String, Vec<(usize, String, usize)>)> = Vec::new();
         for tab in self.tabs.iter().filter(|t| t.on_desk && !t.named) {
             let mut votes: [Vec<(String, usize)>; 3] = Default::default();
@@ -6757,9 +6812,14 @@ pub enum Placement {
 pub fn tty_name() -> String {
     static TTY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TTY.get_or_init(|| {
-        let p = unsafe { libc::ttyname(0) };
-        if p.is_null() { return String::new() }
-        unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        #[cfg(windows)]
+        { "console".to_string() }
+        #[cfg(unix)]
+        {
+            let p = unsafe { libc::ttyname(0) };
+            if p.is_null() { return String::new() }
+            unsafe { std::ffi::CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
     }).clone()
 }
 
@@ -6767,11 +6827,16 @@ pub fn tty_name() -> String {
 pub fn utc_offset() -> i64 {
     static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *OFFSET.get_or_init(|| {
-        let out = std::process::Command::new("date").arg("+%z").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let sign = if out.starts_with('-') { -1 } else { 1 };
-        let h: i64 = out.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
-        let m: i64 = out.get(3..5).and_then(|x| x.parse().ok()).unwrap_or(0);
-        sign * (h * 3600 + m * 60)
+        #[cfg(windows)]
+        { crate::sys::utc_offset() }
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("date").arg("+%z").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            let sign = if out.starts_with('-') { -1 } else { 1 };
+            let h: i64 = out.get(1..3).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let m: i64 = out.get(3..5).and_then(|x| x.parse().ok()).unwrap_or(0);
+            sign * (h * 3600 + m * 60)
+        }
     })
 }
 
@@ -6788,19 +6853,14 @@ pub struct HooksSeen { ready: bool, session_id: u32, titles: HashMap<u64, (Strin
 /// gethostname(3), as tmux's #{host} reads it (`mac.lan`, not `hostname -s`'s `mac`).
 pub fn full_hostname() -> String {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    HOST.get_or_init(|| {
-        let mut buf = [0u8; 256];
-        let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
-        if !ok { return String::new() }
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).into_owned()
-    }).clone()
+    HOST.get_or_init(crate::sys::hostname).clone()
 }
 
 pub fn hostname() -> String {
     static HOST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
-        let raw = std::process::Command::new("hostname").arg("-s").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        // (Windows' `hostname` takes no -s: it answers with an error about setting the name.)
+        let raw = if cfg!(windows) { crate::sys::hostname() } else { std::process::Command::new("hostname").arg("-s").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default() };
         if raw.is_empty() { "this computer".into() } else { raw }
     }).clone()
 }
@@ -7415,7 +7475,35 @@ mod recovery_tests {
         app.on_machine("test-peer".into(), 1, MachineEvent::Failed(RpcError::new("NO_PEER_LINK", "")));
         assert_eq!(app.fleet.machines[0].reach, Reach::NeedsLink);
         assert!(app.links["test-peer"].retry_at.is_none());
-        assert!(matches!(&app.panes[&1].phase, Phase::Card { title, .. } if title == "This machine is not linked here"));
+        assert!(matches!(&app.panes[&1].phase, Phase::Card { title, .. } if title == NOT_LINKED));
+    }
+
+    /// Signed out for a minute (a phone's Sign out) and in again: this computer's daemon answered "not linked"
+    /// for a Mac in the same trust group meanwhile. Back, the daemon is asked again; the Mac's tab connects
+    /// instead of asking for its remote password (MSI, 2026-10-28).
+    #[tokio::test]
+    async fn a_machine_read_not_linked_is_dialled_again_when_this_computers_daemon_is_back() {
+        let mut app = fixture();
+        app.fleet.local_id = "this-computer".into();
+        app.fleet.machines.push(Machine { shared: false, id: "this-computer".into(), name: "me".into(), local: true, status: "running".into(), reach: Reach::Ready });
+        app.on_machine("test-peer".into(), 1, MachineEvent::Failed(RpcError::new("NO_PEER_LINK", "")));
+        assert_eq!(app.fleet.machine("test-peer").unwrap().reach, Reach::NeedsLink);
+        assert!(app.links["test-peer"].link.is_none());
+
+        app.connect("this-computer");
+        let generation = app.links["this-computer"].generation;
+        app.on_machine("this-computer".into(), generation, MachineEvent::Connected);
+        assert_ne!(app.fleet.machine("test-peer").unwrap().reach, Reach::NeedsLink);
+        assert!(app.links["test-peer"].link.is_some(), "dialled again");
+        assert!(matches!(&app.panes[&1].phase, Phase::Connecting(_)), "{:?}", app.panes[&1].phase);
+
+        // Still not linked: its card comes back, and it is not dialled again by itself.
+        let generation = app.links["test-peer"].generation;
+        app.on_machine("test-peer".into(), generation, MachineEvent::Failed(RpcError::new("NO_PEER_LINK", "")));
+        assert_eq!(app.fleet.machine("test-peer").unwrap().reach, Reach::NeedsLink);
+        assert!(app.links["test-peer"].retry_at.is_none());
+        assert!(matches!(&app.panes[&1].phase, Phase::Card { title, .. } if title == NOT_LINKED));
+        for link in app.links.values() { if let Some(link) = &link.link { link.close() } }
     }
 
     // A machine shared with this account showed the guest's own plans for up to five minutes after it
@@ -7523,6 +7611,49 @@ mod recovery_tests {
             assert!(app.links["test-peer"].link.is_none() && app.links["test-peer"].retry_at.is_none(), "{case}: no longer dialled");
             assert_eq!(connects(&mut app), [pair("remote_connect", "started"), pair("remote_connect", "failed")], "{case}");
         }
+    }
+
+    /// Its link dropped while the list read it offline (its daemon restarting for an update, the Mac asleep),
+    /// so hn stopped dialling and kept it Offline. The list saying it is up again never dialled it: only
+    /// Unknown and Error were, and a shell's `claude @<it>` answered "That computer is offline" until hn
+    /// restarted (a shared Mac, 2026-10-22).
+    #[tokio::test]
+    async fn a_machine_back_online_is_dialled_again_after_hn_gave_up_on_it() {
+        let mut app = fixture();
+        undialled(&mut app);
+        app.connect("test-peer");
+        app.fleet.machine_mut("test-peer").unwrap().status = "offline".into();
+        fail(&mut app, "test-peer", "DISCONNECTED");
+        redial(&mut app, "test-peer");
+        assert_eq!(app.fleet.machine("test-peer").unwrap().reach, Reach::Offline);
+        assert!(app.links["test-peer"].link.is_none() && app.links["test-peer"].retry_at.is_none(), "given up while offline");
+        app.fleet.machine_mut("test-peer").unwrap().status = "online".into();
+        app.dial_listed();
+        assert!(app.links["test-peer"].link.is_some(), "the list says it is up: dial it");
+        assert_eq!(app.fleet.machine("test-peer").unwrap().reach, Reach::Connecting);
+        app.links["test-peer"].link.as_ref().unwrap().close();
+    }
+
+    /// A composed command dials a computer that is up but not linked (composition `wake`), and asks again every
+    /// 100 ms while it waits up to 25 s. A dial that fails at once was redialled on each ask, past its backoff:
+    /// some 250 dials (review of #1571). It dials only a machine with no link and no retry pending, and not while
+    /// this computer's daemon, which every link goes through, is down.
+    #[tokio::test]
+    async fn dialling_on_demand_keeps_the_backoff() {
+        let mut app = fixture();
+        undialled(&mut app);
+        assert!(app.dial_if_idle("test-peer"));
+        assert!(!app.dial_if_idle("test-peer"), "dialling already");
+        fail(&mut app, "test-peer", "TIMEOUT");
+        assert!(app.links["test-peer"].retry_at.is_some(), "the backoff is on");
+        assert!(!app.dial_if_idle("test-peer"), "the backoff decides when it dials again");
+        assert!(app.links["test-peer"].link.is_none());
+        app.links.get_mut("test-peer").unwrap().retry_at = None;
+        app.daemon_down = true;
+        assert!(!app.dial_if_idle("test-peer"), "nothing reaches it while this computer's daemon is down");
+        app.daemon_down = false;
+        assert!(app.dial_if_idle("test-peer"));
+        app.links["test-peer"].link.as_ref().unwrap().close();
     }
 
     /// A shared machine refused until one of the two daemons reads the sharing (#1381) was redialled

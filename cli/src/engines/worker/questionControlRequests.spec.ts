@@ -57,6 +57,40 @@ describe('private question-control worker', () => {
     expect(keys).toEqual([...(engine === 'codex' ? ['2', 'Enter'] : ['2']), '2', '2', 'text:My answer', 'Enter', '2', 'Tab', '2', 'text:Custom choice', 'Enter', 'Tab', 'Enter'])
   })
 
+  it('presses Shift+Left or Shift+Right as a step of its own: one key, then the repaint wait (#5520)', async () => {
+    const s = setup('codex'), wait = vi.fn(async (_ms: number) => {})
+    s.control.apply = codex(wait).apply
+    for (const key of ['S-Left', 'S-Right'] as const) {
+      s.deps.query.mockClear(); wait.mockClear()
+      expect(await s.requests[APPLY]({ ...request, step: { kind: 'press', key } }, asker)).toEqual({ version: 1, ok: true })
+      expect(s.deps.query.mock.calls.map(call => (call as unknown as [string, { action: unknown }])[1].action)).toEqual([{ kind: 'key', key }])
+      expect(wait.mock.calls).toEqual([[350]])
+    }
+  })
+
+  it('takes no other key as a press, and no shifted key but the two as an effect (#5520)', () => {
+    for (const key of ['S-Left', 'S-Right']) expect(questionControlStep({ kind: 'press', key })).toBe(true)
+    for (const key of ['Escape', 'Enter', 'S-Up', '2', '', undefined]) expect(questionControlStep({ kind: 'press', key })).toBe(false)
+    expect(questionControlStep({ kind: 'press', key: 'S-Left', row })).toBe(false)
+    for (const key of ['S-Left', 'S-Right']) expect(questionControlAction({ kind: 'key', key })).toBe(true)
+    for (const key of ['C-c', 'Escape', 'S-Up']) expect(questionControlAction({ kind: 'key', key })).toBe(false)
+  })
+
+  // A row the dialog numbers nothing is walked to, its number its index from 0 (facets/screen.ts `walk`): Claude Code's
+  // teammate setup's first row (2.1.351, #5640). A numbered row has no row 0.
+  it('takes row 0 only for a row walked to (#5640)', () => {
+    for (const walk of ['down', 'right'] as const) expect(questionControlStep({ ...step, row: { ...row, number: '0', walk } })).toBe(true)
+    for (const value of [{ ...row, number: '0' }, { ...row, number: '0', walk: 'up' }, { ...row, number: '00', walk: 'down' }])
+      expect(questionControlStep({ ...step, row: value })).toBe(false)
+  })
+
+  // A row answered on the computer (#5640) never crosses to the worker: no step that names one passes, whatever its kind.
+  it('takes no step that names a row answered on the computer (#5640)', () => {
+    const computer = { ...row, onComputer: true }
+    for (const value of [{ ...step, row: computer }, { kind: 'text', row: computer, text: 'tea' }, { kind: 'multiple', rows: [row, computer] },
+      { kind: 'multiple', rows: [row], freeText: { row: computer, text: 'tea' } }]) expect(questionControlStep(value)).toBe(false)
+  })
+
   it('bounds the step and effect vocabulary, including total payload bytes', () => {
     for (const value of [null, [], {}, { ...step, terminal: '%9' }, { ...step, enterSubmits: 1 }, { ...step, row: { ...row, number: 'C-c' } },
       { ...step, row: { ...row, walk: 'up' } }, { kind: 'text', row, text: 'a\u0000b' }, { kind: 'text', row, text: 'x'.repeat(32769) },

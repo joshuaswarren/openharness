@@ -1,9 +1,22 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { readInlineScreen } from '../../testing/inlineScreen.js'
 import { screenFor } from '../../engines/screens.js'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { inspectCloseActivity, type CloseAgentServiceDeps } from '../../lib/closeAgentService.js'
 import { projectDisplayName, type RegisteredSession } from '../../lib/registry.js'
 import { CLOSE_READ_RECONNECT_MS, createAgentClosing, createCloseRequests, type ClosingDeps } from './close.js'
+import * as TAKEOVER from '../../lib/__fixtures__/takeoverScreens.js'
+import { closeSqliteHandles } from '../../lib/sqliteBuiltin.js'
+import { fixtureStore } from '../../testing/fixtureStore.js'
+import { env } from '../../config/env.js'
+import { nativeOpenFiles } from '../../lib/nativeConversation.js'
+
+vi.mock('../../lib/nativeConversation.js', async (real) => ({
+  ...await real<typeof import('../../lib/nativeConversation.js')>(),
+  nativeOpenFiles: vi.fn(async () => []),
+}))
 
 // The real close service, recording what it was built with so its callbacks can be driven directly.
 vi.mock('../../lib/closeAgentService.js', async (real) => {
@@ -50,6 +63,36 @@ describe('closing agents no window shows', () => {
     expect(close.changed).toBe(deps.announceSession)
   })
 
+  it('hands the close service the count of background commands it was given, or none', () => {
+    const backgroundCommands = vi.fn(async () => 1)
+    expect(setup({ backgroundCommands }).close.backgroundCommands).toBe(backgroundCommands)
+    expect(setup().close.backgroundCommands).toBeUndefined()
+  })
+
+  // Claude Code 2.1.351's screens, as captured or built from source (#5622), and the trust prompts' fixtures.
+  const claudeScreen = (file: string): [string, string] =>
+    [file, readFileSync(new URL(`../../engines/claude/__fixtures__/${file}`, import.meta.url), 'utf8')]
+  const atStartup = (screen: string, engine: RegisteredSession['engine'] = 'claude') =>
+    setup({ captureTerminal: vi.fn(async () => screen) }).close.atStartupQuestion!(row({ sessionId: '', engine }))
+
+  it.each<[string, string, RegisteredSession['engine']?]>([
+    ...['trust-2.1.351-100x30.txt', 'mcp-approve-one-2.1.351-100x30.txt', 'claudemd-external-imports-2.1.351-100x30.txt',
+      'bypass-warning-2.1.351-100x30.txt', 'apikey-approve-2.1.351-100x30.txt', 'org-settings-2.1.351-from-source.txt',
+      'fullscreen-offer-2.1.351-100x30.txt'].map(claudeScreen),
+    ['CLAUDE_TRUST_PROMPT', TAKEOVER.CLAUDE_TRUST_PROMPT],
+    ['CODEX_TRUST_PROMPT', TAKEOVER.CODEX_TRUST_PROMPT, 'codex'],
+  ])('reads from its pane that it waits at %s, a screen its engine draws before any conversation (#5640)', async (_name, screen, engine) => {
+    expect(await atStartup(screen, engine)).toBe(true)
+  })
+  it.each<[string, string]>([
+    ...['cross-session-held-2.1.351-100x30.txt', 'mcp-elicitation-form-2.1.351-100x30.txt', 'auto-mode-cant-check-2.1.351-100x30.txt',
+      'resume-2.1.351-from-source.txt', 'credits-2.1.351-from-source.txt', 'account-2.1.351-from-source.txt',
+      'question-2opt-2.1.339-60x13.txt'].map(claudeScreen),
+    ['a plain screen', 'screen'],
+  ])('does not read %s as a screen drawn before any conversation (#5640)', async (_name, screen) => {
+    expect(await atStartup(screen)).toBe(false)
+  })
+
   it('knows a close of one already closed: not live, and kept stopped with the conversation the close names', () => {
     const live = row({ agentId: 'live' })
     const kept = row({ agentId: 'kept', sessionId: 's-kept', registeredAt: 5 })
@@ -57,36 +100,61 @@ describe('closing agents no window shows', () => {
     const stoppedAgents = { get: vi.fn((id: string) => (id === 'kept' || id === 'live' ? kept : null)), resumeReservedAt: vi.fn((_id: string): number | null => null) }
     const { close } = setup({ registry, stoppedAgents })
     const asked = (agentId: string, over: Record<string, string> = {}) => ({ agentId, sessionId: 's-kept', createdAt: new Date(5).toISOString(), mode: 'now' as const, ...over })
-    expect(close.closedAlready!(asked('kept'))).toBe(true)
+    expect(close.closedAlready!(asked('kept'))).toBe(kept)
     // Asked before its conversation was known: the creation alone.
-    expect(close.closedAlready!(asked('kept', { sessionId: '' }))).toBe(true)
-    expect(close.closedAlready!(asked('kept', { sessionId: 's-other' }))).toBe(false)
-    expect(close.closedAlready!(asked('kept', { createdAt: new Date(6).toISOString() }))).toBe(false)
-    expect(close.closedAlready!(asked('live'))).toBe(false)
-    expect(close.closedAlready!(asked('gone'))).toBe(false)
+    expect(close.closedAlready!(asked('kept', { sessionId: '' }))).toBe(kept)
+    expect(close.closedAlready!(asked('kept', { sessionId: 's-other' }))).toBeNull()
+    expect(close.closedAlready!(asked('kept', { createdAt: new Date(6).toISOString() }))).toBeNull()
+    expect(close.closedAlready!(asked('live'))).toBeNull()
+    expect(close.closedAlready!(asked('gone'))).toBeNull()
     // Being resumed: about to be live again, not closed.
     stoppedAgents.resumeReservedAt.mockReturnValueOnce(1)
-    expect(close.closedAlready!(asked('kept'))).toBe(false)
+    expect(close.closedAlready!(asked('kept'))).toBeNull()
     // A record that cannot be read says nothing.
     stoppedAgents.get.mockImplementationOnce(() => { throw new Error('unreadable') })
-    expect(close.closedAlready!(asked('kept'))).toBe(false)
+    expect(close.closedAlready!(asked('kept'))).toBeNull()
     // A core that keeps no stopped agents knows none closed.
-    expect(setup({ registry }).close.closedAlready!(asked('kept'))).toBe(false)
+    expect(setup({ registry }).close.closedAlready!(asked('kept'))).toBeNull()
   })
 
   describe('what an agent is doing', () => {
     it('uses the registry and turn holds when the core has no separate native recovery gate', async () => {
-      expect(await setup({ nativeRecoveryReady: undefined }).close.activity(row())).toBe('idle')
+      expect(await setup({ nativeRecoveryReady: undefined }).close.activity(row())).toEqual({ activity: 'idle', dialog: null })
     })
 
     it('reads its newest lines first, then its screen, its turn and whether it is asking', async () => {
       const { deps, close } = setup()
-      expect(await close.activity(row())).toBe('idle')
+      expect(await close.activity(row())).toEqual({ activity: 'idle', dialog: null })
       expect(deps.watcher.pollSession).toHaveBeenCalledWith('s1')
       expect(deps.captureTerminal).toHaveBeenCalledWith('a1', 80)
       expect(deps.sessionTurnState).toHaveBeenCalledWith('s1')
       expect(deps.openQuestions.has).toHaveBeenCalledWith('s1')
       expect(inspectCloseActivity).toHaveBeenCalledWith(row(), screenFor('claude').inspect('screen'), false, false)
+    })
+
+    it('names the dialog its screen shows, and no dialog otherwise (#5479)', async () => {
+      // The real rule, once a call: the module mock answers 'idle' for every other test here.
+      const { inspectCloseActivity: real } = await vi.importActual<typeof import('../../lib/closeAgentService.js')>('../../lib/closeAgentService.js')
+      const reading = screenFor('claude').inspect('screen')
+      const at = (over: Partial<ClosingDeps>) => {
+        vi.mocked(inspectCloseActivity).mockImplementationOnce(real)
+        return setup(over).close.activity(row())
+      }
+      // A dialog inside an open turn: the turn waits on the person, not on the engine.
+      expect(await at({ readScreen: vi.fn(async () => ({ ...reading, dialog: 'trust' as const })), sessionTurnState: vi.fn(() => true) }))
+        .toEqual({ activity: 'needs_input', dialog: 'trust' })
+      // A refusal of the conversation says so, for a restart into another home to go ahead at it (#5900); the flag alone.
+      expect(await at({ readScreen: vi.fn(async () => ({ ...reading, dialog: 'open_elsewhere' as const, refusesConversation: true })) }))
+        .toEqual({ activity: 'needs_input', dialog: 'open_elsewhere', refusesConversation: true })
+      expect(await at({ readScreen: vi.fn(async () => ({ ...reading, dialog: 'open_elsewhere' as const })) }))
+        .toEqual({ activity: 'needs_input', dialog: 'open_elsewhere' })
+      // A question waits on the person too, and is answered as one: no dialog. Nor with no screen read at all.
+      expect(await at({ openQuestions: { has: vi.fn(() => true) } })).toEqual({ activity: 'needs_input', dialog: null })
+      expect(await at({ readScreen: vi.fn(async () => null), openQuestions: { has: vi.fn(() => true) } }))
+        .toEqual({ activity: 'needs_input', dialog: null })
+      expect(await at({ sessionTurnState: vi.fn(() => true) })).toEqual({ activity: 'working', dialog: null })
+      // A screen with no composer it knows is unknown, and still no dialog.
+      expect(await at({})).toEqual({ activity: 'unknown', dialog: null })
     })
 
     it('with no session yet, has no lines to read', async () => {
@@ -101,13 +169,13 @@ describe('closing agents no window shows', () => {
       const pollSession = vi.fn().mockRejectedValueOnce(Object.assign(new Error(code), { code })).mockResolvedValue(undefined)
       const session = row({ engine: 'codex' })
       const { deps, close } = setup({ watcher: { pollSession } as unknown as ClosingDeps['watcher'] }, [], session)
-      expect(await close.activity(session)).toBe('idle')
+      expect(await close.activity(session)).toEqual({ activity: 'idle', dialog: null })
       expect(deps.engineReady).toHaveBeenCalledWith('codex', CLOSE_READ_RECONNECT_MS)
       expect(pollSession).toHaveBeenCalledTimes(2)
     })
 
-    it('holds changed transcript evidence before reading a screen or closing', async () => {
-      const pollSession = vi.fn().mockRejectedValue(Object.assign(new Error('changed'), { code: 'ENGINE_TRANSCRIPT_CHANGED' }))
+    it.each(['ENGINE_TRANSCRIPT_CHANGED', 'ENGINE_TRANSCRIPT_REFUSED'])('holds %s before reading a screen or closing', async code => {
+      const pollSession = vi.fn().mockRejectedValue(Object.assign(new Error(code), { code }))
       const { deps, close } = setup({ watcher: { pollSession } as never })
       await expect(close.activity(row())).rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
       expect(pollSession).toHaveBeenCalledOnce()
@@ -115,7 +183,7 @@ describe('closing agents no window shows', () => {
       expect(deps.stopAgent).not.toHaveBeenCalled()
     })
 
-    it.each(['ENGINE_UNAVAILABLE', 'ENGINE_TRANSCRIPT_CHANGED', 'DISK_UNREADABLE', undefined])(
+    it.each(['ENGINE_UNAVAILABLE', 'ENGINE_TRANSCRIPT_CHANGED', 'ENGINE_TRANSCRIPT_REFUSED', 'DISK_UNREADABLE', undefined])(
       'retains a failed second activity read with its correct reason: %s', async code => {
         vi.spyOn(console, 'log').mockImplementation(() => {})
         const failure = code ? Object.assign(new Error(code), { code }) : null
@@ -123,7 +191,7 @@ describe('closing agents no window shows', () => {
           .mockRejectedValueOnce(failure)
         const { close } = setup({ watcher: { pollSession } as never })
         const result = expect(close.activity(row()))
-        if (code === 'ENGINE_UNAVAILABLE' || code === 'ENGINE_TRANSCRIPT_CHANGED') {
+        if (code === 'ENGINE_UNAVAILABLE' || code === 'ENGINE_TRANSCRIPT_CHANGED' || code === 'ENGINE_TRANSCRIPT_REFUSED') {
           await result.rejects.toMatchObject({ code: 'IDENTITY_UNAVAILABLE' })
         } else await result.rejects.toBe(failure)
         expect(pollSession).toHaveBeenCalledTimes(2)
@@ -143,6 +211,98 @@ describe('closing agents no window shows', () => {
         expect(other).toHaveBeenCalledOnce()
         expect(once.deps.engineReady).not.toHaveBeenCalled()
       }
+    })
+  })
+
+  describe('the same idle check, for one more caller', () => {
+    const composer = (text: string) => `${'─'.repeat(60)}\n❯ ${text}\n${'─'.repeat(60)}\n  ? for shortcuts`
+
+    it.each<[string, string, Partial<ClosingDeps>]>([
+      ['idle', composer(''), {}],
+      ['working', composer(''), { sessionTurnState: vi.fn(() => true) }],
+      ['needs_input', composer(''), { openQuestions: { has: vi.fn(() => true) } }],
+      ['draft', composer('half a thought'), {}],
+    ])('answers %s as agent_close with mode inspect does', async (activity, screen, over) => {
+      // The real rule, once for each of the two reads.
+      const { inspectCloseActivity: real } = await vi.importActual<typeof import('../../lib/closeAgentService.js')>('../../lib/closeAgentService.js')
+      vi.mocked(inspectCloseActivity).mockImplementationOnce(real).mockImplementationOnce(real)
+      const session = row({ runtimes: [] })
+      const registry = { byAgent: vi.fn(() => session), list: vi.fn(() => []) } as unknown as ClosingDeps['registry']
+      const { closing } = setup({ registry, captureTerminal: vi.fn(async () => screen), ...over })
+      expect(await closing.closeAgentService.request({ agentId: 'a1', sessionId: 's1', createdAt: new Date(0).toISOString(), mode: 'inspect' }))
+        .toEqual({ activity })
+      expect(await closing.idle.activity(session)).toEqual({ activity, dialog: null })
+    })
+
+    it('is current until a turn begins', () => {
+      let turnOpen = false
+      const { closing } = setup({ sessionTurnState: vi.fn(() => turnOpen) })
+      expect(closing.idle.current(row())).toBe(true)
+      turnOpen = true
+      expect(closing.idle.current(row())).toBe(false)
+    })
+
+    it('is not current once a question opens, but for the refusal of a conversation its look read, whose dialog it is (#5900)', () => {
+      let turnOpen = false
+      const { closing } = setup({ openQuestions: { has: vi.fn(() => true) }, sessionTurnState: vi.fn(() => turnOpen) })
+      expect(closing.idle.current(row())).toBe(false)
+      expect(closing.idle.current(row(), true)).toBe(true)
+      turnOpen = true
+      expect(closing.idle.current(row(), true)).toBe(false)
+    })
+
+    it('counts the background commands, and says null when they cannot be known', async () => {
+      const count = (backgroundCommands?: ClosingDeps['backgroundCommands']) => setup({ backgroundCommands }).closing.idle.backgroundCommands(row())
+      expect(await count(async () => 2)).toBe(2)
+      expect(await count(async () => { throw new Error('unreadable') })).toBeNull()
+      expect(await count()).toBeNull()
+    })
+  })
+
+  describe('whether the engine\'s own store holds nothing a resume would bring back', () => {
+    // The fixtures' store: one user row, under the key `agent:main:plain`.
+    const fixtures = join(import.meta.dirname, '..', '..', 'engines', 'openclaw', '__fixtures__')
+    let stateDir = ''
+    beforeEach(() => {
+      stateDir = mkdtempSync(join(tmpdir(), 'close-openclaw-'))
+      const database = join(stateDir, 'agents', 'main', 'agent')
+      mkdirSync(database, { recursive: true })
+      fixtureStore(join(database, 'openclaw-agent.sqlite'), readFileSync(join(fixtures, 'schema.sql'), 'utf8'),
+        readFileSync(join(fixtures, 'plain.sql'), 'utf8')).close()
+    })
+    afterEach(() => { closeSqliteHandles(); rmSync(stateDir, { recursive: true, force: true }) })
+    const empty = (over: Partial<RegisteredSession>) =>
+      setup().close.conversationEmpty!(row({ engine: 'openclaw', openclawStateDir: stateDir, ...over }))
+
+    it('an OpenClaw whose key has no user row holds nothing', async () => {
+      expect(await empty({ sessionId: 'agent:main:other' })).toBe(true)
+      expect(await empty({ sessionId: 'agent:main:other', processIdentity: { pid: 4321 } as RegisteredSession['processIdentity'] })).toBe(true)
+    })
+
+    it('an OpenClaw whose key has one holds a conversation', async () => {
+      expect(await empty({ sessionId: 'agent:main:plain' })).toBe(false)
+    })
+
+    it('reads a closed OpenClaw by its folder, never by the open files of its pid, which may be another TUI now', async () => {
+      // The closed record's pid is now another OpenClaw, whose folder has no store; the record's own conversation is in
+      // OpenClaw's default folder.
+      const other = mkdtempSync(join(tmpdir(), 'close-openclaw-other-'))
+      vi.mocked(nativeOpenFiles).mockImplementation(async pid => pid === 7777 ? [join(other, 'state', 'openclaw.sqlite')] : [])
+      const fallback = env.OPENCLAW_STATE_DIR
+      env.OPENCLAW_STATE_DIR = stateDir
+      try {
+        const closed = row({ engine: 'openclaw', sessionId: 'agent:main:plain', processIdentity: { pid: 7777 } as RegisteredSession['processIdentity'] })
+        const { close } = setup({ registry: { advertised: vi.fn(() => []), byAgent: vi.fn(() => undefined) } as unknown as ClosingDeps['registry'] })
+        expect(await close.conversationEmpty!(closed)).toBe(false)
+      } finally {
+        env.OPENCLAW_STATE_DIR = fallback
+        rmSync(other, { recursive: true, force: true })
+      }
+    })
+
+    it('says nothing of an OpenClaw with no key, nor of another engine, even beside an empty store', async () => {
+      expect(await empty({ sessionId: '' })).toBe(false)
+      expect(await empty({ engine: 'claude', sessionId: 'agent:main:other' })).toBe(false)
     })
   })
 
@@ -270,6 +430,22 @@ describe('agent_close', () => {
     done({ closed: true })
     await vi.waitFor(() => expect(replies).toStrictEqual([{ closed: true }]))
     ask({ request: vi.fn(async () => ({})) }, { ...target, mode: 'now', onlyIfHidden: 'yes' })
+  })
+
+  // anh Dee, 2026-11-13: an experiment never touches the core. A Change agent close names its switch, which the core once
+  // checked for one component's agents; it is a close as any other now, and the core reads nothing of the switch.
+  it('closes a close that names a Change agent switch as any close', () => {
+    const request = vi.fn(async () => ({}))
+    ask({ request }, { ...target, mode: 'now', changeId: 'e'.repeat(32) })
+    expect(request).toHaveBeenLastCalledWith({ ...target, mode: 'now' })
+  })
+
+  // A client cannot name the cleanup's rule: only CoreApi.agents.closeStarted sets it.
+  it('never passes on a background rule a client names', () => {
+    const request = vi.fn(async () => ({ closed: true as const }))
+    const { close } = createCloseRequests({ cleanupPreview: async () => ({}), closeAgentService: () => ({ request }) as never })
+    close({ agentId: 'a1', sessionId: 's1', createdAt: '2026-10-12T08:00:00.000Z', mode: 'idle', background: 'count', pastCeiling: true }, vi.fn())
+    expect(request).toHaveBeenCalledWith({ agentId: 'a1', sessionId: 's1', createdAt: '2026-10-12T08:00:00.000Z', mode: 'idle' })
   })
 
   it('refuses a request it cannot read, and says when the close failed or there is no service to ask', async () => {

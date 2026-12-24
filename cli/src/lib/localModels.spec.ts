@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest'
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, statfs, readlink } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, writeFile, readFile, readdir, rm, stat, statfs, readlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { existsSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import type { GpuProcess } from './gpuProcesses.js'
 import { baseModel, compatibleModels, contextLadder, fitOf, LocalModels, modelBudget, modelFamily, rankForCoding, readRunRecords, type GridInventory } from './localModels.js'
@@ -11,11 +11,28 @@ import { GridFleetRpc, type GridFleetResult } from './gridFleetRpc.js'
 import { AppStartError, type AppEngineOps, type AppEngineRecord, type AppModel } from './appModels.js'
 import { encryptDownFrame, encryptRpcResult } from './e2ee/applicationFrames.js'
 
+// Pass-through, recording what replaced a file and what was opened by name through fs/promises; `sync`: each rename's
+// target and each path opened through node:fs's synchronous calls, which a save that must not block its event loop never
+// makes. `renaming`: called as each file is renamed into place, for a test that acts while a save is in flight.
+const disk = vi.hoisted(() => ({ renamed: [] as Array<[string, string]>, opened: [] as string[], sync: [] as string[],
+  renaming: undefined as ((from: string) => void) | undefined }))
 // The coverage audit needs real filesystem work with explicit disk/read faults at the I/O boundary.
 vi.mock('node:fs/promises', async (original) => {
   const fs = await original<typeof import('node:fs/promises')>()
-  return { ...fs, statfs: vi.fn(fs.statfs), readlink: vi.fn(fs.readlink) }
+  return { ...fs, statfs: vi.fn(fs.statfs), readlink: vi.fn(fs.readlink),
+    rename: (...args: Parameters<typeof fs.rename>) => { disk.renamed.push([String(args[0]), String(args[1])]); disk.renaming?.(String(args[0])); return fs.rename(...args) },
+    open: (...args: Parameters<typeof fs.open>) => { disk.opened.push(String(args[0])); return fs.open(...args) },
+  }
 })
+vi.mock('node:fs', async original => {
+  const actual = await original<typeof import('node:fs')>()
+  return { ...actual,
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => { disk.sync.push(`rename ${String(args[1])}`); return actual.renameSync(...args) },
+    openSync: (...args: Parameters<typeof actual.openSync>) => { disk.sync.push(`open ${String(args[0])}`); return actual.openSync(...args) },
+  }
+})
+/** The synchronous writes of [file]: onto it, or of its temporary file. */
+const syncWrites = (file: string): string[] => disk.sync.filter(event => event === `rename ${file}` || event.startsWith(`open ${file}.`))
 
 const card = (id = 'org/Small-GGUF') => ({ repo_id: id, runnable: true, task: 'text-generation', format: 'GGUF',
   fit: { version: 'Q4', ctx: 131072, size: 64 },
@@ -91,6 +108,12 @@ beforeEach(async () => {
       if (catalogFails) throw new Error('private raw error must never escape')
       return response({ models: catalogCards, runnable_total: catalogCards.length, pagination: { page: 1, total_pages: 1 } })
     }
+    // The engine on this machine, as Grid starts it: llama-server --alias <the first --advertise-as, else the --serve value>.
+    if (String(url).includes('127.0.0.1') && String(url).endsWith('/v1/models')) {
+      const join = calls.findLast(args => args.includes('join')) ?? []
+      const advertised = join.indexOf('--advertise-as')
+      return response({ object: 'list', data: [{ id: join[advertised >= 0 ? advertised + 1 : join.indexOf('--serve') + 1] }] })
+    }
     return response({ choices: [{ message: { content: 'ok' } }] })
   })
   // The inventory as production reads it (`gridModels.gridInventory`), over this fake's grid: the owner
@@ -110,6 +133,7 @@ beforeEach(async () => {
 })
 afterEach(async () => {
   try { await Promise.all(modelFixtures.splice(0).map(models => models.settled())) } finally {
+    disk.renaming = undefined
     vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals()
     await rm(root, { recursive: true, force: true })
   }
@@ -280,6 +304,21 @@ describe('local model discovery and lifecycle', () => {
     expect((await service.list('home')).models[0].state).toBe('running')
   })
 
+  it('lets no model start beside another engine, and names an app\'s engine this daemon joined there', async () => {
+    await writeFile(join(records, 'shared.json'), JSON.stringify({ node_id: 'local-node', engines: [{ endpoint_url: 'http://127.0.0.1:41003/v1', models: ['y'] }] }))
+    await writeFile(join(records, 'shared.heartbeat'), '')
+    await service.act('home', 'org/Small-GGUF', 'start'); await service.settled()
+    expect((await service.list('home', true)).models.find(m => m.id === 'org/Small-GGUF')!.operation)
+      .toMatchObject({ phase: 'failed', error: 'Open Model Manager to add a model alongside those already running.' })
+    // An app's engine this daemon joined there is named, so the person knows what to stop.
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'app-engines.json'), JSON.stringify([{ spec: 1, modelId: 'app:ollama:llama3.2:3b', grid: 'home',
+      name: 'llama3.2:3b', engine: 'ollama', served: 'llama3.2:3b', alias: 'llama3.2:3b', port: 41003, binary: '/usr/local/bin/ollama' }]))
+    await service.act('home', 'org/Small-GGUF', 'start'); await service.settled()
+    expect((await service.list('home', true)).models.find(m => m.id === 'org/Small-GGUF')!.operation)
+      .toMatchObject({ phase: 'failed', error: 'Stop llama3.2:3b first to start another local model.' })
+  })
+
   it('never offers Stop for an external endpoint or another machine', async () => {
     serving = true
     await writeFile(join(records, 'remote.json'), JSON.stringify({ node_id: 'local-node', engines: [{ endpoint_url: 'http://localhost:1234', models: ['Small-Q4.gguf'] }] }))
@@ -389,6 +428,73 @@ describe('local model discovery and lifecycle', () => {
     const inference = request.mock.calls.find(([url]) => String(url).includes(RELAY_CHAT))!
     expect(JSON.parse(String(inference[1]?.body)).model).toBe(expectedAlias ?? 'Small-Q4.gguf')
     expect((await fresh.list('home')).models[0].operation?.phase).toBe('done')
+  })
+
+  it('lists a model this computer served on one grid on every other grid too', async () => {
+    catalogCards = []; serving = true
+    await writeFile(join(home, 'models', 'Small-Q4.gguf'), Buffer.alloc(64))
+    await writeFile(join(records, 'remote.json'), JSON.stringify({ node_id: 'local-node', engines: [{ models: ['Small-Q4.gguf'] }] }))
+    await writeFile(join(records, 'remote.heartbeat'), '')
+    const id = (await service.list('home')).models[0].id
+    await service.act('home', id, 'stop'); await service.settled()
+    // Another grid, read by a fresh process: the file is known there as well, and a broken file beside it
+    // reads as nothing.
+    await writeFile(join(stateDir, 'broken.known.json'), '{')
+    // Known on two grids, it is listed once.
+    const known = (await readdir(stateDir)).find(name => name.endsWith('.known.json') && name !== 'broken.known.json')!
+    await writeFile(join(stateDir, 'copy.known.json'), await readFile(join(stateDir, known)))
+    const fresh = modelFixture({ stateDir, processEnv: { GRID_HOME: home }, run, request: request as typeof fetch, inventory })
+    expect((await fresh.list('team-grid')).models.map(m => m.id)).toEqual([id])
+    // With no state folder yet, nothing is known.
+    const blank = modelFixture({ stateDir: join(stateDir, 'none'), processEnv: { GRID_HOME: home }, run, request: request as typeof fetch, inventory })
+    expect((await blank.list('team-grid')).models.map(m => m.id)).toEqual([])
+  })
+
+  it('a torn known-models file is set aside, not written over', async () => {
+    catalogCards = []; serving = true
+    await writeFile(join(home, 'models', 'Small-Q4.gguf'), Buffer.alloc(64))
+    await writeFile(join(records, 'remote.json'), JSON.stringify({ node_id: 'local-node', engines: [{ models: ['Small-Q4.gguf'] }] }))
+    await writeFile(join(records, 'remote.heartbeat'), '')
+    await mkdir(stateDir, { recursive: true })
+    const name = `${createHash('sha256').update('home').digest('hex').slice(0, 24)}.known.json`
+    const file = join(stateDir, name)
+    await writeFile(file, '[{"')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    disk.renamed = []; disk.opened = []; disk.sync = []
+    expect((await service.list('home')).models.map(m => m.id)).toEqual(['local:Small-Q4.gguf'])
+    expect(await readFile(`${file}.unreadable`, 'utf8')).toBe('[{"')
+    expect(JSON.parse(await readFile(file, 'utf8')).map((c: { file: string }) => c.file)).toEqual(['Small-Q4.gguf'])
+    expect(warn).toHaveBeenCalledWith(`[state] ${name} could not be read (not valid JSON); kept as ${name}.unreadable, starting empty.`)
+    // And the save went through a temporary file renamed onto it.
+    expect(disk.renamed.filter(([, to]) => to === file).map(([from]) => from)).toEqual([expect.stringMatching(/\.tmp$/)])
+    expect(disk.opened).not.toContain(file)
+    expect(syncWrites(file)).toEqual([])
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('a known-models file this account cannot read is not written over', async () => {
+    catalogCards = []; serving = true
+    await writeFile(join(home, 'models', 'Small-Q4.gguf'), Buffer.alloc(64))
+    await writeFile(join(records, 'remote.json'), JSON.stringify({ node_id: 'local-node', engines: [{ models: ['Small-Q4.gguf'] }] }))
+    await writeFile(join(records, 'remote.heartbeat'), '')
+    await mkdir(stateDir, { recursive: true })
+    const file = join(stateDir, `${createHash('sha256').update('home').digest('hex').slice(0, 24)}.known.json`)
+    await writeFile(file, '[]')
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await chmod(file, 0o000)
+    await service.list('home').catch(() => {})
+    await chmod(file, 0o600)
+    expect(await readFile(file, 'utf8')).toBe('[]')
+  })
+
+  it('the receipt\'s save goes through a temporary file renamed onto the target', async () => {
+    disk.renamed = []; disk.opened = []; disk.sync = []
+    await service.act('home', 'org/Small-GGUF', 'start'); await service.settled()
+    const file = join(stateDir, `${createHash('sha256').update('home').digest('hex').slice(0, 24)}.json`)
+    const saves = disk.renamed.filter(([, to]) => to === file).map(([from]) => from)
+    expect(saves.length).toBeGreaterThan(0)
+    expect(saves.every(from => from.startsWith(`${file}.`) && from.endsWith('.tmp'))).toBe(true)
+    expect(disk.opened).not.toContain(file)
+    expect(syncWrites(file)).toEqual([])
   })
 
   it('reuses an already downloaded fitting quant of the same model', async () => {
@@ -657,6 +763,21 @@ describe('local model discovery and lifecycle', () => {
     expect(JSON.stringify(snapshot)).not.toContain('private detail')
   })
 
+  // 2026-10-26: a new account's own grid is made only when something needs it, while another of its grids was ready. Read
+  // as "could not be checked", every Start went dark.
+  it('an own grid this account does not have yet runs nothing: every model can start, and nothing is wrong', async () => {
+    const original = run.getMockImplementation()!
+    run.mockImplementation(async (args, output) => args.includes('ls')
+      ? ok([{ grid: 'team-grid', id: 'grid-team' }]) : original(args, output))
+    inventory.mockImplementation(async () => ({ state: 'unknown', nodes: [], status: null }))
+    const snapshot = await service.list('home', true)
+    expect(snapshot.notice).toBeUndefined()
+    expect(snapshot.models[0]).toMatchObject({ canStart: true })
+    // A grid list that did not answer a list says nothing about the grid: still unchecked.
+    run.mockImplementation(async (args, output) => args.includes('ls') ? ok({ error: 'signed out' }) : original(args, output))
+    expect((await service.list('home', true)).notice).toContain('Running models could not be checked')
+  })
+
   it.each(['stopped', 'asleep'] as const)('Start brings a %s grid up before joining it', async state => {
     gridState = state
     await service.act('home', 'org/Small-GGUF', 'start'); await service.settled()
@@ -826,6 +947,16 @@ describe('local model discovery and lifecycle', () => {
     const record = JSON.parse(await readFile(join(records, 'remote.json'), 'utf8'))
     record.media = { port: 1234 }
     await writeFile(join(records, 'remote.json'), JSON.stringify(record))
+    await service.act('home', 'org/Small-GGUF', 'stop'); await service.settled()
+    expect((await service.list('home')).models[0].operation?.error).toContain('share its engine')
+    expect(calls.some(args => args.includes('leave'))).toBe(false)
+  })
+
+  it('does not stop a model whose engine serves another beside it', async () => {
+    await service.act('home', 'org/Small-GGUF', 'start'); await service.settled()
+    const again = JSON.parse(await readFile(join(records, 'remote.json'), 'utf8'))
+    await writeFile(join(records, 'remote.json'), JSON.stringify({ ...again, engines: [...again.engines, { endpoint_url: 'http://127.0.0.1:41003/v1', models: ['y'] }] }))
+    calls.length = 0
     await service.act('home', 'org/Small-GGUF', 'stop'); await service.settled()
     expect((await service.list('home')).models[0].operation?.error).toContain('share its engine')
     expect(calls.some(args => args.includes('leave'))).toBe(false)
@@ -1148,9 +1279,12 @@ describe('a download that stops, or is cancelled', () => {
     run.mockImplementation(async (args: string[], output?: (s: string) => void, _timeout?: number, signal?: AbortSignal) => {
       if (args[0] !== 'pull') return original(args, output)
       calls.push(args)
+      // Listened for before the part is written: a test stops as soon as it sees this call, and on a slow machine
+      // that stop came during the write, was missed, and the pull hung until the test timed out.
+      const aborted = new Promise<GridFleetResult>(resolve => signal?.addEventListener('abort', () => resolve({ ok: false, code: 124, stdout: '', stderr: '', error: 'interrupted' })))
       await writeFile(join(home, 'models', 'Small-Q4.gguf.part'), Buffer.alloc(24))
       output?.('36%')
-      return new Promise<GridFleetResult>(resolve => signal?.addEventListener('abort', () => resolve({ ok: false, code: 124, stdout: '', stderr: '', error: 'interrupted' })))
+      return aborted
     })
   }
 
@@ -1190,6 +1324,24 @@ describe('a download that stops, or is cancelled', () => {
     await vi.waitFor(() => expect(calls.filter(args => args[0] === 'pull')).toHaveLength(2))
     expect(await service.act('home', 'org/Other-GGUF', 'stop')).toEqual({ error: 'Wait for the current model operation to finish.' })
     await service.act('home', 'org/Small-GGUF', 'stop'); await service.settled()
+  })
+
+  it('is cancelled by a stop that comes while its download is saved, before grid is asked for it', async () => {
+    vi.stubEnv('GRID_HOME', home)
+    vi.stubGlobal('fetch', request)
+    vi.spyOn(GridFleetRpc.prototype, 'run').mockImplementation(async (_owner, _id, options, output) => run(options.args, output))
+    service = modelFixture({ stateDir, inventory })
+    let stop: ReturnType<LocalModels['act']> | undefined
+    // The stage reads downloading from before its save: a Stop that comes while that save is written aborts the pull
+    // before its runner is even called.
+    disk.renaming = from => {
+      if (!stop && readFileSync(from, 'utf8').includes('"stage":"downloading"')) stop = service.act('home', 'org/Small-GGUF', 'stop')
+    }
+    const started = await service.act('home', 'org/Small-GGUF', 'download'); await service.settled()
+    expect((await stop)?.operation?.id).toBe(started.operation?.id)
+    expect(calls.some(args => args[0] === 'pull')).toBe(false)
+    expect(await readdir(join(home, 'models'))).toEqual([])
+    expect((await service.list('home', true)).models[0]).toMatchObject({ state: 'available', operation: { action: 'stop', phase: 'done' } })
   })
 })
 
@@ -1436,6 +1588,48 @@ describe('stepping down to the context that actually runs', () => {
     expect((await service.list('home', true)).models[0].operation?.phase).toBe('done')
   })
 
+  // Grid starts its engine on another port, without saying, when the one it was asked for is taken (grid 0.3.43,
+  // remote/serve.py). Whatever answers on the port Harness picked may then be another process: it is never read as the engine.
+  it.each([
+    ['lists another model', () => response({ object: 'list', data: [{ id: 'someone-elses-model' }] })],
+    ['lists the model as the grid shows it, not as it was started', () => response({ object: 'list', data: [{ id: 'small-q4' }] })],
+    ['answers /v1/models with something that is not JSON', () => new Response('<html>busy</html>')],
+    ['does not answer /v1/models', () => { throw new Error('socket closed') }],
+  ])('leaves the judgement to the relay check when whatever holds the port %s', async (_case, models) => {
+    catalogCards[0].fit.ctx = 262144
+    const original = request.getMockImplementation()!
+    request.mockImplementation(async (url, init) => {
+      if (!String(url).includes('127.0.0.1')) return original(url, init)
+      if (String(url).endsWith('/health')) return new Response('{"status":"ok"}')
+      if (String(url).endsWith('/v1/models')) return models()
+      // Read as the engine's, this answer stepped the window down to the floor and then said the computer had no memory.
+      return new Response(JSON.stringify({ error: { code: 500, message: 'Compute error.', type: 'server_error' } }), { status: 500 })
+    })
+    await service.act('home', 'org/Small-GGUF', 'start'); await service.settled()
+    expect(joinedAt()).toEqual([262144])
+    expect(calls.some(args => args.includes('leave'))).toBe(false)
+    expect(request.mock.calls.some(([url]) => String(url).includes('127.0.0.1') && String(url).endsWith('/chat/completions'))).toBe(false)
+    expect(request.mock.calls.some(([url]) => String(url).includes(RELAY_CHAT))).toBe(true)
+    expect((await service.list('home', true)).models[0].operation?.phase).toBe('done')
+  })
+
+  it('knows its engine by the first name it was started under, where it has names of its own', async () => {
+    catalogCards = []; serving = true
+    await writeFile(join(home, 'models', 'Small-Q4.gguf'), Buffer.alloc(64))
+    await writeFile(join(records, 'remote.json'), JSON.stringify({ node_id: 'local-node',
+      engines: [{ models: ['Small-Q4.gguf'] }], advertise_as: ['team/my-model', 'team/second'] }))
+    await writeFile(join(records, 'remote.heartbeat'), '')
+    const id = (await service.list('home')).models[0].id
+    await service.act('home', id, 'stop'); await service.settled()
+    trainedWindow = 262144
+    gpuHolds(131072)
+    const fresh = modelFixture({ stateDir, processEnv: { GRID_HOME: home }, run, request: request as typeof fetch, inventory })
+    await fresh.act('home', id, 'start'); await fresh.settled()
+    expect(calls.findLast(args => args.includes('join'))).toEqual(expect.arrayContaining(['--advertise-as', 'team/my-model', 'team/second']))
+    // Judged as its own: the engine's out of memory stepped it down.
+    expect(joinedAt()).toEqual([262144, 131072])
+  })
+
   it('starts a file on disk at the most its header says it holds', async () => {
     catalogCards = []; serving = true
     await writeFile(join(home, 'models', 'Small-Q4.gguf'), Buffer.alloc(64))
@@ -1664,6 +1858,30 @@ describe('models other apps downloaded, started in their own app', () => {
     expect(JSON.parse(await readFile(join(stateDir, 'app-engines.json'), 'utf8'))).toEqual([])
   })
 
+  it('says a model is served on another grid while its engine runs there, and keeps it from starting twice', async () => {
+    const other = 'team-grid'
+    const models = appService()
+    await models.act(other, ollama.id, 'start'); await models.settled()
+    let row = (await models.list('home', true)).models.find(m => m.id === ollama.id)!
+    expect(row).toMatchObject({ state: 'downloaded', canStart: false, servedOn: [{ grid: other, servedAs: ['llama3.2:3b'] }] })
+    // Its engine gone: nothing is served there, and it starts again.
+    up.clear()
+    row = (await models.list('home', true)).models.find(m => m.id === ollama.id)!
+    expect(row).toMatchObject({ canStart: true })
+    expect(row).not.toHaveProperty('servedOn')
+  })
+
+  it('lists the own grid beside another when one model is served on both, and reads none without its app\'s engines', async () => {
+    const record = (grid: string) => ({ spec: 1, modelId: ollama.id, grid, name: 'llama3.2:3b', engine: 'ollama', served: 'llama3.2:3b',
+      alias: 'llama3.2:3b', port: 41000, binary: '/usr/local/bin/ollama', pid: 4242 })
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'app-engines.json'), JSON.stringify([record('home'), record('team-grid')]))
+    up.add(ollama.id); joinedAliases.add('llama3.2:3b')
+    const row = (await appService().list('home', true)).models.find(m => m.id === ollama.id)!
+    expect(row.servedOn).toEqual([{ grid: 'home', servedAs: ['llama3.2:3b'] }, { grid: 'team-grid', servedAs: ['llama3.2:3b'] }])
+    expect((await appService({ appEngines: undefined }).list('home', true)).models.find(m => m.id === ollama.id)).not.toHaveProperty('servedOn')
+  })
+
   it('keeps an engine it started stoppable when a later scan reads the model differently', async () => {
     const models = appService()
     await models.act('home', ollama.id, 'start'); await models.settled()
@@ -1690,6 +1908,20 @@ describe('models other apps downloaded, started in their own app', () => {
     vi.setSystemTime(start + 30_000)
     await service.list('home')
     expect(scan).toHaveBeenCalledTimes(2)
+  })
+
+  it('lists an engine serving on another grid when no scan has found its model', async () => {
+    const other = 'team-grid'
+    const record = (modelId: string, alias: string) => ({ spec: 1, modelId, grid: other, name: alias, engine: 'ollama', served: alias,
+      alias, port: 41000, binary: '/usr/local/bin/ollama', pid: 4242 })
+    await mkdir(stateDir, { recursive: true })
+    await writeFile(join(stateDir, 'app-engines.json'), JSON.stringify([record(ollama.id, 'llama3.2:3b'), record('app:ollama:gone:1b', 'gone:1b')]))
+    up.add(ollama.id)
+    const scan = vi.fn(async () => [])
+    const rows = (await appService({ appModels: scan }).list('home', false)).models.filter(m => m.app === 'Ollama')
+    // Its engine gone, the other is served nowhere and has no row.
+    expect(rows).toEqual([expect.objectContaining({ id: ollama.id, name: 'llama3.2:3b', canStart: false, canStop: false,
+      servedOn: [{ grid: other, servedAs: ['llama3.2:3b'] }] })])
   })
 
   it('answers from the last scan while a slow one runs, and the list after it has the new one', async () => {
@@ -1748,6 +1980,17 @@ describe('models other apps downloaded, started in their own app', () => {
     expect(row).toMatchObject({ state: 'downloaded', canStart: true })
     expect(ops.stop).toHaveBeenCalledTimes(1)
     expect(joinedAliases.size).toBe(0)
+  })
+
+  it('the scan\'s save goes through a temporary file renamed onto the target', async () => {
+    const models = appService()
+    disk.renamed = []; disk.opened = []; disk.sync = []
+    await models.list('home'); await models.settled()
+    const file = join(stateDir, 'app-models.json')
+    expect(disk.renamed.filter(([, to]) => to === file).map(([from]) => from)).toEqual([expect.stringMatching(/\.tmp$/)])
+    expect(disk.renamed.find(([, to]) => to === file)![0].startsWith(`${file}.`)).toBe(true)
+    expect(disk.opened).not.toContain(file)
+    expect(syncWrites(file)).toEqual([])
   })
 
   it('settles a background app scan and its saved receipt before returning', async () => {

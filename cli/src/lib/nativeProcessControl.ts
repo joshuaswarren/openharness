@@ -1,10 +1,10 @@
 /** Joined, bounded kernel evidence for control. Discovery's partial image reader is not authority. */
 import { execFile } from 'node:child_process'
 import { constants, closeSync, fstatSync, openSync, opendirSync, readlinkSync, readSync, statSync } from 'node:fs'
-import { IdentityReadUnavailable } from '../engines/kit/identityScan.js'
+import { IdentityReadUnavailable, MISSING_HELPER, REPLACED_PROGRAM } from '../engines/kit/identityScan.js'
 import type { NativeDescriptor } from '../engines/kit/nativeDescriptors.js'
 import { NativeEvidenceBudget, nativeText, nativeUnavailable } from '../engines/kit/nativeEvidence.js'
-import { bundledProcessImageHelper, invalidateProcessImageHelper } from './nativeProcessImages.js'
+import { bundledProcessImageHelper, invalidateProcessImageHelper, parseNativeProcessImages, processImageHelperBundled } from './nativeProcessImages.js'
 import { psEnv } from './childLocale.js'
 
 export interface NativeControlRow {
@@ -207,6 +207,19 @@ function linuxControl(pids: readonly number[], parent: number, budget: NativeEvi
   }
 }
 
+/** A live process with no kernel image path cannot show control evidence until it restarts. */
+async function replacedImage(path: string, pids: readonly number[], budget: NativeEvidenceBudget): Promise<boolean> {
+  try {
+    const timeout = Math.min(budget.probe(), 1000)
+    const stdout = await new Promise<string>(resolve => {
+      execFile(path, ['--paths', ...pids.map(String)], { encoding: 'utf8', timeout, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL', env: psEnv() },
+        (_error, out) => resolve(typeof out === 'string' ? out : ''))
+    })
+    const { unavailable } = parseNativeProcessImages(stdout, new Set(pids))
+    return [...unavailable].some(pid => { try { process.kill(pid, 0); return true } catch { return false } })
+  } catch { return false }
+}
+
 /** No ps/lsof wait separates the last process and descriptor observations. This does not
  * freeze an external process; immutable core ownership is still checked by every caller. */
 export async function nativeProcessControl(pids: readonly number[], parent: number, budget: NativeEvidenceBudget): Promise<NativeControlSnapshot> {
@@ -214,7 +227,11 @@ export async function nativeProcessControl(pids: readonly number[], parent: numb
     || (parent !== 0 && (!validPid(parent) || !pids.includes(parent)))) return nativeUnavailable('the native control request is invalid')
   if (process.platform === 'linux') return linuxControl(pids, parent, budget)
   if (process.platform !== 'darwin') return nativeUnavailable('native control evidence is unavailable on this platform')
+  // A build with no helper never recovers until Harness is reinstalled, so its hold says so; a helper that failed to
+  // prepare below may recover on a later pass, so that hold stays the transient reason.
+  if (!processImageHelperBundled()) throw new IdentityReadUnavailable('', MISSING_HELPER)
   let timer: ReturnType<typeof setTimeout> | undefined
+  let probeFailed: string | undefined
   try {
     const helper = await Promise.race([bundledProcessImageHelper({ retryUnavailable: true }), new Promise<null>(resolve => {
       timer = setTimeout(() => resolve(null), budget.remaining())
@@ -226,13 +243,19 @@ export async function nativeProcessControl(pids: readonly number[], parent: numb
         { encoding: 'buffer', timeout, maxBuffer: 5 * 1024 * 1024, killSignal: 'SIGKILL', env: psEnv() },
         (error, stdout, stderr) => {
           if (error && ['ENOENT', 'ENOTDIR', 'EACCES', 'ENOEXEC'].includes(String(error.code))) invalidateProcessImageHelper(helper.key)
-          if (error || stderr.length) reject(new IdentityReadUnavailable('the native control probe did not complete'))
+          if (error || stderr.length) {
+            probeFailed = helper.path
+            reject(new IdentityReadUnavailable('the native control probe did not complete'))
+          }
           else resolve(stdout)
         })
     })
     budget.step(bytes.length)
     return parseNativeProcessControl(nativeText(bytes), pids, parent, budget)
   } catch (error) {
+    if (probeFailed && await replacedImage(probeFailed, pids, budget)) {
+      throw new IdentityReadUnavailable('', REPLACED_PROGRAM)
+    }
     if (error instanceof IdentityReadUnavailable) throw error
     return nativeUnavailable('the native control probe could not start')
   } finally { if (timer) clearTimeout(timer) }

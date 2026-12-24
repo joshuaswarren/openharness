@@ -301,6 +301,8 @@ export class CodexNormalizer implements EngineNormalizer {
   private compactJustEmitted = false
   /** Objective of the active `/goal`, so its re-injection each turn isn't read as a new submission. */
   private goalObjective: string | null = null
+  /** When Codex wrote the last record read (its own `timestamp`), epoch ms; undefined when it says none. */
+  at: number | undefined
 
   constructor(
     private readonly mode: 'live' | 'replay',
@@ -313,6 +315,8 @@ export class CodexNormalizer implements EngineNormalizer {
 
   ingest(line: string): LiveEvent[] {
     const raw = parse(line)
+    const at = typeof raw?.timestamp === 'string' ? Date.parse(raw.timestamp) : NaN
+    this.at = Number.isSafeInteger(at) ? at : undefined
     if (!raw) return []
     const topType = string(raw.type)
     const item = payload(raw)
@@ -361,19 +365,25 @@ export class CodexNormalizer implements EngineNormalizer {
     // Every `phase` streams — `commentary`, `final_answer`, and the ones that carry none. That is parity
     // rather than an expansion: the old vocabulary already emitted several `agent_message` per turn
     // (measured on a real 0.146 rollout), because codex's preambles were always part of the answer.
+    // The commentary says so: whoever keeps what a turn said as it goes (core/turns/ends.ts) leaves it out
+    // of the answer, as `lastCodexTurnText` does.
     if (AGENT_TEXT_TYPES.has(type)) {
       const message = messageText(item)
-      return message ? [{ type: 'text_delta', payload: { content: message } }] : []
+      return message ? [{ type: 'text_delta', payload: { content: message, ...(string(item.phase) === 'commentary' ? { commentary: true as const } : {}) } }] : []
     }
 
     if (type === 'SubAgentActivity') return this.subAgentActivity(item)
 
     if (type === 'task_complete' || type === 'turn_aborted') {
       this.pendingTask = false
-      const events = this.completeOutstanding(type === 'turn_aborted')
+      const aborted = type === 'turn_aborted'
+      const events = this.completeOutstanding(aborted)
       if (!this.open || this.mode === 'replay') return events
       this.open = false
-      return [...events, { type: 'turn_ended', payload: {} }]
+      // A turn the person stopped says so, as Claude Code's interrupt does. Codex also aborts a turn it replaced, a
+      // review that ended and a spent budget: those are the turn's plain end, told as news (facts-codex §2).
+      const stopped = aborted && string(item.reason) === 'interrupted'
+      return [...events, { type: 'turn_ended', payload: stopped ? { aborted: true } : {} }]
     }
 
     return []
@@ -677,6 +687,13 @@ export function codexTaskBoundary(line: string): 'begins' | 'ends' | null {
   const item = raw && raw.type === 'event_msg' ? payload(raw) : null
   const type = item ? string(item.type) : ''
   return type === 'task_started' ? 'begins' : type === 'task_complete' || type === 'turn_aborted' ? 'ends' : null
+}
+
+/** A record's word on the rollout's last task, read newest first once Codex died (#5545): a beginning opens it (true),
+ *  an end closes it (false), any other record says nothing (null). The newest record with a word is the task's state. */
+export function codexTurnMark(line: string): boolean | null {
+  const boundary = codexTaskBoundary(line)
+  return boundary === null ? null : boundary === 'begins'
 }
 
 /** The objective a `/goal` turn opener carries, or null. Whether that turn reads as the submission or a

@@ -15,12 +15,17 @@ import 'package:harness_mobile/notify/system_notices.dart';
 void main() {
   const ref = (machineId: 'machine-1', agentId: 'agent-7');
 
-  AgentNoticeMessage message(NoticeKind kind, {String body = 'Fixed it.'}) => (
+  AgentNoticeMessage message(
+    NoticeKind kind, {
+    String body = 'Fixed it.',
+    bool quiet = false,
+  }) => (
     agent: ref,
     kind: kind,
     title: 'Fix login',
     machine: 'MacBook',
     body: body,
+    quiet: quiet,
   );
 
   late _FakePlugin plugin;
@@ -32,9 +37,19 @@ void main() {
   });
 
   test('a new device on the account: its own channel, replaced by its own key, opening no agent', () async {
-    await notices.showAccountNotice(key: 'pub-1', title: 'New device on your account', body: 'iPad signed in.');
-    await notices.showAccountNotice(key: 'pub-1', title: 'New device on your account', body: 'iPad signed in.');
-    expect(plugin.shown.map((n) => n.id).toSet(), {accountNoticeIdFor('pub-1')});
+    await notices.showAccountNotice(
+      key: 'pub-1',
+      title: 'New device on your account',
+      body: 'iPad signed in.',
+    );
+    await notices.showAccountNotice(
+      key: 'pub-1',
+      title: 'New device on your account',
+      body: 'iPad signed in.',
+    );
+    expect(plugin.shown.map((n) => n.id).toSet(), {
+      accountNoticeIdFor('pub-1'),
+    });
     expect(accountNoticeIdFor('pub-1'), isNot(noticeIdFor(ref)));
     final shown = plugin.shown.first;
     expect(shown.title, 'New device on your account');
@@ -46,7 +61,11 @@ void main() {
   });
 
   test('a tap on a device notice opens that device, not an agent', () async {
-    await notices.showAccountNotice(key: 'pub-1', title: 'New device on your account', body: 'iPad signed in.');
+    await notices.showAccountNotice(
+      key: 'pub-1',
+      title: 'New device on your account',
+      body: 'iPad signed in.',
+    );
     plugin.onResponse!(
       const NotificationResponse(
         notificationResponseType: NotificationResponseType.selectedNotification,
@@ -113,6 +132,46 @@ void main() {
     },
   );
 
+  test(
+    'a loud notice keeps the channel\'s sound, vibration and banner',
+    () async {
+      await notices.show(message(NoticeKind.question));
+      final shown = plugin.shown.single;
+      expect(shown.details!.android!.silent, isFalse);
+      final ios = shown.details!.iOS!;
+      expect(ios.presentSound, isNull, reason: 'the plugin default: sound');
+      expect(ios.presentBanner, isNull, reason: 'the plugin default: a banner');
+      expect(ios.interruptionLevel, isNull);
+    },
+  );
+
+  test(
+    'a quiet notice: no sound, no vibration, no banner — only the list',
+    () async {
+      await notices.show(
+        message(
+          NoticeKind.question,
+          body: 'Approve Bash command: npm test',
+          quiet: true,
+        ),
+      );
+      final shown = plugin.shown.single;
+      expect(
+        shown.id,
+        noticeIdFor(ref),
+        reason: 'it replaces the agent\'s notice',
+      );
+      expect(shown.body, 'Approve Bash command: npm test');
+      expect(shown.details!.android!.channelId, 'agent-question');
+      expect(shown.details!.android!.silent, isTrue);
+      final ios = shown.details!.iOS!;
+      expect(ios.presentSound, isFalse);
+      expect(ios.presentBanner, isFalse);
+      expect(ios.interruptionLevel, InterruptionLevel.passive);
+      expect(ios.threadIdentifier, 'agent-question');
+    },
+  );
+
   test('newer news about the same agent replaces its notice', () async {
     await notices.show(message(NoticeKind.done));
     await notices.show(message(NoticeKind.question));
@@ -123,12 +182,12 @@ void main() {
 
   test('taking a notice down cancels that agent\'s id', () async {
     await notices.cancel(ref);
-    expect(plugin.cancelled, [noticeIdFor(ref)]);
+    expect(plugin.cancelled, [(id: noticeIdFor(ref), tag: null)]);
   });
 
-  test('asking permission asks both platforms for alerts and sound', () async {
+  test('asking permission asks both platforms for alerts, sound and the icon count', () async {
     await notices.requestPermission();
-    expect(plugin.ios.asked, [(alert: true, sound: true)]);
+    expect(plugin.ios.asked, [(alert: true, sound: true, badge: true)]);
     expect(plugin.android.asked, 1);
   });
 
@@ -206,6 +265,21 @@ void main() {
       expect(silent.opened.value, isNull);
     });
   });
+
+  group('notification permission', () {
+    test('reports the local notification permission decision', () async {
+      expect(await notices.requestPermission(), isTrue);
+      plugin.ios.allow = false;
+      expect(await notices.requestPermission(), isFalse);
+    });
+
+    test('a failed permission request does not break local notices', () async {
+      plugin.ios.fail = true;
+      expect(await notices.requestPermission(), isNull);
+      await notices.show(message(NoticeKind.done));
+      expect(plugin.shown, hasLength(1));
+    });
+  });
 }
 
 typedef _Shown = ({
@@ -220,7 +294,7 @@ typedef _Shown = ({
 /// falls to [noSuchMethod] — and so fails the test, which is the point.
 class _FakePlugin implements FlutterLocalNotificationsPlugin {
   final shown = <_Shown>[];
-  final cancelled = <int>[];
+  final cancelled = <({int id, String? tag})>[];
   final ios = _FakeIos();
   final android = _FakeAndroid();
   int initialized = 0;
@@ -230,6 +304,7 @@ class _FakePlugin implements FlutterLocalNotificationsPlugin {
   bool failInitOnce = false;
   bool failShow = false;
   bool failCancel = false;
+  bool androidOnly = false;
 
   @override
   Future<bool?> initialize({
@@ -256,7 +331,8 @@ class _FakePlugin implements FlutterLocalNotificationsPlugin {
   T? resolvePlatformSpecificImplementation<
     T extends FlutterLocalNotificationsPlatform
   >() {
-    if (T == IOSFlutterLocalNotificationsPlugin) return ios as T;
+    if (T == IOSFlutterLocalNotificationsPlugin)
+      return androidOnly ? null : ios as T;
     if (T == AndroidFlutterLocalNotificationsPlugin) return android as T;
     return null;
   }
@@ -282,7 +358,7 @@ class _FakePlugin implements FlutterLocalNotificationsPlugin {
   @override
   Future<void> cancel({required int id, String? tag}) async {
     if (failCancel) throw PlatformException(code: 'cancel');
-    cancelled.add(id);
+    cancelled.add((id: id, tag: tag));
   }
 
   @override
@@ -290,8 +366,9 @@ class _FakePlugin implements FlutterLocalNotificationsPlugin {
 }
 
 class _FakeIos implements IOSFlutterLocalNotificationsPlugin {
-  final asked = <({bool alert, bool sound})>[];
+  final asked = <({bool alert, bool sound, bool badge})>[];
   bool fail = false;
+  bool? allow = true;
 
   @override
   Future<bool?> requestPermissions({
@@ -304,8 +381,8 @@ class _FakeIos implements IOSFlutterLocalNotificationsPlugin {
     bool providesAppNotificationSettings = false,
   }) async {
     if (fail) throw PlatformException(code: 'permission');
-    asked.add((alert: alert, sound: sound));
-    return true;
+    asked.add((alert: alert, sound: sound, badge: badge));
+    return allow;
   }
 
   @override
@@ -314,6 +391,12 @@ class _FakeIos implements IOSFlutterLocalNotificationsPlugin {
 
 class _FakeAndroid implements AndroidFlutterLocalNotificationsPlugin {
   int asked = 0;
+  int checked = 0;
+  @override
+  Future<bool?> areNotificationsEnabled() async {
+    checked++;
+    return true;
+  }
 
   @override
   Future<bool?> requestNotificationsPermission() async {

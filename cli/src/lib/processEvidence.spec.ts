@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readlink } from 'node:fs/promises'
 import { NativeEvidenceBudget, nativeBytes, nativeProbe, nativeUnavailable } from '../engines/kit/nativeEvidence.js'
 import { parseProcessGraph, readProcessEvidence } from './processEvidence.js'
-import { engineProcessMatchScore, resumeSessionId } from './tmux.js'
+import { engineProcessMatchScore, resumeSessionId } from './processTable.js'
 import { nativeProcessControl } from './nativeProcessControl.js'
 
 vi.mock('node:fs/promises', async original => ({ ...await original<object>(), readlink: vi.fn() }))
@@ -21,6 +21,8 @@ const lookup = (path: string) => {
   return row
 }
 beforeEach(() => {
+  // The engine lookup reads PATH: never the worker's, whose folders decide what engineBin.ts covers (#4983).
+  vi.stubEnv('PATH', '')
   vi.resetAllMocks(); rows = [make()]
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
   vi.mocked(readlink).mockImplementation(async path => lookup(String(path)).image as never)
@@ -44,7 +46,7 @@ beforeEach(() => {
     })),
   }))
 })
-afterEach(() => { Object.defineProperty(process, 'platform', platform); vi.restoreAllMocks() })
+afterEach(() => { Object.defineProperty(process, 'platform', platform); vi.restoreAllMocks(); vi.unstubAllEnvs() })
 
 describe('complete process graph', () => {
   it.each(['', '42 1 S ' + marker, '42 1 S invalid\n', '42 1 S ' + marker + '\nnoise\n',

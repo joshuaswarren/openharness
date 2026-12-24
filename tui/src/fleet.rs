@@ -394,7 +394,7 @@ pub fn todos_of(input: &Value) -> Vec<(String, String)> {
 /// it gives them: a Bash call's description).
 pub fn describe_tool(tool: &str, input: &Value) -> String {
     let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
-    let file = |k: &str| text(k).map(|p| p.rsplit('/').next().unwrap_or(&p).to_string());
+    let file = |k: &str| text(k).map(|p| crate::sys::path_name(&p).to_string());
     let first = |v: String| v.lines().next().unwrap_or("").trim().to_string();
     let command = || match input.get("command") {
         Some(Value::Array(parts)) => parts.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "),
@@ -605,13 +605,18 @@ impl Fleet {
 
     /// Upsert rows without dropping anyone — the fast live-only list arriving before the full one.
     pub fn merge_roster(&mut self, machine_id: &str, rows: &[Value]) {
-        for row in rows {
-            let id = s(row, "id");
-            if id.is_empty() { continue }
-            let key = (machine_id.to_string(), id);
-            let agent = agent_from(machine_id, row, self.agents.get(&key));
-            self.agents.insert(key, agent);
-        }
+        for row in rows { self.merge_row(machine_id, row) }
+    }
+
+    /// One row, merged with what is already known of it. A create's reply (`describe`) names no tmux pane, and the
+    /// daemon's `agent_synced` for the same harness can come first: a row built from nothing wiped the pane that frame
+    /// gave, and the OS welcome could not find its own pane by it (Harness OS 0.1.18's VM runs, 2026-11-25).
+    pub fn merge_row(&mut self, machine_id: &str, row: &Value) {
+        let id = s(row, "id");
+        if id.is_empty() { return }
+        let key = (machine_id.to_string(), id);
+        let agent = agent_from(machine_id, row, self.agents.get(&key));
+        self.agents.insert(key, agent);
     }
 
     pub fn find_by_session(&mut self, machine_id: &str, session: &str) -> Option<&mut Agent> {

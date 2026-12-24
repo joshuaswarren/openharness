@@ -10,7 +10,10 @@ import 'package:collection/collection.dart' show compareNatural;
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 
-import '../core/runtime_platform.dart';
+import '../accounts/account_lines.dart';
+import '../accounts/accounts_controller.dart';
+import '../accounts/accounts_models.dart';
+import '../core/home_dir.dart';
 import '../core/codex_profiles.dart';
 import '../core/launch_setup.dart';
 import '../core/dsh_catalog.dart';
@@ -23,15 +26,17 @@ import '../core/fuzzy_match.dart';
 import '../core/git_worktree.dart';
 import '../core/permission_modes.dart';
 import '../core/project_folder.dart';
-import '../core/repository_clone.dart';
+import '../core/github_repository.dart';
+import '../core/ssh_hosts.dart';
 import '../core/test_run.dart';
+import '../finder/finder_availability.dart';
 import '../widgets/engine_identity.dart';
 import '../widgets/resting_model_words.dart';
 import 'app_state.dart';
 import 'attached_task_delivery.dart';
+import 'clone_pane.dart' show NewHarnessStart;
 import 'harness_placement.dart';
 import 'harness_attachments.dart';
-import 'harness_launch_integration.dart';
 import 'pane_arrangement.dart';
 
 /// Whether New Harness opens as a line in the box, or as the full form.
@@ -61,8 +66,8 @@ enum NewHarnessField {
   profile,
 }
 
-/// What Project holds: a folder that exists, a project to make, or a
-/// GitHub repository to clone.
+/// What Project holds: a folder that exists, a project to make, or a GitHub
+/// repository to clone.
 @immutable
 class NewHarnessProject {
   /// A new project, named by the person or (null) after the agent and the time.
@@ -156,17 +161,35 @@ String? currentBranchRef(GitProjectInfo info) =>
     ? 'refs/heads/${info.branch}'
     : null;
 
-/// Git projects keep Worktree on; an empty repository asks for a choice.
-bool worktreeByDefault(GitProjectInfo info) => info.isGit;
+/// A repository with nothing to branch from: `git init` and no commit yet, or
+/// a folder inside one (a `git init` in the home folder makes ~/Downloads
+/// one). As in Claude Code, work starts in the folder itself, with no Worktree
+/// or Branch to choose, until the first commit gives Git something to branch.
+bool hasNoCommits(GitProjectInfo info) => info.isGit && info.branches.isEmpty;
 
-/// New work starts from main. If it is absent, require an explicit choice.
+/// Git projects keep Worktree on, once there is a commit to start it from.
+bool worktreeByDefault(GitProjectInfo info) =>
+    info.isGit && !hasNoCommits(info);
+
+/// New work starts from the branch the project calls its default
+/// (`origin/HEAD`), preferring the local copy; then main, for a project that
+/// names none; then the branch it is on. octocat/Hello-World is on master, and
+/// reading only main refused it until a branch was chosen by hand. Null asks.
 /// With Worktree off, show the branch the folder is actually on.
 String? defaultBranchRef(GitProjectInfo info, {required bool worktree}) {
   if (!worktree) return currentBranchRef(info);
-  for (final ref in ['refs/heads/main', 'refs/remotes/origin/main']) {
+  final remote = info.defaultRef;
+  for (final ref in [
+    if (remote != null) ...[
+      'refs/heads/${remote.split('/').skip(3).join('/')}',
+      remote,
+    ],
+    'refs/heads/main',
+    'refs/remotes/origin/main',
+  ]) {
     if (info.branches.any((branch) => branch.ref == ref)) return ref;
   }
-  return null;
+  return currentBranchRef(info);
 }
 
 /// The branch a worktree started from [base] is on, unless [name] was typed:
@@ -242,6 +265,8 @@ ProjectFolderRequest? gitFolderRequest(
   required String? branchName,
   required String placeholder,
 }) {
+  // Nothing to branch from: the folder is used as it is ([hasNoCommits]).
+  if (hasNoCommits(info)) return null;
   final ref = branchRef ?? defaultBranchRef(info, worktree: worktree);
   if (!worktree) {
     if (newBranchHere(info, branchName) case final name?) {
@@ -302,7 +327,6 @@ class NewHarnessDraft {
     this.profile,
     this.profileChosen = false,
     this.attempt,
-    this.integration,
     this.error,
     this.dismissalWarningShown = false,
     this.projectsByMachine = const {},
@@ -324,12 +348,28 @@ class NewHarnessDraft {
   final LocalCodexProfile? profile;
   final bool profileChosen;
   final AgentCreationAttempt? attempt;
-  final HarnessLaunchIntegration? integration;
   final String? error;
   // The visible "Escape again" message must keep the same meaning if the
   // unresolved prompt is dismissed and then restored.
   final bool dismissalWarningShown;
   final Map<String, NewHarnessProject> projectsByMachine;
+
+  /// The person's choices and words alone, with no receipt or error, as a
+  /// start from a repository keeps them. The full form that opens on them has
+  /// no Finder: its chat's agent is chosen there.
+  NewHarnessDraft get forAnotherStart => NewHarnessDraft(
+    machineId: machineId,
+    engine: engine,
+    harnessId: isFinderEngine(harnessId) ? null : harnessId,
+    model: model,
+    advancedOpen: advancedOpen,
+    project: project,
+    task: task,
+    permissionMode: permissionMode,
+    profile: profile,
+    profileChosen: profileChosen,
+    projectsByMachine: projectsByMachine,
+  );
 
   ProjectFolderRequest? get projectFolderRequest {
     final folder = project.folder;
@@ -401,7 +441,7 @@ class NewHarnessOption {
   /// What choosing the row sets, on the project field.
   final NewHarnessProject? project;
 
-  /// A profile folder on [machineId], never on an implicitly different host.
+  /// An account's folder on [machineId], never on an implicitly different host.
   final LocalCodexProfile? profile;
   final GridModel? model;
   final String? group;
@@ -414,6 +454,9 @@ class NewHarnessOption {
 enum NewHarnessOutcome { created, failed }
 
 class NewHarnessController extends ChangeNotifier {
+  /// How often a request the machine holds is asked after ([followHeld]) by an open form. Tests shorten it.
+  static Duration heldFollowInterval = const Duration(seconds: 3);
+
   NewHarnessController(
     this.app, {
     required String machineId,
@@ -433,9 +476,7 @@ class NewHarnessController extends ChangeNotifier {
     ModelsMenuController? modelUsage,
     Random? random,
     this.attachments,
-    HarnessLaunchIntegration? integration,
   }) : _random = random ?? Random(),
-       integration = draft?.integration ?? integration,
        placement =
            placement ?? (split == null ? HarnessPlacement.currentTab : null),
        _targetId = swarmId ?? app.activeSwarmId,
@@ -448,26 +489,32 @@ class NewHarnessController extends ChangeNotifier {
            draft != null || engine != null || harnessId != null,
        _restoringDraft = draft != null,
        _now = now ?? DateTime.now,
-       _home = home ?? RuntimePlatform.environment['HOME'] {
+       _home = home ?? maybeHomeDir() {
     final explicitSelection =
         draft != null || engine != null || harnessId != null;
     _rememberedAgent = !explicitSelection;
     engine = draft?.engine ?? engine;
-    _harnessId =
-        draft?.harnessId ??
-        harnessId ??
-        (isHarnessId(engine)
-            ? engine
-            : explicitSelection
-            ? null
-            : app.agentPreference.harness);
-    _engine = draft != null && !isHarnessId(draft.engine)
-        ? draft.engine
+    // A Finder is chosen as a harness is: by itself, or with its chat's agent.
+    _finder =
+        isFinderEngine(draft?.harnessId ?? harnessId) || isFinderEngine(engine);
+    if (isFinderEngine(engine)) engine = null;
+    _harnessId = _finder
+        ? null
+        : draft?.harnessId ??
+              harnessId ??
+              (isHarnessId(engine)
+                  ? engine
+                  : explicitSelection
+                  ? null
+                  : app.agentPreference.harness);
+    _engine = draft != null && engine != null && !isHarnessId(engine)
+        ? engine
         : harnessId != null && engine != null && !isHarnessId(engine)
         ? engine
         : _initialEngine(isHarnessId(engine) ? null : engine);
+    if (_finder) _engine = _finderChat(_engine);
     _restorePermissionMode();
-    _model = isTerminal ? null : draft?.model;
+    _model = _noAgentSetup ? null : draft?.model;
     _modelUsage = modelUsage;
     _ownsModelUsage = modelUsage == null;
     _modelUsage?.addListener(_refresh);
@@ -479,7 +526,7 @@ class NewHarnessController extends ChangeNotifier {
         : _autoProject
         ? _generatedProject()
         : const NewHarnessProject.fresh();
-    if (task != null) this.task = task;
+    this.task = task ?? '';
     _worktree = draft?.worktree;
     _recoveredWorktreePreference = draft?.worktreePreference;
     _branchRef = draft?.branchRef;
@@ -519,6 +566,8 @@ class NewHarnessController extends ChangeNotifier {
           '“${_short(this.task)}” will not be sent. Choose another agent to send it.';
     }
     app.addListener(_onApp);
+    app.accounts.addListener(_accountsChanged);
+    unawaited(app.accounts.refresh(_machineId));
     _refresh();
     unawaited(
       app.agentPreference.load().then((_) {
@@ -595,7 +644,10 @@ class NewHarnessController extends ChangeNotifier {
 
   late String _engine;
   String? _harnessId;
-  String? get harnessId => _harnessId;
+
+  /// What the Harness row answers: a Store harness, the Finder, or null for
+  /// an agent on its own. Both of the first two run on [engine].
+  String? get harnessId => _finder ? kFinderEngine : _harnessId;
 
   /// The harness this form is installing, or failed to install, on its way to
   /// starting — so the form can show the machine's own narration of it.
@@ -617,7 +669,7 @@ class NewHarnessController extends ChangeNotifier {
     return entry != null && !entry.isViewerPackage;
   }
 
-  String get harnessLabel => _harnessId == null ? 'Code' : labelOf(_harnessId!);
+  String get harnessLabel => harnessId == null ? 'Code' : labelOf(harnessId!);
   bool advancedOpen = false;
   bool _selectionTouched = false;
   bool _rememberedAgent = false;
@@ -657,8 +709,9 @@ class NewHarnessController extends ChangeNotifier {
   void _startAsGuest() {
     _project = const NewHarnessProject.fresh();
     // An agent a guest cannot start there (OpenCode, a Store harness) gives way to Claude Code.
-    if (_harnessId != null || !compatibleEngines.contains(_engine)) {
+    if (_harnessId != null || _finder || !compatibleEngines.contains(_engine)) {
       _harnessId = null;
+      _finder = false;
       _engine = compatibleEngines.first;
       _restorePermissionMode();
     }
@@ -693,6 +746,10 @@ class NewHarnessController extends ChangeNotifier {
 
   List<String> get compatibleEngines => asGuest
       ? const ['claude', 'codex']
+      // A Finder's chat runs beside it on this computer: an agent, never
+      // the cloud or a bare shell.
+      : _finder
+      ? [for (final engine in allEngines) engine.id]
       : _harnessId == null
       ? [
           for (final engine in allEngines) engine.id,
@@ -724,9 +781,9 @@ class NewHarnessController extends ChangeNotifier {
     final allowed = compatibleEngines;
     final remembered = requested ?? _rememberedChoice;
     if (remembered != null &&
-        (requested != null ||
+        (allowed.contains(remembered) ||
+            requested != null ||
             !_desktopChoices ||
-            allowed.contains(remembered) ||
             _harnessId == app.agentPreference.successfulLaunch?.harnessId)) {
       return remembered;
     }
@@ -809,13 +866,19 @@ class NewHarnessController extends ChangeNotifier {
   bool refreshingBranches = false;
   String? branchRefreshError;
   DateTime? _branchesCheckedAt;
-  bool get isGitProject => _gitProject.isGit && !isTerminal && !isCloud;
+  bool get isGitProject => _gitProject.isGit && !_noGitSetup && !isCloud;
+
+  /// A Git project with no commit yet starts in its folder ([hasNoCommits]).
+  bool get noCommitsYet => isGitProject && hasNoCommits(_gitProject);
+
+  /// Whether Branch is offered: a Git project with something to branch from.
+  bool get choosesBranch => isGitProject && !noCommitsYet;
 
   /// A worktree the person picked: the harness works in it, on its branch.
   bool get inWorktree => _project.exact && _gitProject.mainFolder != null;
-  bool get canUseWorktree => isGitProject && !checkingGit && !inWorktree;
+  bool get canUseWorktree => choosesBranch && !checkingGit && !inWorktree;
   bool get worktree =>
-      isGitProject &&
+      choosesBranch &&
       !inWorktree &&
       (_worktree ??
           (_desktopChoices
@@ -828,17 +891,23 @@ class NewHarnessController extends ChangeNotifier {
 
   bool? _recoveredWorktreePreference;
 
-  /// Fresh desktop work starts on main, with or without a worktree. A retry
+  /// The Worktree setting a successful start saves for the next New Harness,
+  /// or null to leave it.
+  bool? get worktreeToRemember =>
+      _recoveredWorktreePreference ??
+      (choosesBranch && !inWorktree ? worktree : null);
+
+  /// Fresh desktop work starts on the default branch, with or without a worktree. A retry
   /// must instead keep the branch of the folder its first attempt prepared.
-  bool get _defaultsToMain =>
+  bool get _startsOnDefault =>
       _desktopChoices && _attempt?.preparedFolder == null && !inWorktree;
   String? get branchRef {
     if (_branchRef != null) return _branchRef;
-    if (_defaultsToMain) {
-      final main = defaultBranchRef(_gitProject, worktree: true);
-      return !worktree && main?.startsWith('refs/remotes/') == true
+    if (_startsOnDefault) {
+      final start = defaultBranchRef(_gitProject, worktree: true);
+      return !worktree && start?.startsWith('refs/remotes/') == true
           ? null
-          : main;
+          : start;
     }
     return defaultBranchRef(_gitProject, worktree: worktree);
   }
@@ -846,7 +915,9 @@ class NewHarnessController extends ChangeNotifier {
   String? get gitError => _gitProject.error;
   String get branchLabel =>
       _refName(branchRef) ??
-      (worktree || _defaultsToMain ? 'main · unavailable' : 'Detached HEAD');
+      (worktree || _startsOnDefault
+          ? 'default · unavailable'
+          : 'Detached HEAD');
   String? _refName(String? ref) =>
       _gitProject.branches
           .where((branch) => branch.ref == ref)
@@ -937,7 +1008,9 @@ class NewHarnessController extends ChangeNotifier {
   }
 
   void retryGitProject() {
-    if (locked || checkingGit || _project.folder == null || isTerminal) return;
+    if (locked || checkingGit || _project.folder == null || _noGitSetup) {
+      return;
+    }
     error = null;
     _gitFuture = _readGitProject(_gitKey!);
     notifyListeners();
@@ -950,7 +1023,7 @@ class NewHarnessController extends ChangeNotifier {
         locked ||
         checkingGit ||
         refreshingBranches ||
-        !isGitProject ||
+        !choosesBranch ||
         _gitKey == null) {
       return;
     }
@@ -964,14 +1037,16 @@ class NewHarnessController extends ChangeNotifier {
   }
 
   bool get canRefreshChoices => switch (field) {
-    NewHarnessField.branch => isGitProject,
+    NewHarnessField.branch => choosesBranch,
     NewHarnessField.project ||
     NewHarnessField.projectName => _visibleFolder != null,
     _ => false,
   };
   bool get refreshingChoices =>
       field == NewHarnessField.branch ? refreshingBranches : listing;
-  String? get choicesStatus => field == NewHarnessField.branch
+  String? get choicesStatus => field == NewHarnessField.profile
+      ? profileHelp
+      : field == NewHarnessField.branch
       ? refreshingBranches
             ? 'Checking remote branches…'
             : branchRefreshError
@@ -992,7 +1067,7 @@ class NewHarnessController extends ChangeNotifier {
   }
 
   void _syncGitProject() {
-    final key = (_machineId, _project.folder, isTerminal);
+    final key = (_machineId, _project.folder, _noGitSetup);
     if (_gitKey == key) return;
     if (_gitKey != null) {
       _worktree = null;
@@ -1040,6 +1115,36 @@ class NewHarnessController extends ChangeNotifier {
       info = const GitProjectInfo(error: 'UNAVAILABLE');
     }
     if (_disposed || _gitKey != key || revision != _gitRevision) return;
+    // Phone and desktop New Harness, 2026-12-02: a gone folder read as "not a
+    // repository" (git_project_info, cli/src/lib/gitProject.ts) and Start sent
+    // it as cwd. Asked inside this read, which Start waits for, and only an
+    // explicit "not there" counts: the local read's own existence check, or
+    // fs_list_dir's NOT_FOUND. A machine that could not say keeps the folder.
+    // Directory.exists is false only for a missing path; one it may not look
+    // in throws, which is UNAVAILABLE above. History keeps the folder: an
+    // unplugged drive answers the same and comes back.
+    if (app.stateOf(key.$1) case final machine? when !refresh) {
+      final folder = key.$2!;
+      final gone = machine.isLocalMachine
+          ? info.error == 'PROJECT_UNAVAILABLE'
+          : !info.isGit &&
+                info.error == null &&
+                (await app.listRemoteFolder(key.$1, folder))['error'] ==
+                    'NOT_FOUND';
+      if (_disposed || _gitKey != key || revision != _gitRevision) return;
+      if (gone) {
+        checkingGit = false;
+        _project = _autoProject
+            ? _generatedProject()
+            : const NewHarnessProject.fresh();
+        error =
+            '${_pathsFor(key.$1, folder).basename(folder)} is no longer on '
+            '${_machineLabel(key.$1)}. Choose another project.';
+        unawaited(_refreshGeneratedProject());
+        _refresh();
+        return;
+      }
+    }
     checkingGit = false;
     refreshingBranches = false;
     if (refresh && info.error != null) {
@@ -1054,7 +1159,7 @@ class NewHarnessController extends ChangeNotifier {
     // One the person picked stays itself ([inWorktree]).
     if (info.mainFolder case final main?
         when _project.folder == key.$2 && !_project.exact) {
-      if (!_defaultsToMain &&
+      if (!_startsOnDefault &&
           _worktree == false &&
           _branchRef == null &&
           info.branch != null) {
@@ -1102,7 +1207,7 @@ class NewHarnessController extends ChangeNotifier {
   static String _modelId(GridModel model) =>
       'model:${jsonEncode([model.grid, model.id])}';
   bool _modelAvailable(GridModel model) =>
-      !isTerminal &&
+      !_noAgentSetup &&
       _modelCatalog?.supportsModelLaunch == true &&
       _modelCatalog!.reachable &&
       _modelCatalog!.canRunLocally(_engine) &&
@@ -1129,7 +1234,7 @@ class NewHarnessController extends ChangeNotifier {
       return 'The selected model is unavailable. Choose another model or your subscription.';
     }
     if (catalog.sections.every((section) => section.models.isEmpty)) {
-      return 'No models are running on your machines. Open Manage Models to start one.';
+      return 'No models are running on your machines. Open Your models to start one.';
     }
     return null;
   }
@@ -1159,7 +1264,8 @@ class NewHarnessController extends ChangeNotifier {
 
   List<NewHarnessOption> _modelOptions() {
     final catalog = _modelCatalog;
-    final subscription = _profile == null
+    // It reads the default account.
+    final subscription = _accountLabel == null
         ? _modelUsage?.subscriptionFor(
             _engine,
             local: _machine?.isLocalMachine == true,
@@ -1171,7 +1277,7 @@ class NewHarnessController extends ChangeNotifier {
         NewHarnessOption(
           id: defaultModelId,
           title: subscriptionLabel,
-          detail: '${_profile?.label ?? 'Default account'} on $machineLabel',
+          detail: '${_accountLabel ?? kSystemDefault} on $machineLabel',
           meta: switch (subscription?['status']) {
             final String status => status,
             _ => null,
@@ -1216,7 +1322,7 @@ class NewHarnessController extends ChangeNotifier {
       ),
       const NewHarnessOption(
         id: manageModelsId,
-        title: 'Manage Models…',
+        title: 'Your models…',
         synthetic: true,
       ),
     ];
@@ -1233,15 +1339,42 @@ class NewHarnessController extends ChangeNotifier {
 
   LocalCodexProfile? _profile;
   bool _profileChosen = false;
-  String? get profileLabel =>
-      _base == 'codex' && (_profileChosen || _profile != null)
-      ? _profile?.label ?? (_desktopChoices ? 'Default account' : 'Default')
-      : null;
+  String? get profileLabel => _base != 'codex'
+      ? null
+      : _accountLabel ?? (_profileChosen ? kSystemDefault : null);
+
+  /// The account this harness starts on when nobody picks one, or null for the default one.
+  EngineAccount? get _accountInUse {
+    final account = _profileChosen || asGuest
+        ? null
+        : app.accounts.forNewAgents(_machineId, _base);
+    return account == null || account.isDefault ? null : account;
+  }
+
+  String? get _accountLabel =>
+      _profile?.label ??
+      switch (_accountInUse) {
+        final account? => accountName(account),
+        null => null,
+      };
+
+  void _accountsChanged() {
+    if (_disposed || locked) return;
+    // An account added since the folders were read, here or from another computer, has no folder here yet: they are
+    // read again, once for each account the last read was not asked for, as Account opens or while it is.
+    if (_profilesLoaded && !_profilesFor.containsAll(_codexAccountIds)) {
+      _profilesMachine = null;
+    }
+    _refresh();
+  }
+
+  Set<String> get _codexAccountIds =>
+      codexAccountIds(app.accounts.of(_machineId));
 
   NewHarnessDraft get draft => NewHarnessDraft(
     machineId: _machineId,
     engine: _engine,
-    harnessId: _harnessId,
+    harnessId: harnessId,
     model: _model,
     advancedOpen: advancedOpen,
     project: _project,
@@ -1256,7 +1389,6 @@ class NewHarnessController extends ChangeNotifier {
     profile: _profile,
     profileChosen: _profileChosen,
     attempt: _attempt,
-    integration: integration,
     error: error,
     dismissalWarningShown: _warnedAboutClosing,
     projectsByMachine: Map.unmodifiable({
@@ -1276,7 +1408,7 @@ class NewHarnessController extends ChangeNotifier {
           branchName: _branchName,
           placeholder: placeholder,
         )
-      : _project.folder != null || isTerminal
+      : _project.folder != null || _noAgentSetup
       ? null
       : _project.repository != null
       ? ProjectFolderRequest.remote(_project.repository!)
@@ -1357,12 +1489,18 @@ class NewHarnessController extends ChangeNotifier {
       : engine;
   String get _base => _engine;
 
-  // Browsing previews an engine without changing the launch draft. Keep that
-  // engine while its settings are open in a child picker.
+  // Browsing previews an engine without changing the launch draft.
   String? _agentPreview;
   String get _settingsEngine => _agentPreview ?? _engine;
   LocalCodexProfile? get _settingsProfile =>
       _settingsEngine == _engine ? _profile : null;
+  LocalCodexProfile? get _profileInUse {
+    final id = _settingsEngine == _engine ? _accountInUse?.id : null;
+    return id == null
+        ? null
+        : _profiles.where((each) => each.id == id).firstOrNull;
+  }
+
   List<PermissionMode> get _settingsModes =>
       permissionModesOf(_baseOf(_settingsEngine));
   String get _settingsMode =>
@@ -1372,7 +1510,7 @@ class NewHarnessController extends ChangeNotifier {
   bool get takesTask => isCloud || takesFirstTask(_base);
   bool get taskTooLong => task.trim().length > kFirstTaskMaxLength;
   List<PermissionMode> get _modes =>
-      isTerminal || isCloud ? const [] : permissionModesOf(_base);
+      _noAgentSetup || isCloud ? const [] : permissionModesOf(_base);
   bool get hasModes => _modes.isNotEmpty;
   String get mode =>
       _modes.any((mode) => mode.id == _mode) ? _mode : kDefaultPermissionMode;
@@ -1381,70 +1519,32 @@ class NewHarnessController extends ChangeNotifier {
   // A guest's Codex runs on its owner's subscription, through the relay: no CODEX_HOME of its own to pick (asGuest).
   bool get usesProfile => !asGuest && _base == 'codex' && _model == null;
   bool get hasProfile => !asGuest && _baseOf(_settingsEngine) == 'codex';
+
+  /// The computer's CLI lists its Codex accounts and starts one in an account's folder: an account can be picked there.
   bool get supportsProfiles =>
-      hasProfile && _machine?.engines['codex']?.supportsCodexHome == true;
+      hasProfile &&
+      _machine?.engines['codex']?.supportsCodexHome == true &&
+      app.accounts.statusOf(_machineId) != AccountsStatus.unsupported;
+
+  /// Why Account offers System default alone, said in its list.
   String? get profileHelp => supportsProfiles
       ? null
       : _machine?.engines.loaded == true
-      ? 'Update Harness CLI on $machineLabel to choose a Codex profile.'
-      : 'Checking Codex profile support on $machineLabel…';
-
-  /// Settings are offered separately so browsing never inserts list rows.
-  List<NewHarnessOption> agentSettingsFor(String engine) {
-    final modes = permissionModesOf(_baseOf(engine));
-    final mode =
-        modes.where((mode) => mode.id == _permissionFor(engine)).firstOrNull ??
-        modes.where((mode) => mode.id == kDefaultPermissionMode).firstOrNull;
-    return [
-      if (mode != null)
-        NewHarnessOption(
-          id: permissionsId,
-          title: 'Permissions',
-          detail: mode.label,
-          synthetic: true,
-        ),
-      if (_baseOf(engine) == 'codex')
-        NewHarnessOption(
-          id: profileId,
-          title: 'Codex Profile',
-          detail: engine == _engine ? profileLabel ?? 'Default' : 'Default',
-          synthetic: true,
-        ),
-    ];
-  }
-
-  void openAgentSetting(String engine, String setting) {
-    if (locked ||
-        field != NewHarnessField.agent ||
-        !options.any((row) => row.engine == engine) ||
-        !agentSettingsFor(engine).any((row) => row.id == setting)) {
-      return;
-    }
-    _agentPreview = engine;
-    focusField(
-      setting == profileId ? NewHarnessField.profile : NewHarnessField.mode,
-      previewAgent: true,
-    );
-  }
-
-  void openLaunchSetting(NewHarnessField setting) {
-    if (locked) return;
-    _agentPreview = null;
-    focusField(setting);
-  }
+      ? pickUpdateLine(machineLabel)
+      : 'Checking account support on $machineLabel…';
 
   /// The arguments exposed by the launch menu. Machine sets the context;
   /// permissions and profiles belong to the selected agent's picker.
   List<NewHarnessField> get fields => [
     NewHarnessField.harness,
     NewHarnessField.agent,
-    if (!isTerminal && !asGuest) NewHarnessField.model,
+    if (!_noAgentSetup && !asGuest) NewHarnessField.model,
     NewHarnessField.machine,
     // A guest picks only among the folders the owner shares, when there are any.
     if (!asGuest || (_guestFolders?.folders.isNotEmpty ?? false))
       NewHarnessField.projectMenu,
     if (advancedOpen) ...[
-      if (isGitProject && !asGuest) NewHarnessField.branch,
+      if (choosesBranch && !asGuest) NewHarnessField.branch,
       if (hasModes) NewHarnessField.mode,
       if (usesProfile) NewHarnessField.profile,
     ],
@@ -1457,7 +1557,7 @@ class NewHarnessController extends ChangeNotifier {
       value == NewHarnessField.projectName ||
       value == NewHarnessField.projectRepository ||
       value == NewHarnessField.machine ||
-      (value == NewHarnessField.branch && isGitProject) ||
+      (value == NewHarnessField.branch && choosesBranch) ||
       (value == NewHarnessField.mode && _settingsModes.isNotEmpty) ||
       (value == NewHarnessField.profile && hasProfile);
 
@@ -1487,6 +1587,17 @@ class NewHarnessController extends ChangeNotifier {
   MachineState? get _machine => app.stateOf(_machineId);
   bool get isTerminal => isTerminalEngine(_engine);
 
+  /// A Finder: the folder to browse, with a chat on [engine] beside it.
+  bool _finder = false;
+  bool get isFinder => _finder;
+
+  /// The plain shell: no model or permission mode to set up.
+  bool get _noAgentSetup => isTerminal;
+
+  /// No branch or worktree: the plain shell, and a Finder, whose chat works
+  /// in exactly the folder the Finder shows.
+  bool get _noGitSetup => isTerminal || isFinder;
+
   /// A cloud agent (Fo, Devin Cloud, Cursor Cloud): it runs on its maker's
   /// servers, so it takes no folder, model, approvals or branch here — a coding
   /// one takes a GitHub repository, and Devin Cloud an ACU limit.
@@ -1495,7 +1606,7 @@ class NewHarnessController extends ChangeNotifier {
   /// The GitHub repository a cloud coding agent works on: the one chosen to
   /// clone, else the chosen folder's own remote; null when neither is on GitHub.
   String? get cloudRepository {
-    final cloned = _project.repository?.url;
+    final cloned = _project.repository?.shareableUrl;
     if (cloned != null) return cloned;
     final folder = _project.folder;
     final machine = _machine;
@@ -1536,6 +1647,14 @@ class NewHarnessController extends ChangeNotifier {
     if (needsProject) {
       return (field: NewHarnessField.projectMenu, message: 'Choose a project.');
     }
+    // A terminal sends no project ([projectFolderRequest]): it would open at
+    // home under a chip that still names the repository.
+    if (isTerminal && _project.repository != null) {
+      return (
+        field: NewHarnessField.projectMenu,
+        message: "A terminal can't clone. Choose a folder or an agent.",
+      );
+    }
     final machine = _machine;
     if (machine == null || machine.isOffline || machine.needsLink) {
       return (
@@ -1565,6 +1684,14 @@ class NewHarnessController extends ChangeNotifier {
       );
     }
     final engineState = machine.engines[_engine];
+    if (engineState?.unavailable case final reason?) {
+      return (
+        field: harnessId == null
+            ? NewHarnessField.harness
+            : NewHarnessField.agent,
+        message: reason,
+      );
+    }
     if (!compatibleEngines.contains(_engine) ||
         (_rememberedAgent &&
             !asGuest &&
@@ -1575,39 +1702,34 @@ class NewHarnessController extends ChangeNotifier {
             // binary) is as unavailable as a remembered one.
             (_engineRemembered || !engineState!.installable))) {
       return (
-        field: _harnessId == null
+        field: harnessId == null
             ? NewHarnessField.harness
             : NewHarnessField.agent,
         message: '$agentLabel is unavailable. Choose an agent.',
       );
     }
-    if (gitError == 'PROJECT_UNAVAILABLE') {
-      return (
-        field: NewHarnessField.projectMenu,
-        message: 'This project is unavailable. Choose a project.',
-      );
-    }
     if (!checkingGit &&
-        isGitProject &&
-        (worktree || _defaultsToMain && _gitProject.branches.isNotEmpty) &&
+        choosesBranch &&
+        (worktree || _startsOnDefault) &&
         branchRef == null) {
       return (
-        field: _gitProject.branches.isEmpty
-            ? NewHarnessField.projectMenu
-            : NewHarnessField.branch,
-        message: _gitProject.branches.isEmpty
-            ? 'This project has no commits. Choose a project or make an initial commit.'
-            : 'This project has no main branch. Choose a branch.',
+        field: NewHarnessField.branch,
+        message: 'This project has no default branch. Choose a branch.',
       );
     }
-    if (usesProfile &&
-        _profile != null &&
-        _profilesLoaded &&
-        !_profiles.any((profile) => profile.path == _profile!.path)) {
-      return (
-        field: NewHarnessField.profile,
-        message: 'This profile is unavailable. Choose a profile.',
-      );
+    if (usesProfile) {
+      if (codexPickProblem(app.accounts, _machineId, _profile)
+          case final problem?) {
+        return (field: NewHarnessField.profile, message: problem);
+      }
+      if (_profile != null &&
+          _profilesLoaded &&
+          !_profiles.any((profile) => profile.path == _profile!.path)) {
+        return (
+          field: NewHarnessField.profile,
+          message: pickedAccountLine(null),
+        );
+      }
     }
     return null;
   }
@@ -1620,7 +1742,7 @@ class NewHarnessController extends ChangeNotifier {
 
   String get agentLabel => labelOf(_engine);
   String get launchAgentLabel =>
-      _harnessId == null ? agentLabel : '$harnessLabel · $agentLabel';
+      harnessId == null ? agentLabel : '$harnessLabel · $agentLabel';
   String get launchProjectLabel =>
       '$machineLabel:${needsProject ? "Choose project" : projectLabel}';
   String labelOf(String id) => currentHarnessName(
@@ -1655,9 +1777,40 @@ class NewHarnessController extends ChangeNotifier {
   String? _homeOf(String id) =>
       app.stateOf(id)?.isLocalMachine == true ? _home : _homes[id];
 
+  p.Context _pathsFor(String id, [String? hint]) {
+    if (app.stateOf(id)?.isLocalMachine == true) return p.context;
+    // The machine model has no OS field. Its own home response (or a known
+    // project path before that response) owns the syntax, never this host.
+    // A relative query carries no style evidence over the committed project.
+    final absoluteHint =
+        hint != null &&
+            (p.posix.isAbsolute(hint) ||
+                p.windows.isAbsolute(hint) && !p.windows.isRootRelative(hint))
+        ? hint
+        : null;
+    final ownerPath =
+        _homes[id] ??
+        absoluteHint ??
+        (id == _machineId ? _project.folder : _projectsByMachine[id]?.folder);
+    return ownerPath != null &&
+            p.windows.isAbsolute(ownerPath) &&
+            !p.windows.isRootRelative(ownerPath)
+        ? p.windows
+        : p.posix;
+  }
+
   String tildePath(String path, [String? machineId]) {
-    final home = _homeOf(machineId ?? _machineId);
+    final id = machineId ?? _machineId;
+    final home = _homeOf(id);
     if (home == null) return path;
+    final paths = _pathsFor(id, path);
+    if (paths.style == p.Style.windows) {
+      if (paths.equals(path, home)) return '~';
+      if (paths.isWithin(home, path)) {
+        return '~/${paths.relative(path, from: home).replaceAll('\\', '/')}';
+      }
+      return path;
+    }
     return path == home
         ? '~'
         : path.startsWith('$home/')
@@ -1678,38 +1831,38 @@ class NewHarnessController extends ChangeNotifier {
     NewHarnessField.projectName => 'Project name',
     NewHarnessField.projectRepository => 'GitHub URL',
     NewHarnessField.mode => 'How much it may do without asking',
-    NewHarnessField.profile => 'Find a Codex profile',
+    NewHarnessField.profile => 'Find an account',
   };
 
   // ---- moving along the line ----------------------------------------------
 
-  ({NewHarnessField field, String query, String? agentPreview}) _machineOrigin =
-      (field: NewHarnessField.launch, query: '', agentPreview: null);
+  ({NewHarnessField field, String query}) _machineOrigin = (
+    field: NewHarnessField.launch,
+    query: '',
+  );
 
-  void focusField(NewHarnessField next, {bool previewAgent = false}) {
+  void focusField(NewHarnessField next) {
     if (locked) return;
-    // Form fields edit the saved agent. Only an explicit nested setting may
-    // use the agent currently being previewed in the choices list.
-    if (!previewAgent) _agentPreview = null;
+    // Form fields edit the saved agent, never the one previewed in the choices list.
+    _agentPreview = null;
     if (field == next || !_supportsField(next)) return;
     _visibleFolder = folderRefreshError = null;
     if (next == NewHarnessField.machine) {
-      _machineOrigin = (
-        field: field,
-        query: query,
-        agentPreview: _agentPreview,
-      );
+      _machineOrigin = (field: field, query: query);
     }
     if (next == NewHarnessField.mode || next == NewHarnessField.profile) {
-      if (field != NewHarnessField.agent) _agentPreview = null;
+      // A list that did not load is asked for again each time Account opens.
+      if (next == NewHarnessField.profile &&
+          !_profilesLoaded &&
+          !loadingProfiles) {
+        _profilesMachine = null;
+      }
       _agentSettingsOrigin = (
         field: field == NewHarnessField.agent
             ? NewHarnessField.agent
             : NewHarnessField.launch,
         query: field == NewHarnessField.agent ? query : '',
       );
-    } else {
-      _agentPreview = null;
     }
     if (field == NewHarnessField.projectMenu) _projectFilter = query;
     if (next == NewHarnessField.projectMenu &&
@@ -1873,7 +2026,7 @@ class NewHarnessController extends ChangeNotifier {
       return false;
     }
     if (field == NewHarnessField.profile && option.machineId != _machineId) {
-      warn('Choose a Codex profile on $machineLabel. The machine has changed.');
+      warn('Choose an account on $machineLabel. The machine has changed.');
       return false;
     }
     if (field == NewHarnessField.projectMenu && option.machineId != null) {
@@ -1901,7 +2054,7 @@ class NewHarnessController extends ChangeNotifier {
 
   /// The answers cannot change: a create is running, or one whose reply was
   /// lost has still to be checked on.
-  bool get locked => busy || checking || linkingProfile;
+  bool get locked => busy || checking;
 
   /// Lists always choose. The launch menu and optional task prompt start.
   bool get returnCreates =>
@@ -1913,7 +2066,7 @@ class NewHarnessController extends ChangeNotifier {
   /// wears the ✓, as the current folder and branch do in an editor's pickers.
   bool isCurrent(NewHarnessOption option) => switch (field) {
     NewHarnessField.launch || NewHarnessField.task => false,
-    NewHarnessField.harness => option.id == (_harnessId ?? _engine),
+    NewHarnessField.harness => option.id == (harnessId ?? _engine),
     NewHarnessField.agent => option.id == _engine,
     NewHarnessField.model =>
       option.id == (_model == null ? defaultModelId : _modelId(_model!)),
@@ -1929,9 +2082,10 @@ class NewHarnessController extends ChangeNotifier {
     NewHarnessField.mode => option.id == _settingsMode,
     NewHarnessField.profile =>
       option.id ==
-          (_settingsProfile == null
-              ? defaultProfileId
-              : 'profile:${_settingsProfile!.path}'),
+          switch (_settingsProfile ?? _profileInUse) {
+            final profile? => 'profile:${profile.path}',
+            null => defaultProfileId,
+          },
   };
   bool _isCurrent(NewHarnessOption option) => isCurrent(option);
 
@@ -1945,16 +2099,26 @@ class NewHarnessController extends ChangeNotifier {
   static const guestWorkspaceId = 'project:guest-workspace';
   static const guestFolderId = 'project:guest-folder:';
   static const repositoryId = 'project:repository';
+
+  /// The one action a pasted path or GitHub link gets at the top of the
+  /// project menu (docs/plans/2026-10-30-new-harness-paste-path-or-repository.md).
+  static const pasteOpenId = 'project:paste:open';
+  static const pasteBrowseId = 'project:paste:browse';
+  static const pasteInvalidId = 'project:paste:invalid';
+  static const cloneId = 'project:clone';
+  static const _pasteIds = {
+    pasteOpenId,
+    pasteBrowseId,
+    pasteInvalidId,
+    cloneId,
+  };
   static const storeId = 'agent:store';
   static const codingId = 'harness:coding';
   static const defaultModelId = 'model:subscription';
   static const manageModelsId = 'model:manage';
   static const refreshModelsId = 'model:refresh';
-  static const permissionsId = 'agent:permissions';
-  static const profileId = 'agent:profile';
   static const defaultProfileId = 'profile:default';
-  static const refreshProfilesId = 'profile:refresh';
-  static const linkProfileId = 'profile:link';
+  static const retryProfilesId = 'profile:retry';
   static const _store = NewHarnessOption(
     id: storeId,
     synthetic: true,
@@ -1993,52 +2157,51 @@ class NewHarnessController extends ChangeNotifier {
       if (_project.generated != null) _project = _generatedProject();
     }
     _restorePermissionMode();
-    if (saved == null || saved.engine != _engine || isTerminal) return;
+    if (saved == null || saved.engine != _engine || _noAgentSetup) return;
     if (!_modelTouched) {
       _model = saved.model;
       if (_model != null) unawaited(refreshModels());
     }
-    if (!_profileChosen &&
-        saved.profileMachineId == _machineId &&
-        _engine == 'codex' &&
-        _model == null) {
-      _profile = saved.profile;
-      _profileChosen = true;
-      if (_profile != null) unawaited(refreshProfiles());
-    }
   }
 
-  List<NewHarnessOption> _projectMenu() => asGuest
-      ? _guestPlaces()
-      : [
-          if (!_desktopChoices)
-            const NewHarnessOption(
-              id: repositoryId,
-              synthetic: true,
-              title: 'Clone Repository',
-              detail: 'Paste a GitHub repository URL',
-            ),
-          const NewHarnessOption(
-            id: existingProjectId,
-            synthetic: true,
-            title: 'Open Folder',
-            detail: 'Enter a path or browse folders',
-          ),
-          const NewHarnessOption(
-            id: newProjectId,
-            synthetic: true,
-            title: 'New Folder',
-            detail: 'Name a new folder',
-          ),
-          if (_desktopChoices)
-            const NewHarnessOption(
-              id: repositoryId,
-              synthetic: true,
-              title: 'GitHub',
-              detail: 'Clone a GitHub repository',
-            ),
-          ..._ranked(_recentProjects()),
-        ];
+  List<NewHarnessOption> _projectMenu() {
+    if (asGuest) return _guestPlaces();
+    final recent = _ranked(_recentProjects());
+    var pasted = _pasteAction();
+    // A half-typed path a recent project matches is that project: Browse
+    // would take the highlight from the answer already on screen.
+    if (pasted?.id == pasteBrowseId && recent.isNotEmpty) pasted = null;
+    return [
+      ?pasted,
+      if (!_desktopChoices)
+        const NewHarnessOption(
+          id: repositoryId,
+          synthetic: true,
+          title: 'Clone Repository',
+          detail: 'Paste a GitHub repository URL',
+        ),
+      const NewHarnessOption(
+        id: existingProjectId,
+        synthetic: true,
+        title: 'Open Folder',
+        detail: 'Enter a path or browse folders',
+      ),
+      const NewHarnessOption(
+        id: newProjectId,
+        synthetic: true,
+        title: 'New Folder',
+        detail: 'Name a new folder',
+      ),
+      if (_desktopChoices)
+        const NewHarnessOption(
+          id: repositoryId,
+          synthetic: true,
+          title: 'GitHub',
+          detail: 'Clone a GitHub repository',
+        ),
+      ...recent,
+    ];
+  }
 
   /// Takes the highlighted row as this field's answer and moves along.
   void accept([NewHarnessOption? row]) {
@@ -2050,19 +2213,6 @@ class NewHarnessController extends ChangeNotifier {
       warn('Choose an agent compatible with $harnessLabel on $machineLabel.');
       return;
     }
-    if (option?.id == permissionsId) {
-      focusField(NewHarnessField.mode, previewAgent: true);
-      return;
-    }
-    if (option?.id == profileId) {
-      focusField(NewHarnessField.profile, previewAgent: true);
-      return;
-    }
-    if (option?.id == refreshProfilesId) {
-      unawaited(refreshProfiles());
-      return;
-    }
-    if (option?.id == linkProfileId) return;
     if (option?.id == changeMachineId) {
       focusField(NewHarnessField.machine);
       return;
@@ -2080,6 +2230,12 @@ class NewHarnessController extends ChangeNotifier {
       return;
     }
     if (option?.id == browseId) return;
+    if (option?.id == pasteBrowseId) {
+      final typed = query.trim();
+      focusField(NewHarnessField.project);
+      setQuery(typed);
+      return;
+    }
     if (option == null) {
       // Return is never silent: nothing matched, so say so and how to go on.
       error = field == NewHarnessField.projectName && query.trim().isEmpty
@@ -2139,8 +2295,6 @@ class NewHarnessController extends ChangeNotifier {
             field == NewHarnessField.machine ||
             field == NewHarnessField.mode ||
             field == NewHarnessField.profile ||
-            selected?.id == permissionsId ||
-            selected?.id == profileId ||
             selected?.id == changeMachineId ||
             selected?.id == newProjectId)) {
       accept();
@@ -2180,7 +2334,9 @@ class NewHarnessController extends ChangeNotifier {
   void _apply(NewHarnessOption option) {
     switch (field) {
       case NewHarnessField.harness:
-        if (isHarnessId(option.id) && option.id != codingId) {
+        if (isFinderEngine(option.id)) {
+          _selectFinder();
+        } else if (isHarnessId(option.id) && option.id != codingId) {
           _selectHarness(option.id);
         } else {
           _selectHarness(null);
@@ -2240,7 +2396,7 @@ class NewHarnessController extends ChangeNotifier {
     _engine = engine;
     if (changed && _desktopChoices && !_modelTouched) _model = null;
     if (changed) _restorePermissionMode();
-    if (isTerminal) _model = null;
+    if (_noAgentSetup) _model = null;
     if (changed &&
         _harnessId == null &&
         _project.generated != null &&
@@ -2259,6 +2415,7 @@ class NewHarnessController extends ChangeNotifier {
   void _selectHarness(String? id) {
     _selectionTouched = true;
     _harnessId = id;
+    _finder = false;
     _installing = null;
     _selectEngine(
       _desktopChoices
@@ -2270,6 +2427,24 @@ class NewHarnessController extends ChangeNotifier {
       unawaited(_refreshGeneratedProject());
     }
   }
+
+  /// The Finder keeps the agent already chosen as its chat when it can run
+  /// one; otherwise the box's own first choice.
+  void _selectFinder() {
+    _selectionTouched = true;
+    _harnessId = null;
+    _installing = null;
+    _finder = true;
+    if (!compatibleEngines.contains(_engine)) {
+      _selectEngine(_finderChat(_initialEngine(null)));
+    }
+  }
+
+  /// [candidate] when a Finder's chat can run it — an agent, not the cloud or
+  /// a bare shell — else the agent signed in here, else the product default.
+  String _finderChat(String candidate) => compatibleEngines.contains(candidate)
+      ? candidate
+      : _accountAgent() ?? defaultHarnessEngine;
 
   void _selectMachine(String id) {
     _installing = null;
@@ -2287,8 +2462,12 @@ class NewHarnessController extends ChangeNotifier {
     _profileChosen = false;
     _agentPreview = null;
     _resetProfiles();
+    unawaited(app.accounts.refresh(id));
     _machineRevision++;
     _listDebounce?.cancel();
+    _hiddenFolderDebounce?.cancel();
+    _hiddenFolders.clear();
+    _hiddenFolderAsked = null;
     _listings.clear();
     _loadingFolders.clear();
     _visibleFolder = folderRefreshError = null;
@@ -2306,7 +2485,7 @@ class NewHarnessController extends ChangeNotifier {
 
   NewHarnessProject _generatedProject() => NewHarnessProject.generated(
     ProjectFolderRequest.generated(
-      label: _harnessId == null ? engineIdentity(_engine).label : harnessLabel,
+      label: harnessId == null ? engineIdentity(_engine).label : harnessLabel,
       at: _now(),
       // Only a task the agent will actually be sent names the project.
       task: takesTask ? task : null,
@@ -2324,7 +2503,7 @@ class NewHarnessController extends ChangeNotifier {
     try {
       final home = await _ensureHome(id);
       if (home == null) return;
-      final root = p.join(home, 'harnesses');
+      final root = _pathsFor(id, home).join(home, 'harnesses');
       final List<String> names;
       if (app.stateOf(id)?.isLocalMachine == true) {
         names = await Isolate.run(
@@ -2381,12 +2560,14 @@ class NewHarnessController extends ChangeNotifier {
   }
 
   List<LocalCodexProfile> _profiles = const [];
+
+  /// The accounts there were as [_profiles] were asked for.
+  Set<String> _profilesFor = const {};
   bool _profilesLoaded = false;
   String? _profilesMachine;
   int _profileRevision = 0;
   int _profileRequest = 0;
   bool loadingProfiles = false;
-  bool linkingProfile = false;
 
   void _resetProfiles() {
     _profiles = const [];
@@ -2394,10 +2575,11 @@ class NewHarnessController extends ChangeNotifier {
     _profilesMachine = null;
     _profileRevision++;
     _profileRequest++;
-    loadingProfiles = linkingProfile = false;
+    loadingProfiles = false;
   }
 
-  Future<void> refreshProfiles() async {
+  /// Reads the folders of the computer's accounts: as Account opens, at Start, and from Account's Try again.
+  Future<void> loadProfiles() async {
     if (_disposed || locked || loadingProfiles || !supportsProfiles) return;
     final machine = _machineId;
     final revision = _profileRevision;
@@ -2407,6 +2589,7 @@ class NewHarnessController extends ChangeNotifier {
         revision == _profileRevision &&
         request == _profileRequest;
     _profilesMachine = machine;
+    final accounts = _codexAccountIds;
     loadingProfiles = true;
     _profilesLoaded = false;
     error = null;
@@ -2426,11 +2609,11 @@ class NewHarnessController extends ChangeNotifier {
         for (final raw in result['profiles'] as List? ?? const [])
           LocalCodexProfile.fromJson(Map<String, dynamic>.from(raw as Map)),
       ];
+      _profilesFor = accounts;
       _profilesLoaded = true;
     } catch (_) {
       if (current() && field == NewHarnessField.profile) {
-        error =
-            'Could not load Codex profiles on $machineLabel. Choose Refresh profiles to retry.';
+        error = 'Could not load accounts on $machineLabel. Try again.';
       }
     } finally {
       if (current()) {
@@ -2440,88 +2623,43 @@ class NewHarnessController extends ChangeNotifier {
     }
   }
 
-  Future<void> linkProfile(String path) async {
-    if (_disposed ||
-        locked ||
-        !supportsProfiles ||
-        field != NewHarnessField.profile) {
-      return;
-    }
-    final revision = _profileRevision;
-    bool current() => !_disposed && revision == _profileRevision;
-    linkingProfile = true;
-    error = null;
-    _refresh();
-    try {
-      final result = await app.linkCodexProfile(_machineId, path);
-      if (!current()) return;
-      if (result['error'] != null || result['profile'] is! Map) {
-        throw StateError('Profile unavailable');
-      }
-      _selectEngine(_settingsEngine);
-      _profile = LocalCodexProfile.fromJson(
-        Map<String, dynamic>.from(result['profile'] as Map),
-      );
-      _profileChosen = true;
-      _profiles = [..._profiles, _profile!];
-      linkingProfile = false;
-      _returnFromAgentSettings(accepted: true);
-    } catch (_) {
-      if (current()) {
-        error =
-            'Could not link this Codex profile folder on $machineLabel. Try another folder.';
-      }
-    } finally {
-      if (current()) {
-        linkingProfile = false;
-        _refresh();
-      }
-    }
-  }
+  /// The last read of the accounts' folders failed: Account offers to try again, in place.
+  bool get _profilesFailed =>
+      supportsProfiles &&
+      _profilesMachine == _machineId &&
+      !_profilesLoaded &&
+      !loadingProfiles;
 
-  List<NewHarnessOption> _profileOptions() {
-    final choices = <String, LocalCodexProfile>{
-      if (supportsProfiles) ...{
-        for (final profile in [..._profiles, ?_settingsProfile])
-          profile.path: profile,
-      },
-    };
-    return [
-      if (supportsProfiles) ...[
-        const NewHarnessOption(
-          id: linkProfileId,
-          title: 'Link profile folder…',
-          synthetic: true,
-        ),
-        NewHarnessOption(
-          id: refreshProfilesId,
-          title: loadingProfiles ? 'Loading profiles…' : 'Refresh profiles',
-          synthetic: true,
-          enabled: !loadingProfiles,
-        ),
-      ],
-      ..._ranked([
-        NewHarnessOption(
-          id: defaultProfileId,
-          title: 'Default profile',
-          detail: 'Use Codex’s default account on $machineLabel',
-          machineId: _machineId,
-        ),
-        for (final profile in choices.values)
+  /// That computer's Codex accounts by name, System default first: never a folder (#5898).
+  List<NewHarnessOption> _profileOptions() => [
+    ..._ranked([
+      NewHarnessOption(
+        id: defaultProfileId,
+        title: kSystemDefault,
+        machineId: _machineId,
+      ),
+      if (supportsProfiles)
+        for (final account in accountFolders(
+          app.accounts.of(_machineId),
+          AccountEngine.codex,
+          _profiles,
+        ))
           NewHarnessOption(
-            id: 'profile:${profile.path}',
-            title: profile.label,
-            detail: profile.path,
-            profile: profile,
+            id: 'profile:${account.path}',
+            title: account.label,
+            profile: account,
             machineId: _machineId,
-            enabled:
-                !_profilesLoaded ||
-                _profiles.any((available) => available.path == profile.path),
-            why: 'This profile is unavailable. Choose a profile.',
+            enabled: account.why == null,
+            why: account.why,
           ),
-      ]),
-    ];
-  }
+    ]),
+    if (_profilesFailed)
+      const NewHarnessOption(
+        id: retryProfilesId,
+        title: kTryAgain,
+        synthetic: true,
+      ),
+  ];
 
   String _projectFilter = '';
   bool _editingSuggestedProject = false;
@@ -2536,7 +2674,7 @@ class NewHarnessController extends ChangeNotifier {
 
   void _returnFromMachine({bool changed = false}) {
     field = _machineOrigin.field;
-    _agentPreview = _machineOrigin.agentPreview;
+    _agentPreview = null;
     // A path filter belongs to its machine; a task, name, or URL can travel.
     query =
         changed &&
@@ -2546,7 +2684,7 @@ class NewHarnessController extends ChangeNotifier {
         : _machineOrigin.query;
     _cycle = null;
     error = null;
-    _refresh(resetCursor: true, agentSelection: _agentPreview);
+    _refresh(resetCursor: true);
   }
 
   /// Escape closes a nested machine chooser before it closes the agent draft.
@@ -2607,7 +2745,10 @@ class NewHarnessController extends ChangeNotifier {
       }
       return query;
     }
-    final slash = query.lastIndexOf('/');
+    final paths = _pathsFor(_machineId, query);
+    final slash = paths.style == p.Style.windows
+        ? max(query.lastIndexOf('/'), query.lastIndexOf('\\'))
+        : query.lastIndexOf('/');
     final typedParent =
         _cycle?.typedParent ?? (slash < 0 ? '' : query.substring(0, slash + 1));
     final stem =
@@ -2634,7 +2775,10 @@ class NewHarnessController extends ChangeNotifier {
       common = common.substring(0, i);
     }
     if (names.length == 1) {
-      final text = '$typedParent${names.single}/';
+      final separator = paths.style == p.Style.windows && slash >= 0
+          ? query[slash]
+          : '/';
+      final text = '$typedParent${names.single}$separator';
       setQuery(text);
       return text;
     }
@@ -2809,7 +2953,9 @@ class NewHarnessController extends ChangeNotifier {
         : kept >= 0
         ? kept
         : field == NewHarnessField.projectMenu
-        ? (firstProject >= 0
+        ? (options.isNotEmpty && _pasteIds.contains(options.first.id)
+              ? 0
+              : firstProject >= 0
               ? firstProject
               : options.indexWhere((option) => option.id == existingProjectId))
         : query.isEmpty && now >= 0
@@ -2825,7 +2971,7 @@ class NewHarnessController extends ChangeNotifier {
     if (field == NewHarnessField.profile &&
         supportsProfiles &&
         _profilesMachine != _machineId) {
-      unawaited(refreshProfiles());
+      unawaited(loadProfiles());
     }
   }
 
@@ -3065,6 +3211,7 @@ class NewHarnessController extends ChangeNotifier {
             'fo',
             'pi',
             'hermes',
+            'openclaw',
             'commandcode',
             'muse',
             ...engines,
@@ -3077,18 +3224,18 @@ class NewHarnessController extends ChangeNotifier {
             'autonomous/strudel',
             'autonomous/typst',
             ...harnesses,
+            kFinderEngine,
             kTerminalEngine,
           ])
             if (isHarnessId(id)
                 ? _offered(id)
                 : engines.contains(id) ||
                       isCloudAgentId(id) ||
+                      id == kFinderEngine ||
                       id == kTerminalEngine)
               isHarnessId(id) ? operationId(id) : id,
         })
-          isHarnessId(id)
-              ? row(id)
-              : NewHarnessOption(id: id, title: labelOf(id), engine: id),
+          isHarnessId(id) ? row(id) : _engineOption(id),
       ]);
     }
     return _ranked([
@@ -3097,9 +3244,10 @@ class NewHarnessController extends ChangeNotifier {
         _engine,
         ...app.agentPreference.recent.where((id) => !isHarnessId(id)),
         for (final engine in allEngines) engine.id,
+        kFinderEngine,
         kTerminalEngine,
       })
-        NewHarnessOption(id: id, title: labelOf(id), engine: id),
+        _engineOption(id),
       for (final id in rest.where(installed)) row(id),
       for (final id in rest.where((id) => !installed(id))) row(id),
     ]);
@@ -3110,11 +3258,24 @@ class NewHarnessController extends ChangeNotifier {
       _engine,
       ...app.agentPreference.recent,
       for (final identity in allEngines) identity.id,
+      kFinderEngine,
       kTerminalEngine,
     })
-      if (!isHarnessId(id) && compatibleEngines.contains(id))
-        NewHarnessOption(id: id, title: labelOf(id), engine: id, detail: ''),
+      if (!isHarnessId(id) && compatibleEngines.contains(id)) _engineOption(id),
   ]);
+
+  /// An agent's row. The Finder reads this computer's disk, so on any other
+  /// machine its row says so instead of opening.
+  NewHarnessOption _engineOption(String id) {
+    final finderElsewhere = isFinderEngine(id) && !canOpenFinderOn(_machine);
+    return NewHarnessOption(
+      id: id,
+      title: labelOf(id),
+      engine: id,
+      enabled: !finderElsewhere,
+      why: finderElsewhere ? kFinderElsewhere : null,
+    );
+  }
 
   /// Whether [machine] can be given work now — the same test that enables
   /// its row below.
@@ -3178,25 +3339,39 @@ class NewHarnessController extends ChangeNotifier {
       text.startsWith('./') ||
       text.startsWith('../') ||
       text == '.' ||
-      text == '..';
+      text == '..' ||
+      (_pathsFor(_machineId, text).style == p.Style.windows &&
+          (p.windows.isAbsolute(text) ||
+              text.startsWith('.\\') ||
+              text.startsWith('..\\')));
 
   String _expand(String text) {
     final home = _homeOf(_machineId);
+    final paths = _pathsFor(_machineId, text);
     if (home != null) {
       if (text == '~') return home;
       // `~/` keeps its slash: joined with nothing it came back as the home
       // folder itself, which then read as "the folder `me` under /home" — the
       // list showed one row, your own home, and Tab completed to `~/me/`.
-      if (text == '~/') return '$home/';
-      if (text.startsWith('~/')) return p.join(home, text.substring(2));
+      if (text == '~/' || paths.style == p.Style.windows && text == '~\\') {
+        return '$home${text.substring(1)}';
+      }
+      if (text.startsWith('~/') ||
+          paths.style == p.Style.windows && text.startsWith('~\\')) {
+        return paths.join(home, text.substring(2));
+      }
     }
     // `./x` and `../x` are relative to the project the line already names —
     // the box's only "here" — and to home when it names none.
     if (text.startsWith('.')) {
       final here = _project.folder ?? home;
       if (here != null) {
-        final trailing = text.endsWith('/') ? '/' : '';
-        return '${p.normalize(p.join(here, text))}$trailing';
+        final trailing = text.endsWith('/')
+            ? '/'
+            : paths.style == p.Style.windows && text.endsWith('\\')
+            ? '\\'
+            : '';
+        return '${paths.normalize(paths.join(here, text))}$trailing';
       }
     }
     return text;
@@ -3207,7 +3382,9 @@ class NewHarnessController extends ChangeNotifier {
     final seen = <String>{};
     // Worktrees Start made are temporary: their repository is the project.
     final home = _homeOf(id);
-    final worktrees = home == null ? null : p.join(home, 'harnesses/worktrees');
+    final worktrees = home == null
+        ? null
+        : _pathsFor(id, home).join(home, 'harnesses/worktrees');
     for (final folder in [
       if (id == _machineId) ?_project.folder,
       ...app.projectHistory.recent(id),
@@ -3218,16 +3395,17 @@ class NewHarnessController extends ChangeNotifier {
           if (!isInternalLaunchHarness(agent.dsh))
             ?machine.projectOf(agent)?.cwd,
     ]) {
-      if (!p.isAbsolute(folder) ||
+      final paths = _pathsFor(id, folder);
+      if (!paths.isAbsolute(folder) ||
           isInternalLaunchFolder(folder) ||
           folder.length > 4096 ||
           RegExp(r'[\x00-\x1f\x7f]').hasMatch(folder) ||
           folder != _project.folder &&
-              (worktrees != null && p.isWithin(worktrees, folder) ||
+              (worktrees != null && paths.isWithin(worktrees, folder) ||
                   folder.contains('/harnesses/worktrees/'))) {
         continue;
       }
-      if (seen.add(p.normalize(folder))) yield folder;
+      if (seen.add(paths.normalize(folder))) yield folder;
     }
   }
 
@@ -3242,10 +3420,14 @@ class NewHarnessController extends ChangeNotifier {
       final folders = _recentProjectFolders(id).toList();
       final names = <String, int>{};
       for (final folder in folders) {
-        names.update(p.basename(folder), (n) => n + 1, ifAbsent: () => 1);
+        names.update(
+          _pathsFor(id, folder).basename(folder),
+          (n) => n + 1,
+          ifAbsent: () => 1,
+        );
       }
       for (final folder in folders) {
-        final name = p.basename(folder);
+        final name = _pathsFor(id, folder).basename(folder);
         result.add(
           NewHarnessOption(
             id: 'project:$id:$folder',
@@ -3281,7 +3463,8 @@ class NewHarnessController extends ChangeNotifier {
     // Resolve the owning machine's home before offering an existing name.
     // The daemon still reserves a fresh name atomically on submission.
     final root = _expand('~/harnesses');
-    if (slug != null && p.isAbsolute(root)) {
+    final paths = _pathsFor(_machineId, root);
+    if (slug != null && paths.isAbsolute(root)) {
       if (_visibleFolder != root) {
         _visibleFolder = root;
         _requestListing(root);
@@ -3294,7 +3477,7 @@ class NewHarnessController extends ChangeNotifier {
         .firstOrNull;
     final existingFolder = existingName == null || keepSuggestion
         ? null
-        : p.join(root, existingName);
+        : paths.join(root, existingName);
     return [
       if (typed.isNotEmpty)
         NewHarnessOption(
@@ -3322,17 +3505,146 @@ class NewHarnessController extends ChangeNotifier {
 
   List<NewHarnessOption> _repositoryOptions() {
     final repository = GitHubRepository.parse(query.trim());
-    return [
-      if (repository != null)
-        NewHarnessOption(
-          id: 'project:clone',
+    return [?(repository == null ? null : _cloneRow(repository))];
+  }
+
+  /// What a pasted path or GitHub link offers, or null for a search. A bare
+  /// `owner/repo` is a search here: `team/api` is as likely a folder name.
+  NewHarnessOption? _pasteAction() {
+    final typed = query.trim();
+    if (typed.isEmpty) return null;
+    if (_isPath(typed)) return _pathAction(typed);
+    if (!typed.contains('github.com/') &&
+        !RegExp(r'^git@[^:/\s]+:').hasMatch(typed)) {
+      return null;
+    }
+    final repository = GitHubRepository.parse(typed);
+    if (repository == null) {
+      return const NewHarnessOption(
+        id: pasteInvalidId,
+        synthetic: true,
+        title: 'Not a repository link',
+        detail: 'Use github.com/owner/repo',
+        enabled: false,
+        why: 'Use a link to a repository, like github.com/owner/repo.',
+      );
+    }
+    return _cloneRow(repository);
+  }
+
+  /// Open for a path that names a folder, else Browse, which goes on in the
+  /// Open Folder prompt with what was typed.
+  NewHarnessOption _pathAction(String typed) {
+    final full = _expand(typed);
+    final paths = _pathsFor(_machineId, full);
+    final trailing =
+        full.endsWith('/') ||
+        paths.style == p.Style.windows && full.endsWith('\\');
+    final parent = !paths.isAbsolute(full)
+        ? null
+        : trailing
+        ? paths.normalize(full)
+        : paths.dirname(full);
+    final names = parent == null ? null : _listings[parent];
+    if (parent != null && names == null) _requestListing(parent);
+    final name = paths.basename(full);
+    final hidden =
+        !trailing &&
+        parent != null &&
+        _machine?.isLocalMachine != true &&
+        name.startsWith('.') &&
+        name != '.' &&
+        name != '..';
+    if (hidden && !_hiddenFolders.contains(full)) _askAboutHiddenFolder(full);
+    if (!trailing &&
+        (_hiddenFolders.contains(full) || names?.contains(name) == true)) {
+      return NewHarnessOption(
+        id: pasteOpenId,
+        synthetic: true,
+        title: 'Open ${tildePath(full)}',
+        detail: 'Folder on $machineLabel',
+        project: NewHarnessProject.folder(full, exact: true),
+        machineId: _machineId,
+      );
+    }
+    final shown = parent == null ? typed : tildePath(parent);
+    return NewHarnessOption(
+      id: pasteBrowseId,
+      synthetic: true,
+      title:
+          'Browse ${shown.endsWith(paths.separator) ? shown : '$shown${paths.separator}'}',
+      detail: 'Choose a folder on $machineLabel',
+    );
+  }
+
+  /// Reads this computer's `~/.ssh/config` for a pasted alias. A test gives
+  /// its own, so no suite reads the developer's.
+  @visibleForTesting
+  SshHosts sshHosts = SshHosts();
+
+  /// What each pasted alias stands for on this computer; absent until it is
+  /// asked about.
+  final _aliasHosts = <String, String>{};
+
+  Future<void> _resolveAlias(String alias) async {
+    final host = await sshHosts.resolveHost(alias);
+    if (_disposed) return;
+    // ssh that cannot say (a timeout, no ssh) has not called it another host:
+    // it stays offered, and the launch reads it again and says what went wrong.
+    if (host != null) _aliasHosts[alias] = host;
+    if (field == NewHarnessField.projectMenu ||
+        field == NewHarnessField.projectRepository) {
+      _refresh();
+    }
+  }
+
+  /// Cloning [repository] where the harness will run, with the account it
+  /// goes through: an SSH alias, or the other computer's own GitHub access.
+  /// Another computer's aliases are its daemon's to check, at launch.
+  NewHarnessOption _cloneRow(GitHubRepository repository) {
+    if (isTerminal) {
+      return NewHarnessOption(
+        id: pasteInvalidId,
+        synthetic: true,
+        title: "A terminal can't clone",
+        detail: 'Choose an agent to clone ${repository.slug}',
+        enabled: false,
+        why: 'Choose an agent to clone ${repository.slug}.',
+      );
+    }
+    final alias = repository.alias;
+    final local = _machine?.isLocalMachine == true;
+    if (local && alias != null) {
+      final host = _aliasHosts[alias];
+      if (host == null) {
+        // Offered as GitHub until ssh says otherwise: no flicker for the
+        // usual alias, and a launch checks again before it clones.
+        _aliasHosts[alias] = 'github.com';
+        unawaited(_resolveAlias(alias));
+      } else if (!isGitHubHost(host)) {
+        return NewHarnessOption(
+          id: pasteInvalidId,
           synthetic: true,
-          title: 'Clone ${repository.name}',
-          detail: location('~/harnesses/${repository.name}'),
-          project: NewHarnessProject.clone(repository),
-          machineId: _machineId,
-        ),
-    ];
+          title: "$alias isn't a GitHub host",
+          detail: 'Only GitHub repositories can be cloned here',
+          enabled: false,
+          why: '$alias does not lead to github.com on this computer.',
+        );
+      }
+    }
+    return NewHarnessOption(
+      id: cloneId,
+      synthetic: true,
+      title: 'Clone ${repository.slug}',
+      detail: [
+        if (alias != null) 'over SSH as $alias',
+        local
+            ? 'into ${location('~/harnesses/${repository.name}')}'
+            : 'on $machineLabel · uses that computer’s GitHub access',
+      ].join(' · '),
+      project: NewHarnessProject.clone(repository),
+      machineId: _machineId,
+    );
   }
 
   /// The most folders one listing offers. `node_modules` has five thousand; a
@@ -3352,16 +3664,20 @@ class NewHarnessController extends ChangeNotifier {
   /// zsh's path completion: the folders under what has been typed so far.
   List<NewHarnessOption> _pathOptions(String typed) {
     final full = _expand(typed);
-    if (!p.isAbsolute(full)) {
+    final paths = _pathsFor(_machineId, full);
+    if (!paths.isAbsolute(full)) {
       _visibleFolder = folderRefreshError = null;
       total = 0;
       return [_browse, _changeMachine];
     }
-    final slash = full.lastIndexOf('/');
-    final parent = slash <= 0 ? '/' : full.substring(0, slash);
+    final trailing =
+        full.endsWith('/') ||
+        paths.style == p.Style.windows && full.endsWith('\\');
+    final parent = trailing ? paths.normalize(full) : paths.dirname(full);
     // While Tab is cycling the candidates, the line holds one of them but the
     // list stays the list of the stem that was typed — a completion menu.
-    final stem = (_cycle?.stem ?? full.substring(slash + 1)).toLowerCase();
+    final stem = (_cycle?.stem ?? (trailing ? '' : paths.basename(full)))
+        .toLowerCase();
     final names = _listings[parent];
     if (_visibleFolder != parent) {
       _visibleFolder = parent;
@@ -3389,7 +3705,7 @@ class NewHarnessController extends ChangeNotifier {
       if (stem.isEmpty && parent != '/')
         NewHarnessOption(
           id: 'project:$parent',
-          title: p.basename(parent),
+          title: paths.basename(parent),
           detail: 'Use ${location(parent)}',
           project: NewHarnessProject.folder(parent, exact: true),
           synthetic: true,
@@ -3401,7 +3717,7 @@ class NewHarnessController extends ChangeNotifier {
       offered++;
       if (!name.toLowerCase().startsWith(stem)) continue;
       if (++matched > maxPathRows) continue;
-      final folder = p.join(parent, name);
+      final folder = paths.join(parent, name);
       rows.add(
         NewHarnessOption(
           id: 'project:$folder',
@@ -3430,7 +3746,11 @@ class NewHarnessController extends ChangeNotifier {
       try {
         final answer = await app.listRemoteFolder(id, null);
         final home = answer['path'];
-        if (_disposed || home is! String || !p.isAbsolute(home)) return null;
+        if (_disposed ||
+            home is! String ||
+            !_pathsFor(id, home).isAbsolute(home)) {
+          return null;
+        }
         _homes[id] = home;
         if (id == _machineId) _refresh();
         return home;
@@ -3439,6 +3759,43 @@ class NewHarnessController extends ChangeNotifier {
         return null;
       }
     });
+  }
+
+  static const _startingLine = 'Starting harness…';
+
+  /// Folders another computer has said are there though their parent's listing
+  /// leaves them out: fs_list_dir (cli fsBrowse.ts) hides dot folders, so each
+  /// is asked about by its own path. Not a [_listings] entry: a failed listing
+  /// is kept there as empty, and here that would read as a folder.
+  final _hiddenFolders = <String>{};
+  Timer? _hiddenFolderDebounce;
+
+  /// The folder last asked about. A refresh runs the path row again, and the
+  /// parent's listing arriving is one: without this each pushed the question
+  /// back, or asked it twice.
+  String? _hiddenFolderAsked;
+
+  void _askAboutHiddenFolder(String folder) {
+    if (_hiddenFolderAsked == folder) return;
+    _hiddenFolderAsked = folder;
+    _hiddenFolderDebounce?.cancel();
+    _hiddenFolderDebounce = Timer(
+      const Duration(milliseconds: 80),
+      () => unawaited(_readHiddenFolder(folder)),
+    );
+  }
+
+  Future<void> _readHiddenFolder(String folder) async {
+    final id = _machineId;
+    final revision = _machineRevision;
+    final answer = await app.listRemoteFolder(id, folder);
+    if (_disposed || id != _machineId || revision != _machineRevision) return;
+    if (answer['error'] != null || answer['entries'] is! List) return;
+    _hiddenFolders.add(folder);
+    if (field == NewHarnessField.project ||
+        field == NewHarnessField.projectMenu) {
+      _refresh();
+    }
   }
 
   /// Ask for [folder]'s listing. A local folder is read at once, off this
@@ -3519,7 +3876,8 @@ class NewHarnessController extends ChangeNotifier {
     }
     if (current &&
         (field == NewHarnessField.project ||
-            field == NewHarnessField.projectName)) {
+            field == NewHarnessField.projectName ||
+            field == NewHarnessField.projectMenu)) {
       _refresh();
     }
   }
@@ -3530,20 +3888,16 @@ class NewHarnessController extends ChangeNotifier {
   /// never came back may have worked, and asking again must ask the machine
   /// what happened to THAT request rather than start a second harness.
   AgentCreationAttempt? _attempt;
-  final HarnessLaunchIntegration? integration;
-  String get actionLabel => integration?.actionLabel ?? 'New Harness';
-  bool get needsAttachmentReview =>
-      integration?.needsAttachmentReview?.call() == true;
-  String get pendingActionLabel =>
-      needsAttachmentReview ? 'Review files' : 'Check status';
+  String get actionLabel => 'New Harness';
+  String get pendingActionLabel => 'Check status';
 
   /// The person has been told a typed task will not be sent, and pressed again.
   bool _dropAccepted = false;
 
   /// A reply was lost; Return now checks on it instead of creating again.
-  bool get checking =>
-      _attempt?.awaitingConfirmation == true || integration?.pending == true;
+  bool get checking => _attempt?.awaitingConfirmation == true;
   bool get canCancelPending => _attempt?.canCancelPending == true;
+  bool get canFollowPending => _attempt?.canFollowPending == true;
 
   /// The folder a new project's typed name found already there
   /// (`PROJECT_EXISTS`), with the project and machine it was refused for.
@@ -3563,7 +3917,7 @@ class NewHarnessController extends ChangeNotifier {
 
   /// Switches Project to [existingFolder] on the same machine and starts the
   /// harness there, as if the person had picked that folder.
-  Future<NewHarnessOutcome> useExistingFolder({bool? resendAttachments}) {
+  Future<NewHarnessOutcome> useExistingFolder() {
     final folder = existingFolder;
     if (folder == null || locked) return Future.value(NewHarnessOutcome.failed);
     _existing = null;
@@ -3571,14 +3925,14 @@ class NewHarnessController extends ChangeNotifier {
     if (_desktopChoices) _syncGitProject();
     error = null;
     notifyListeners();
-    return create(resendAttachments: resendAttachments);
+    return create();
   }
 
   /// The check [followHeld] is making. Nobody pressed for it, so it shows
   /// nothing until it has an answer.
   Future<NewHarnessOutcome>? _following;
 
-  /// Asks after a request the machine holds, without the person pressing
+  /// Asks after a request the machine holds or is starting, without pressing
   /// Check status. The machine starts a held harness by itself (an agent it is
   /// installing, a model waking). The line said "Installing Kilo. The harness
   /// starts once it is installed." and stayed after Kilo had started, with no
@@ -3587,7 +3941,7 @@ class NewHarnessController extends ChangeNotifier {
   /// or when it was refused, which the line then says.
   Future<NewHarnessOutcome> followHeld() {
     if (_following case final check?) return check;
-    if (_disposed || busy || !canCancelPending) {
+    if (_disposed || busy || !canFollowPending) {
       return Future.value(NewHarnessOutcome.failed);
     }
     final check = create(quiet: true);
@@ -3623,10 +3977,6 @@ class NewHarnessController extends ChangeNotifier {
   /// Every dismissal path observes the same in-flight receipt and completion.
   /// A second explicit dismissal acknowledges an unresolved creation.
   bool requestDismiss() {
-    if (linkingProfile) {
-      warn('Linking the profile. You can close once it is done.');
-      return false;
-    }
     if (busy) {
       warn('Still working on it. You can close once it is done.');
       return false;
@@ -3648,39 +3998,26 @@ class NewHarnessController extends ChangeNotifier {
 
   /// [quiet] is [followHeld]'s: a check on a held request that changes
   /// nothing on screen until it has an answer.
-  Future<NewHarnessOutcome> create({
-    bool quiet = false,
-    bool? resendAttachments,
-  }) async {
-    if (busy || linkingProfile) {
-      return NewHarnessOutcome.failed;
-    }
-    final resume =
-        resendAttachments != null && integration?.resolveAttachments != null
-        ? () => integration!.resolveAttachments!(resendAttachments)
-        : integration?.resume;
-    if (resume != null) {
-      busy = true;
-      status = 'Checking on the harness…';
-      notifyListeners();
-      try {
-        await resume();
-        busy = false;
-        integration!.pending = false;
-        return NewHarnessOutcome.created;
-      } catch (failure) {
-        return _fail(failure.toString());
-      }
-    }
+  Future<NewHarnessOutcome> create({bool quiet = false}) {
+    // Refused while one runs: a second press must not start a second harness.
+    if (busy) return Future.value(NewHarnessOutcome.failed);
+    return _create(quiet: quiet);
+  }
+
+  Future<NewHarnessOutcome> _create({required bool quiet}) async {
     if (!checking && usesProfile && _profile != null) {
       if (loadingProfiles) {
         return _fail(
-          'Profiles are still loading. Try again when they are ready.',
+          'Accounts are still loading. Try again when they are ready.',
         );
       }
-      final validation = refreshProfiles();
+      // Another computer may have signed the account out or removed it since it was picked.
+      final validation = Future.wait([
+        loadProfiles(),
+        app.accounts.refresh(_machineId),
+      ]);
       busy = true;
-      status = 'Checking profile…';
+      status = 'Checking account…';
       notifyListeners();
       await validation;
       if (_disposed) return NewHarnessOutcome.failed;
@@ -3688,25 +4025,19 @@ class NewHarnessController extends ChangeNotifier {
       status = null;
       if (!_profilesLoaded) {
         focusField(NewHarnessField.profile);
-        return _fail(
-          'Could not verify this profile. Choose a profile or refresh to retry.',
-        );
+        return _fail('Could not check this account. Try again.');
       }
     }
     if (requiredChoice case final choice?) {
       focusField(choice.field);
       return _fail(choice.message);
     }
-    if (integration != null && (isCloud || !takesTask)) {
-      return _fail(
-        'Choose an agent that runs on a machine, such as Claude Code or Codex.',
-      );
-    }
     if (isCloud) return _createCloud();
     if (!checking) {
       _syncGitProject();
       if (gitError != null) retryGitProject();
       if (checkingGit) {
+        final folder = _project.folder;
         busy = true;
         status = 'Checking project…';
         notifyListeners();
@@ -3714,6 +4045,12 @@ class NewHarnessController extends ChangeNotifier {
         if (_disposed) return NewHarnessOutcome.failed;
         busy = false;
         status = null;
+        // The check dropped a folder gone from the machine and said so: Start
+        // was pressed for that folder, not for a new project in its place.
+        if (folder != null && _project.folder == null) {
+          notifyListeners();
+          return NewHarnessOutcome.failed;
+        }
       }
       if (requiredChoice case final choice?) {
         focusField(choice.field);
@@ -3745,8 +4082,9 @@ class NewHarnessController extends ChangeNotifier {
           (_machine?.agents ?? const []).any((agent) {
             final cwd = _machine?.projectOf(agent)?.cwd;
             final root = _gitProject.root ?? folder;
+            final paths = _pathsFor(_machineId, root);
             return cwd != null &&
-                (p.equals(cwd, root) || p.isWithin(root, cwd));
+                (paths.equals(cwd, root) || paths.isWithin(root, cwd));
           })) {
         return _fail(
           'A harness is working in this folder, so its branch can’t be switched. Turn Worktree on, or stay on $branchLabel.',
@@ -3770,6 +4108,7 @@ class NewHarnessController extends ChangeNotifier {
         'will not be sent. Press again to make it anyway.',
       );
     }
+    if (isFinder && !canOpenFinderOn(_machine)) return _fail(kFinderElsewhere);
     final machine = _machine;
     if (machine == null) {
       error = 'Choose a machine.';
@@ -3781,15 +4120,12 @@ class NewHarnessController extends ChangeNotifier {
     var harness = asGuest ? null : _harnessId;
     final model = asGuest ? null : _model;
     final terminal = isTerminalEngine(choice);
-    final base = choice;
+    final base = _base;
     // The daemon's launch installs a missing engine inside its new terminal.
     // A cached availability probe must not block that first launch.
     final recheck = checking;
     if (!recheck) {
-      _attempt = AgentCreationAttempt(
-        background: integration != null,
-        beforeSubmit: integration?.beforeSubmit,
-      );
+      _attempt = AgentCreationAttempt();
       _existing = null;
       _warnedAboutClosing = false;
       _installing = null;
@@ -3798,7 +4134,7 @@ class NewHarnessController extends ChangeNotifier {
     busy = true;
     if (!(quiet && recheck)) {
       error = null;
-      status = recheck ? 'Checking on the harness…' : 'Starting harness…';
+      status = recheck ? 'Checking on the harness…' : _startingLine;
       notifyListeners();
     }
     if (model != null && !recheck) {
@@ -3854,44 +4190,59 @@ class NewHarnessController extends ChangeNotifier {
         permissionMode != null && permissionModeApproves(permissionMode);
     final folder = _project.folder;
     final firstMessage = task.trim();
-    String launchMessage = firstMessage;
-    if (integration case final destination?) {
-      try {
-        launchMessage = destination.preparedPrompt ??= await destination
-            .prepare(_machineId, firstMessage);
-      } catch (failure) {
-        return _fail(failure.toString());
-      }
-    }
     // Files ride into the live terminal after creation, and the task follows
     // them there (see deliverAttachedTask), so neither is a launch argument.
     final files = takesTask
         ? attachments?.files ?? const <HarnessAttachment>[]
         : const <HarnessAttachment>[];
     if (files.isNotEmpty && !canAttachFiles(app, _machineId)) {
-      return _fail(
-        'Update Harness CLI on $machineLabel to attach files, or remove them.',
-      );
-    }
-    if (integration?.stageAttachments case final stage? when !recheck) {
-      try {
-        await stage(files, launchMessage);
-      } catch (failure) {
-        return _fail(failure.toString());
-      }
+      return _fail(cannotAttachFiles(machineLabel));
     }
     final launchSetup = LaunchSetup(
       engine: base,
       harnessId: harness,
       permissionMode: permissionMode ?? kDefaultPermissionMode,
       model: model,
-      profile: base == 'codex' && model == null && !asGuest ? _profile : null,
-      profileMachineId: _machineId,
     );
     // Working in a picked worktree says nothing about the next harness's.
-    final launchedWorktree =
-        _recoveredWorktreePreference ??
-        (isGitProject && !inWorktree ? worktree : null);
+    final launchedWorktree = worktreeToRemember;
+    // The choices as they are now: a clone can end long after this box.
+    final machineId = _machineId;
+    final finder = isFinder;
+    final report = attachments?.onDeliveryProblem;
+    String? started(String agentId, String? folder) {
+      handOverFiles(
+        app,
+        machineId: machineId,
+        agentId: agentId,
+        files: files,
+        task: firstMessage,
+        report: report,
+      );
+      if (finder) {
+        final problem = folder == null
+            ? 'The chat has no folder for the Finder to show.'
+            : app.openFinderBeside(machineId, agentId, folder);
+        if (problem != null) return problem;
+      }
+      // A Finder's chat is remembered as its agent; the Finder itself is not.
+      unawaited(
+        app.agentPreference.remember(
+          choice,
+          harnessId: harness,
+          setup: launchSetup,
+          worktree: launchedWorktree,
+        ),
+      );
+      return null;
+    }
+
+    attempt.accountPicked = base == 'codex' && _profileChosen;
+    final form = attempt.form = NewHarnessStart(
+      draft: draft.forAnotherStart,
+      attachments: attachments?.copy(),
+      onStarted: started,
+    );
     final failure = await app.createAgent(
       _machineId,
       engine: base,
@@ -3911,8 +4262,8 @@ class NewHarnessController extends ChangeNotifier {
       model: model,
       dsh: harness,
       // Sent exactly as written; an agent that cannot take one is never sent it.
-      prompt: takesTask && files.isEmpty && launchMessage.isNotEmpty
-          ? launchMessage
+      prompt: takesTask && files.isEmpty && firstMessage.isNotEmpty
+          ? firstMessage
           : null,
       // A new project named by the person, or after its task, names the agent
       // too — until the engine titles the session. So does a first message
@@ -3928,43 +4279,20 @@ class NewHarnessController extends ChangeNotifier {
       attempt: attempt,
     );
     // Before the disposed check: on an empty tab the new pane replaces this
-    // box as soon as it opens, disposing it while createAgent returns — and
-    // the files still have to follow the harness there.
-    final destination = integration;
-    if (failure == null && attempt.agentId != null && destination != null) {
-      destination.pending = true;
-      try {
-        if (!destination.completed) {
-          await destination.complete(_machineId, attempt.agentId!);
-          destination.completed = true;
-        }
-        destination.pending = false;
-      } catch (problem) {
-        return _fail(
-          'Harness started. Could not join the conversation: $problem',
-        );
+    // box as soon as it opens, disposing it while createAgent returns, and
+    // what follows the start still has to run.
+    if (failure == null) {
+      // Handed over: a box still open must not send them again.
+      if (files.isNotEmpty && !_disposed) attachments?.clear();
+      if (attempt.agentId case final agentId?) {
+        final problem = form.run(agentId, attempt.preparedFolder ?? folder);
+        if (problem != null) return _fail('Chat started. $problem');
+      } else if (files.isNotEmpty && attempt.form != null) {
+        report?.call(kStartedWithoutFiles);
       }
-    }
-    if (failure == null &&
-        files.isNotEmpty &&
-        destination?.stageAttachments == null) {
-      _deliverFiles(attempt.agentId, files, launchMessage);
-    }
-    // Creation can replace an embedded form before this future returns. Save
-    // the confirmed choices even if that form has already been disposed.
-    if (failure == null && attempt.agentId != null) {
-      unawaited(
-        app.agentPreference.remember(
-          choice,
-          harnessId: harness,
-          setup: launchSetup,
-          worktree: launchedWorktree,
-        ),
-      );
     }
     if (_disposed) return NewHarnessOutcome.failed;
     if (failure != null) {
-      if (!checking) integration?.preparedPrompt = null;
       // A folder already made for this attempt is the project now: a retry
       // goes into it rather than making a second one beside it.
       if (!checking && attempt.preparedFolder != null) {
@@ -3974,7 +4302,7 @@ class NewHarnessController extends ChangeNotifier {
           // A picked worktree prepared in place is still the one picked.
           exact: _project.exact && attempt.preparedFolder == _project.folder,
         );
-        _gitKey = (_machineId, _project.folder, isTerminal);
+        _gitKey = (_machineId, _project.folder, _noGitSetup);
         _worktree = false;
         _branchRef = null;
         _gitProject = const GitProjectInfo();
@@ -4025,34 +4353,6 @@ class NewHarnessController extends ChangeNotifier {
     return NewHarnessOutcome.created;
   }
 
-  /// Hands a created harness its files and then its task, detached from this
-  /// box, which may already be gone ([deliverAttachedTask]).
-  void _deliverFiles(
-    String? agentId,
-    List<HarnessAttachment> files,
-    String task,
-  ) {
-    final report = attachments?.onDeliveryProblem;
-    if (!_disposed) attachments?.clear();
-    if (agentId == null) {
-      report?.call(
-        'The harness started without its files. Attach them in its pane.',
-      );
-      return;
-    }
-    unawaited(
-      deliverAttachedTask(
-        app,
-        machineId: _machineId,
-        agentId: agentId,
-        files: files,
-        task: task,
-      ).then((problem) {
-        if (problem != null) report?.call(problem);
-      }),
-    );
-  }
-
   NewHarnessOutcome _fail(String message) {
     busy = false;
     status = null;
@@ -4069,7 +4369,9 @@ class NewHarnessController extends ChangeNotifier {
     _appTick?.cancel();
     _projectRefresh?.cancel();
     _listDebounce?.cancel();
+    _hiddenFolderDebounce?.cancel();
     app.removeListener(_onApp);
+    app.accounts.removeListener(_accountsChanged);
     _modelUsage?.removeListener(_refresh);
     if (_ownsModelUsage) _modelUsage?.dispose();
     super.dispose();

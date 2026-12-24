@@ -21,6 +21,8 @@ import type { CoreApi, CorePorts, RecapSession, RecapsPort, RecapWatchers, TurnC
 import { AgentNotifications } from '../lib/agentNotifications.js'
 import { CommanderMirror, SUBAGENT_IDLE_MS } from '../lib/commander.js'
 import { deriveTurnSummary } from '../lib/deviceRecap.js'
+import { windowsShape } from '../engines/kit/transcriptOpen.js'
+import { createTierDecider, type TierDecision, type TierInput } from '../lib/notifyTier.js'
 
 export interface RecapsOptions {
   /** What a session's recaps hold, or whether its card is busy, may have changed: the recaps' own process
@@ -30,6 +32,10 @@ export interface RecapsOptions {
   recapForce?: boolean
   /** Whether a recap is cut for every turn, a device watching or not (`RECAP_WITHOUT_DEVICE`). */
   recapWithoutDevice?: () => boolean
+  /** How loudly a finished turn tells. Defaults to the fixed rules (lib/notifyTier.ts). */
+  decideTier?: (input: TierInput) => Promise<TierDecision>
+  /** The platform whose paths a session's transcript has. */
+  platform?: NodeJS.Platform
 }
 
 /** The service: its port, and the mirror itself for its process's own reads (services/recapsProcess.ts). */
@@ -52,11 +58,18 @@ export function createRecaps(core: CoreApi, options: RecapsOptions = {}): Recaps
   // Shared by the turns' ends and the questions put to the person: a turn waiting on an answer is not
   // announced as done (lib/agentNotifications.ts). The core tells this service both.
   const notifications = new AgentNotifications()
+  // How loudly each finished turn tells (lib/notifyTier.ts), decided here once for the dial, the phone and the
+  // window: the `summary` card and the apps' `turn_summary` both carry it, so the devices ask nobody again.
+  const tierOf = options.decideTier ?? createTierDecider({
+    log: (line) => console.log(`[recap] ${line}`),
+  })
   const mirror = new CommanderMirror({
     notifications,
     notifyWithoutDevice: true,
-    // Presentation lease only: the heartbeat's own reading of the turn, as the core said it with the beat.
-    verifiedWorking: (sessionId) => working.get(sessionId) === true,
+    // Presentation lease only: the heartbeat's own reading of the turn, as the core said it with the beat. A question
+    // waiting on the person keeps the card busy: the core withdraws Working while it waits (core/turns/turnHooks.ts),
+    // and the dial keeps its tile working under the question (core/questions.ts).
+    verifiedWorking: (sessionId) => working.get(sessionId) === true || notifications.asking(sessionId),
     send: (frame) => core.clients.turnCard(frame),
     // turn_summary_pending / turn_summary → the web indicator.
     sendWeb: (frame) => core.clients.turnSummary(frame as Parameters<CoreApi['clients']['turnSummary']>[0]),
@@ -80,8 +93,11 @@ export function createRecaps(core: CoreApi, options: RecapsOptions = {}): Recaps
     subagentActive: (sessionId, agentId) => {
       const transcriptPath = sessions.get(sessionId)?.transcriptPath
       if (!transcriptPath) return false
+      // Asked in the core's process on Windows, where only a path on a drive is asked for: its id can make it none.
+      const file = `${transcriptPath.replace(/\.jsonl$/, '')}/subagents/agent-${agentId}.jsonl`
+      if (windowsShape(file, options.platform ?? process.platform)) return false
       try {
-        const at = statSync(join(transcriptPath.replace(/\.jsonl$/, ''), 'subagents', `agent-${agentId}.jsonl`)).mtimeMs
+        const at = statSync(join(file)).mtimeMs
         return Date.now() - at < SUBAGENT_IDLE_MS
       } catch { return false }
     },
@@ -90,6 +106,15 @@ export function createRecaps(core: CoreApi, options: RecapsOptions = {}): Recaps
     recapForce: options.recapForce ?? env.RECAP_FORCE,
     alwaysGenerate: () => options.recapWithoutDevice?.() ?? env.RECAP_WITHOUT_DEVICE,
     changed: options.changed,
+    // Asked only while someone away from this desk can hear it — a device, or an app over the relay. The window
+    // here does not read a tier, so with neither there is nothing to decide.
+    decideTier: async (turn) => {
+      if (!watchers.device && !watchers.remote) return null
+      const session = sessions.get(turn.sessionId)
+      const decision = await tierOf({ engine: session?.engine ?? '', recap: turn.recap,
+        durationS: turn.durationS, stats: turn.stats, subagent: false, onScreen: false, failed: false })
+      return decision.tier
+    },
   })
 
   const know = (session: RecapSession): string => {
@@ -101,7 +126,8 @@ export function createRecaps(core: CoreApi, options: RecapsOptions = {}): Recaps
   const lifecycle = (event: TurnLifecycle, seen: RecapWatchers): void => {
     watchers = seen
     switch (event.kind) {
-      case 'events': mirror.ingest(event.events, know(event.session), { replay: event.replay }); return
+      // `quiet`: a quiet delivery started the turn this batch ends (core/turns/recaps.ts): no recap, no notification.
+      case 'events': mirror.ingest(event.events, know(event.session), { replay: event.replay, quiet: event.quiet }); return
       case 'beat': {
         const sessionId = know(event.session)
         working.set(sessionId, event.working)

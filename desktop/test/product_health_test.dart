@@ -63,6 +63,177 @@ void main() {
     return all;
   }
 
+  test(
+    'a first arrival waits for initial consent without observing earlier work',
+    () async {
+      usage.firstRunStarted();
+      usage.firstRunReady('m', 'a');
+      usage.firstRunWork('m', 'a');
+      usage.firstRunResponse('m', 'a');
+      await usage.flush();
+      usage.proxyVocabulary = 5;
+      await usage.flush();
+      expect(totals()['health_desktop_first_run_started'], 1);
+      expect(totals()['health_desktop_first_run_ready'], 1);
+      expect(totals()['health_desktop_first_run_response'], isNull);
+      usage.firstRunWork('m', 'a');
+      usage.firstRunResponse('m', 'a');
+      await usage.flush();
+      expect(totals()['health_desktop_first_run_response'], 1);
+    },
+  );
+
+  test(
+    'an initial opt-out discards pending first-arrival eligibility',
+    () async {
+      usage.firstRunStarted();
+      usage.firstRunReady('m', 'a');
+      choice = {'enabled': false, 'revision': 0};
+      await usage.flush();
+      choice = {'enabled': true, 'revision': 1};
+      await usage.flush();
+      usage.proxyVocabulary = 5;
+      usage.firstRunWork('m', 'a');
+      usage.firstRunResponse('m', 'a');
+      await usage.flush();
+      expect(
+        totals().keys.where((name) => name.contains('first_run')),
+        isEmpty,
+      );
+    },
+  );
+
+  test('first-run response follows only the opened harness and never counts retries twice', () async {
+    await usage.flush();
+    usage.proxyVocabulary = 5;
+    usage.firstRunStarted();
+    usage.firstRunStarted();
+    usage.firstRunReady('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    usage.firstRunWork('OTHER_MACHINE', 'PRIVATE_AGENT');
+    usage.firstRunResponse('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    await usage.flush();
+    expect(totals()['health_desktop_first_run_response'], isNull);
+    usage.firstRunWork('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    now = now.add(const Duration(seconds: 45));
+    usage.firstRunResponse('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    usage.firstRunResponse('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    await usage.flush();
+    expect(totals()['health_desktop_first_run_started'], 1);
+    expect(totals()['health_desktop_first_run_ready'], 1);
+    expect(totals()['health_desktop_first_run_work'], 1);
+    expect(totals()['health_desktop_first_run_response'], 1);
+    expect(totals()['health_desktop_first_run_response_under_1m'], 1);
+    expect(jsonEncode(reports), isNot(contains('PRIVATE')));
+  });
+
+  test('first-run counters wait for vocabulary 5 while version 4 still sends phone offers', () async {
+    await usage.flush();
+    usage.proxyVocabulary = 4;
+    usage.begin(ProductFlow.phoneOfferAfterWork)(ProductOutcome.ok);
+    usage.firstRunStarted();
+    usage.firstRunReady('m', 'a');
+    usage.firstRunWork('m', 'a');
+    usage.firstRunResponse('m', 'a');
+    await usage.flush();
+    expect(totals().keys.where((name) => name.contains('first_run')), isEmpty);
+    expect(totals()['ui_desktop_phone_offer_after_work_ok'], 1);
+    usage.proxyVocabulary = 5;
+    await usage.flush();
+    expect(totals()['health_desktop_first_run_started'], 1);
+    expect(totals()['health_desktop_first_run_response'], 1);
+  });
+
+  test('Import agent outcomes wait for vocabulary 7 (task #2379)', () async {
+    expect(ProductFlow.agentImport.wire, 'agent_import');
+    expect(ProductFlow.agentImport.vocabulary, 7);
+    await usage.flush();
+    usage.proxyVocabulary = 6;
+    usage.begin(ProductFlow.agentImport)(ProductOutcome.ok);
+    usage.begin(ProductFlow.agentImport)(ProductOutcome.cancelled);
+    await usage.flush();
+    expect(
+      totals().keys.where((name) => name.contains('agent_import')),
+      isEmpty,
+    );
+    usage.proxyVocabulary = 7;
+    await usage.flush();
+    expect(totals()['ui_desktop_agent_import_started'], 2);
+    expect(totals()['ui_desktop_agent_import_ok'], 1);
+    expect(totals()['ui_desktop_agent_import_cancelled'], 1);
+  });
+
+  test('invite counters wait for vocabulary 5', () async {
+    await usage.flush();
+    usage.proxyVocabulary = 4;
+    usage.begin(ProductFlow.shareInvite)(ProductOutcome.ok);
+    usage.begin(ProductFlow.shareAccept)(ProductOutcome.ok);
+    usage.sharedInvites(sent: 2, refused: 1);
+    await usage.flush();
+    expect(totals().keys.where((name) => name.contains('share')), isEmpty);
+    usage.proxyVocabulary = 5;
+    await usage.flush();
+    expect(totals()['ui_desktop_share_invite_ok'], 1);
+    expect(totals()['ui_desktop_share_accept_ok'], 1);
+    expect(totals()['health_desktop_shared_invites_sent'], 2);
+    expect(totals()['health_desktop_shared_invites_refused'], 1);
+  });
+
+  test('first-run stages cross midnight on their start day and stop after 24 hours', () async {
+    await usage.flush();
+    usage.proxyVocabulary = 5;
+    now = DateTime.utc(2026, 10, 14, 23, 59);
+    usage.firstRunStarted();
+    usage.firstRunReady('m', 'a');
+    now = now.add(const Duration(minutes: 2));
+    usage.firstRunWork('m', 'a');
+    usage.firstRunResponse('m', 'a');
+    await usage.flush();
+    expect(
+      reports
+          .where(
+            (r) => (r['counters'] as Map).containsKey(
+              'health_desktop_first_run_response',
+            ),
+          )
+          .single['day'],
+      '2026-10-14',
+    );
+    expect(totals()['health_desktop_first_run_response_1m_to_5m'], 1);
+    now = now.add(const Duration(days: 2));
+    usage.firstRunReady('m', 'another');
+    usage.firstRunWork('m', 'another');
+    await usage.flush();
+    expect(totals()['health_desktop_first_run_work'], 1);
+  });
+
+  test('opt-out and account changes discard the first-run target and queued counts', () async {
+    await usage.flush();
+    usage.firstRunStarted();
+    usage.firstRunReady('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    usage.savedChoice({'enabled': false, 'revision': 1});
+    choice = {'enabled': true, 'revision': 2};
+    usage.savedChoice(choice);
+    usage.proxyVocabulary = 5;
+    usage.firstRunWork('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    usage.firstRunResponse('PRIVATE_MACHINE', 'PRIVATE_AGENT');
+    await usage.flush();
+    expect(totals().keys.where((name) => name.contains('first_run')), isEmpty);
+  });
+
+  test('normal readiness probes do not say setup was shown', () async {
+    await usage.flush();
+    usage.setupFacts({
+      ProductFlow.setup: 'ready',
+      ProductFlow.setupHarness: 'ready',
+    });
+    await usage.flush();
+    expect(totals()['health_desktop_funnel_setup_seen'], isNull);
+    usage.setupShown();
+    usage.setupShown();
+    await usage.flush();
+    expect(totals()['health_desktop_funnel_setup_seen'], 1);
+  });
+
   test('connection observations restart cleanly after off/on with the same machine', () async {
     await usage.flush();
     final connections = ProductConnections(usage);
@@ -244,6 +415,39 @@ void main() {
     },
   );
 
+  // Task #2953: the minute's memory sample is what made a hidden window send a report every
+  // minute. Out of sight it samples nothing, so nothing is sent; in sight it samples as before.
+  testWidgets('memory is sampled only while the window is in sight', (
+    tester,
+  ) async {
+    var lifecycle = AppLifecycleState.hidden;
+    final runtime = ProductRuntimeHealth(
+      usage,
+      readState: () async => {},
+      writeState: (_) async {},
+      readVersion: () async => '1.2.73',
+      lifecycle: () => lifecycle,
+    );
+    runtime.account('PRIVATE_ACCOUNT');
+    await usage.flush();
+    await tester.pump();
+    int rss() => totals().entries
+        .where((e) => e.key.contains('_rss_'))
+        .fold(0, (sum, e) => sum + e.value);
+    final before = rss();
+    for (var i = 0; i < 5; i++) {
+      runtime.sampleResources();
+    }
+    await usage.flush();
+    expect(rss(), before, reason: 'hidden: no sample');
+    lifecycle = AppLifecycleState.inactive;
+    runtime.sampleResources();
+    await usage.flush();
+    expect(rss(), before + 1, reason: 'in sight, unfocused: sampled');
+    runtime.dispose();
+    await tester.pump();
+  });
+
   testWidgets(
     'frames sample every 60th visible frame, never the first or a hidden one',
     (tester) async {
@@ -268,7 +472,10 @@ void main() {
       );
       // A launch's first frame is its heavy workspace restore: not a sample
       // (frames 1–59 are not sampled; the 60th is).
-      runtime.framesForTest([frame(900), for (var i = 1; i < 59; i++) frame(5)]);
+      runtime.framesForTest([
+        frame(900),
+        for (var i = 1; i < 59; i++) frame(5),
+      ]);
       // Minimised, then shown: the first frame back is the catch-up, and would
       // otherwise be the 60th, the sampled one.
       runtime.lifecycleChanged(AppLifecycleState.hidden);
@@ -279,7 +486,10 @@ void main() {
       runtime.framesForTest([for (var i = 0; i < 120; i++) frame(400)]);
       // Visible but without focus (inactive) still counts: a person sees it.
       lifecycle = AppLifecycleState.inactive;
-      runtime.framesForTest([frame(700), for (var i = 0; i < 60; i++) frame(5)]);
+      runtime.framesForTest([
+        frame(700),
+        for (var i = 0; i < 60; i++) frame(5),
+      ]);
       await usage.flush();
       expect(totals()['health_desktop_frame_under_16ms'], 2);
       expect(totals()['health_desktop_frame_over_250ms'], isNull);
@@ -409,7 +619,137 @@ void main() {
     },
   );
 
+  test('an opened agent Browser counts its name alone, once a CLI forwards '
+      'it, at 9', () async {
+    await usage.flush();
+    usage.agentBrowserOpened();
+    usage.proxyVocabulary = 8;
+    await usage.flush();
+    expect(totals()['agent_browser_opened'], isNull);
+    usage.proxyVocabulary = 9;
+    usage.agentBrowserOpened();
+    await usage.flush();
+    expect(totals()['agent_browser_opened'], 2);
+    expect(totals().keys.where((k) => k.contains('browser')), [
+      'agent_browser_opened',
+    ]);
+  });
+
+  test('the Layout palette\'s choice counts its name alone, once a CLI '
+      'forwards it, at 11', () async {
+    await usage.flush();
+    usage.layoutChosen(LayoutChoice.list);
+    usage.layoutChosen(LayoutChoice.grid);
+    usage.proxyVocabulary = 10;
+    await usage.flush();
+    expect(
+      totals().keys.where((k) => k.startsWith('ui_desktop_layout_')),
+      isEmpty,
+    );
+    usage.proxyVocabulary = 11;
+    usage.layoutChosen(LayoutChoice.list);
+    await usage.flush();
+    expect(totals()['ui_desktop_layout_chosen_list'], 2);
+    expect(totals()['ui_desktop_layout_chosen_grid'], 1);
+    expect(
+      totals().keys.where((k) => k.startsWith('ui_desktop_layout_')).toSet(),
+      {'ui_desktop_layout_chosen_list', 'ui_desktop_layout_chosen_grid'},
+    );
+  });
+
   group('Add Phone', () {
+    test(
+      'returning flow, every skip and pairing way wait for vocabulary 6',
+      () async {
+        await usage.flush();
+        usage.proxyVocabulary = 5;
+        final flow = ProductFlow.values.singleWhere(
+          (f) => f.wire == 'phone_offer_returning',
+        );
+        expect(flow.vocabulary, 6);
+        expect(flow.unbounded, isTrue);
+        for (final outcome in [
+          ProductOutcome.ok,
+          ProductOutcome.cancelled,
+          ProductOutcome.unknown,
+        ]) {
+          usage.begin(flow)(outcome);
+        }
+        for (final reason in [
+          'has_phone',
+          'no_device_list',
+          'already_shown',
+          'stopped',
+          'cap_reached',
+          'not_signed_in',
+          'viewer',
+          'card_showing',
+          'no_storage',
+          'account_changed',
+          'read_limit',
+        ]) {
+          usage.phoneOfferSkipped(reason);
+        }
+        usage.phoneOfferSkipped('PRIVATE_CANARY');
+        for (final from in AddPhoneOpening.values) {
+          usage.addPhonePaired(from);
+        }
+        final pending = usage.begin(flow);
+        now = now.add(const Duration(minutes: 40));
+        await usage.flush();
+        expect(
+          totals().keys.where(
+            (n) =>
+                n.contains('returning') ||
+                n.contains('skipped') ||
+                n.contains('paired'),
+          ),
+          isEmpty,
+        );
+        usage.proxyVocabulary = 6;
+        pending(ProductOutcome.ok);
+        await usage.flush();
+        await usage.flush();
+        expect(totals()['ui_desktop_phone_offer_returning_started'], 4);
+        expect(totals()['ui_desktop_phone_offer_returning_ok'], 2);
+        expect(totals()['ui_desktop_phone_offer_returning_cancelled'], 1);
+        expect(totals()['ui_desktop_phone_offer_returning_unknown'], 1);
+        for (final reason in [
+          'has_phone',
+          'no_device_list',
+          'already_shown',
+          'stopped',
+          'cap_reached',
+          'not_signed_in',
+          'viewer',
+          'card_showing',
+          'no_storage',
+          'account_changed',
+          'read_limit',
+        ]) {
+          expect(totals()['ui_desktop_phone_offer_skipped_$reason'], 1);
+        }
+        for (final from in AddPhoneOpening.values) {
+          expect(totals()['ui_desktop_add_phone_paired_${from.wire}'], 1);
+        }
+        expect(reports.toString(), isNot(contains('PRIVATE_CANARY')));
+      },
+    );
+
+    test('new phone counters respect sharing and disposal', () async {
+      await usage.flush();
+      usage.proxyVocabulary = 6;
+      usage.savedChoice({'enabled': false, 'revision': 1});
+      usage.addPhonePaired(AddPhoneOpening.offer);
+      usage.phoneOfferSkipped('has_phone');
+      await usage.flush();
+      expect(totals()['ui_desktop_add_phone_paired_offer'], isNull);
+      expect(totals()['ui_desktop_phone_offer_skipped_has_phone'], isNull);
+      usage.account(null);
+      usage.addPhonePaired(AddPhoneOpening.menu);
+      usage.phoneOfferSkipped('has_phone');
+    });
+
     Iterable<String> addPhoneNames() => totals().keys.where(
       (key) =>
           key.startsWith('ui_desktop_phone_offer_') ||
@@ -473,6 +813,78 @@ void main() {
         await usage.flush();
         expect(reports.last['day'], '2026-10-14');
         expect(totals()['ui_desktop_add_phone_menu'], 1);
+      },
+    );
+
+    test(
+      'the card offered after work waits for a CLI that forwards it, at 4',
+      () async {
+        await usage.flush();
+        usage.begin(ProductFlow.phoneOfferAfterWork)(ProductOutcome.ok);
+        usage.begin(ProductFlow.phoneOffer)(ProductOutcome.cancelled);
+        // A CLI at 3 forwards the first card's names, not this one's.
+        usage.proxyVocabulary = 3;
+        await usage.flush();
+        expect(addPhoneNames(), {
+          'ui_desktop_phone_offer_started',
+          'ui_desktop_phone_offer_cancelled',
+          'ui_desktop_phone_offer_under_1s',
+        });
+        usage.proxyVocabulary = 4;
+        await usage.flush();
+        expect(
+          {
+            for (final name in addPhoneNames())
+              if (name.contains('after_work')) name: totals()[name],
+          },
+          {
+            'ui_desktop_phone_offer_after_work_started': 1,
+            'ui_desktop_phone_offer_after_work_ok': 1,
+            'ui_desktop_phone_offer_after_work_under_1s': 1,
+          },
+        );
+      },
+    );
+
+    test('the cards after time away wait for 4, each read as itself', () async {
+      await usage.flush();
+      usage.begin(ProductFlow.phoneOfferAwayWaited)(ProductOutcome.ok);
+      usage.begin(ProductFlow.phoneOfferAwayFinished)(ProductOutcome.unknown);
+      usage.proxyVocabulary = 3;
+      await usage.flush();
+      expect(addPhoneNames().where((name) => name.contains('away')), isEmpty);
+      usage.proxyVocabulary = 4;
+      await usage.flush();
+      expect(
+        {
+          for (final name in addPhoneNames())
+            if (name.contains('away') && !name.contains('under_1s'))
+              name: totals()[name],
+        },
+        {
+          'ui_desktop_phone_offer_away_waited_started': 1,
+          'ui_desktop_phone_offer_away_waited_ok': 1,
+          'ui_desktop_phone_offer_away_finished_started': 1,
+          'ui_desktop_phone_offer_away_finished_unknown': 1,
+        },
+      );
+      expect(ProductFlow.phoneOfferAwayWaited.unbounded, isTrue);
+      expect(ProductFlow.phoneOfferAwayFinished.unbounded, isTrue);
+    });
+
+    test(
+      'the card offered after work is not ended by the 15-minute bound',
+      () async {
+        await usage.flush();
+        usage.proxyVocabulary = 4;
+        final card = usage.begin(ProductFlow.phoneOfferAfterWork);
+        now = now.add(const Duration(minutes: 40));
+        await usage.flush();
+        await usage.flush();
+        expect(totals()['ui_desktop_phone_offer_after_work_unknown'], isNull);
+        card(ProductOutcome.cancelled);
+        await usage.flush();
+        expect(totals()['ui_desktop_phone_offer_after_work_cancelled'], 1);
       },
     );
 

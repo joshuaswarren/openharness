@@ -4,6 +4,7 @@ import { RUNTIME_RECORDS, RUNTIME_REQUEST_BYTES, RUNTIME_WAIT_MS } from '../../e
 import type { RuntimeContext, RuntimeControl, RuntimeProfile, RuntimeRecord, RuntimeSession, RuntimeState } from '../../engines/facets/runtime.js'
 import { blankRuntimeState, encodeRuntimeProfile, RUNTIME_EFFORTS } from '../../engines/kit/runtime.js'
 import { EngineReadError } from '../../engines/worker/protocol.js'
+import { launchFlagsOf } from '../../lib/launchFlags.js'
 import type { RegisteredSession } from '../../lib/registry.js'
 import { transcriptReadIdentity } from '../transcripts/readIdentity.js'
 import { parseRuntimeProfile } from '../../lib/runtimeProfileWire.js'
@@ -23,6 +24,8 @@ export interface RuntimeSessionDeps {
   resolve(id: string): RegisteredSession | undefined
   transport: RuntimeTransport
   changed?(sessionId: string): void
+  /** An accepted answer changed a row's version: written on the row, it is stored only once a save is asked for. */
+  saveVersion(): void
 }
 export interface RuntimeStage {
   ingest(records: readonly RuntimeRecord[]): Promise<void>
@@ -33,8 +36,14 @@ export interface RuntimeStage {
 
 const binding = (s: RegisteredSession | undefined): string => s ? JSON.stringify([transcriptReadIdentity(s), s.cwd, !!s.gateway,
   s.active, s.tmuxPane, s.primaryRuntimeKey, s.runtimes]) : ''
-const snapshot = (s: RegisteredSession): RuntimeSession => ({ agentId: s.agentId, sessionId: s.sessionId, engine: s.engine,
-  model: typeof s.model === 'string' ? s.model : null, cliVersion: s.cliVersion, cwd: s.cwd, transcriptPath: s.transcriptPath, codexHome: s.codexHome })
+// With the model and effort its process was launched with: an engine whose flags outrank its settings reads its configured
+// effort from them (claude/runtimeProfile.ts).
+const snapshot = (s: RegisteredSession): RuntimeSession => {
+  const launched = launchFlagsOf(s)
+  return { agentId: s.agentId, sessionId: s.sessionId, engine: s.engine, model: typeof s.model === 'string' ? s.model : null,
+    cliVersion: s.cliVersion, cwd: s.cwd, transcriptPath: s.transcriptPath, codexHome: s.codexHome,
+    ...(launched ? { launchModel: { model: launched.model, effort: launched.effort } } : {}) }
+}
 const controlCopy = (control: RuntimeControl | undefined): RuntimeControl | undefined => control && { ...control, target: { ...control.target } }
 const unavailable = (): never => { throw new EngineReadError('ENGINE_STALE_REPLY') }
 
@@ -125,7 +134,10 @@ export function createRuntimeSessions(deps: RuntimeSessionDeps) {
     view.selected = view.sessionId ? answer.selectedModel : null
     view.revision++
     const current = deps.resolve(view.agentId)!
-    current.cliVersion = answer.cliVersion
+    if (current.cliVersion !== answer.cliVersion) {
+      current.cliVersion = answer.cliVersion
+      deps.saveVersion()
+    }
     wake(view.sessionId)
     if (!silent && !suppressed && before !== view.selected && !view.control) notify(view)
   }
@@ -248,7 +260,9 @@ export function createRuntimeSessions(deps: RuntimeSessionDeps) {
       const view = byId(id)
       if (!view?.sessionId || !RUNTIME_EFFORTS.has(effort)) return
       // Confirmation comes from core's checked control driver, never an arbitrary transcript field.
-      view.state = { ...view.state, effort, observedAt: Date.now() }
+      // A confirmed effort is the session's, never the settings' (#1966 delta review).
+      const { settingsEffort: _, ...state } = view.state
+      view.state = { ...state, effort, observedAt: Date.now() }
       const selection = parseRuntimeProfile(view.selected)
       const s = deps.resolve(view.agentId)!
       if (selection) view.selected = encodeRuntimeProfile({ sessionId: s.agentId, engine: s.engine, model: selection.model, effort })
@@ -258,7 +272,8 @@ export function createRuntimeSessions(deps: RuntimeSessionDeps) {
     confirmControlProfile(target: RuntimeProfile): void {
       const view = byId(target.sessionId)
       if (!view) return
-      view.state = { ...view.state, model: target.model, effort: target.effort, observedAt: Date.now() }
+      const { settingsEffort: _, ...state } = view.state
+      view.state = { ...state, model: target.model, effort: target.effort, observedAt: Date.now() }
       view.selected = encodeRuntimeProfile({ ...target, sessionId: view.agentId })
       if (view.control?.target.id === target.id) { view.control.modelConfirmed = true; view.control.effortConfirmed = true }
       view.revision++; wake(view.sessionId)

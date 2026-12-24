@@ -1,0 +1,702 @@
+import 'dart:async';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:harness_mobile/chat/chat_transcript.dart';
+import 'package:harness_mobile/chat/chat_view_store.dart';
+
+import '../voice_fakes.dart';
+
+Map<String, dynamic> _event(String type, Map<String, dynamic> payload) => {
+  'type': type,
+  'payload': payload,
+};
+
+ChatHistoryPage _page(
+  List<Map<String, dynamic>> events, {
+  bool hasMore = false,
+  String? cursor,
+}) => (events: events, hasMore: hasMore, oldestCursor: cursor);
+
+void main() {
+  group('a conversation as chat', () {
+    test(
+      'reads its newest page into rows: asked, answered, and the tools run',
+      () async {
+        final conversation = ChatConversation(
+          read: (_) async => _page([
+            _event('user_message', {'content': 'fix the build'}),
+            _event('text_delta', {'content': 'Looking.'}),
+            _event('tool_start', {
+              'id': 't1',
+              'tool': 'Bash',
+              'input': {'command': 'npm run build'},
+            }),
+            _event('tool_end', {'id': 't1', 'tool': 'Bash', 'isError': true}),
+            _event('text_delta', {'content': 'Fixed.'}),
+          ]),
+        );
+        await conversation.open();
+
+        expect(conversation.load, ChatLoad.loaded);
+        expect(conversation.items.map((i) => i.role), [
+          ChatRole.user,
+          ChatRole.assistant,
+          ChatRole.tool,
+          ChatRole.assistant,
+        ]);
+        final tool = conversation.items[2];
+        expect(tool.tool, 'Bash');
+        expect(tool.text, 'npm run build');
+        expect(tool.toolDone, isTrue);
+        expect(tool.toolError, isTrue);
+      },
+    );
+
+    test(
+      'live events follow the page, and a request said twice is drawn once',
+      () async {
+        final conversation = ChatConversation(read: (_) async => _page([]));
+        await conversation.open();
+
+        conversation
+          ..ingest('turn_started', {'userMessage': 'add tests'})
+          ..ingest('user_message', {'content': 'add tests'});
+        expect(conversation.working, isTrue);
+        conversation
+          ..ingest('text_delta', {'content': 'Done.'})
+          ..ingest('turn_ended', {});
+
+        expect(conversation.items.map((i) => (i.role, i.text)), [
+          (ChatRole.user, 'add tests'),
+          (ChatRole.assistant, 'Done.'),
+        ]);
+        expect(conversation.working, isFalse);
+        expect(conversation.lastTurn, isNotNull);
+      },
+    );
+
+    test(
+      'a live event that landed during the read is not drawn twice',
+      () async {
+        final read = Completer<ChatHistoryPage>();
+        final conversation = ChatConversation(read: (_) => read.future);
+        final opening = conversation.open();
+
+        conversation
+          ..ingest('text_delta', {'content': 'Already in the page.'})
+          ..ingest('text_delta', {'content': 'Only live.'});
+        read.complete(
+          _page([
+            _event('text_delta', {'content': 'Already in the page.'}),
+          ]),
+        );
+        await opening;
+
+        expect(conversation.items.map((i) => i.text), [
+          'Already in the page.',
+          'Only live.',
+        ]);
+      },
+    );
+
+    test('an engine that streams its answer grows one row', () async {
+      final conversation = ChatConversation(
+        read: (_) async => _page([]),
+        streamsText: true,
+      );
+      await conversation.open();
+      conversation
+        ..ingest('text_delta', {'content': 'Hel'})
+        ..ingest('text_delta', {'content': 'lo'});
+
+      expect(conversation.items.single.text, 'Hello');
+    });
+
+    test(
+      'read again, a row that is the same message is the same row',
+      () async {
+        Map<String, dynamic> asks(String text) =>
+            _event('user_message', {'content': text});
+        Map<String, dynamic> says(String text) =>
+            _event('text_delta', {'content': text});
+        final make = _event('tool_start', {
+          'id': 't1',
+          'tool': 'Bash',
+          'input': 'make',
+        });
+        final pages = [
+          [asks('go on'), says('Done.'), asks('go on'), make, says('Half.')],
+          // Its oldest rows have gone, its tool has ended, and the same words were said again.
+          [
+            says('Done.'),
+            asks('go on'),
+            make,
+            _event('tool_end', {'id': 't1', 'isError': true}),
+            says('Half.'),
+            asks('Go on, then'),
+            says('Done.'),
+            asks('go on'),
+            says('Whole.'),
+          ],
+        ];
+        final conversation = ChatConversation(
+          read: (_) async => _page(pages.removeAt(0)),
+        );
+        await conversation.open();
+        final was = [...conversation.items];
+        await conversation.readNewest();
+
+        final rows = conversation.items;
+        expect(rows.map((row) => row.text), [
+          'Done.',
+          'go on',
+          'make',
+          'Half.',
+          'Go on, then',
+          'Done.',
+          'go on',
+          'Whole.',
+        ]);
+        for (final (i, row) in rows.indexed) {
+          i < 4
+              ? expect(row, same(was[i + 1]), reason: 'row $i was held')
+              : expect(was, isNot(contains(row)), reason: 'row $i is new');
+        }
+        expect((rows[2].toolDone, rows[2].toolError), (true, true));
+      },
+    );
+
+    // While no terminal app is open the machine keeps `tool_end` to itself (TUI_ONLY_EVENTS, cli/src/gateway/gateway.ts).
+    group('a tool whose end was not heard', () {
+      Map<String, dynamic> start(String id) =>
+          _event('tool_start', {'id': id, 'tool': 'Bash', 'input': id});
+      Map<String, dynamic> end(String id, {bool isError = false}) =>
+          _event('tool_end', {'id': id, 'isError': isError});
+      void hear(ChatConversation chat, List<Map<String, dynamic>> events) {
+        for (final event in events) {
+          chat.ingest(
+            event['type'] as String,
+            event['payload'] as Map<String, dynamic>,
+          );
+        }
+      }
+
+      Map<String, String> tools(ChatConversation chat) => {
+        for (final row in chat.items)
+          if (row.role == ChatRole.tool)
+            row.text: row.toolDone
+                ? (row.toolError ? 'failed' : 'done')
+                : (row.toolOver ? 'over' : 'runs'),
+      };
+
+      Future<ChatConversation> opened(List<Map<String, dynamic>> page) async {
+        final chat = ChatConversation(read: (_) async => _page(page));
+        await chat.open();
+        return chat;
+      }
+
+      for (final (type, payload) in [
+        ('text_delta', {'content': 'Built.'}),
+        ('tool_start', {'id': 'b', 'tool': 'Read', 'input': 'b'}),
+        ('turn_ended', <String, dynamic>{}),
+        ('turn_started', <String, dynamic>{}),
+        ('user_message', {'content': 'And now?'}),
+      ]) {
+        // A saved page holds each end that came: tools with none stand side by side there, and run.
+        final inPage = type == 'tool_start' ? 'runs' : 'over';
+        test(
+          'is over at the next $type, and in a saved page $inPage',
+          () async {
+            final live = await opened([]);
+            hear(live, [start('a')]);
+            expect(tools(live)['a'], 'runs');
+            hear(live, [_event(type, payload)]);
+            expect(tools(live)['a'], 'over');
+
+            final saved = await opened([start('a'), _event(type, payload)]);
+            expect(tools(saved)['a'], inPage);
+          },
+        );
+      }
+
+      test(
+        'beside one that ended, runs until the conversation goes on',
+        () async {
+          final page = [start('a'), start('b'), end('b')];
+          for (final next in [
+            _event('text_delta', {'content': 'Built.'}),
+            _event('turn_ended', {}),
+            start('c'),
+          ]) {
+            final chat = await opened(page);
+            expect(tools(chat), {'a': 'runs', 'b': 'done'});
+            hear(chat, [next]);
+            expect(tools(chat)['a'], 'over', reason: '${next['type']}');
+          }
+          final saved = await opened([
+            ...page,
+            _event('text_delta', {'content': 'Built.'}),
+          ]);
+          expect(tools(saved), {'a': 'over', 'b': 'done'});
+        },
+      );
+
+      test('runs on through what says nothing of it', () async {
+        final chat = await opened([start('a'), _event('done', {})]);
+        hear(chat, [
+          _event('thinking_delta', {'content': 'Hm'}),
+        ]);
+        expect(tools(chat), {'a': 'runs'});
+      });
+
+      test('says how it went once its end comes, however late', () async {
+        final chat = await opened([]);
+        hear(chat, [start('a'), start('b'), end('a')]);
+        expect(tools(chat), {'a': 'done', 'b': 'runs'});
+        hear(chat, [_event('turn_ended', {}), end('b', isError: true)]);
+        expect(tools(chat), {'a': 'done', 'b': 'failed'});
+      });
+
+      test(
+        'is over at the foot of an older page, and those beside it',
+        () async {
+          final chat = ChatConversation(
+            read: (before) async => before == null
+                ? _page(
+                    [
+                      _event('text_delta', {'content': 'Built.'}),
+                    ],
+                    hasMore: true,
+                    cursor: 'c1',
+                  )
+                : _page([start('a'), start('b')]),
+          );
+          await chat.open();
+          await chat.loadOlder();
+          expect(tools(chat), {'a': 'over', 'b': 'over'});
+        },
+      );
+
+      test('read again, stays over', () async {
+        final chat = await opened([start('a')]);
+        hear(chat, [_event('turn_ended', {})]);
+        await chat.readNewest();
+        expect(tools(chat), {'a': 'over'});
+      });
+
+      test('read again beside one that ended, runs as the page says', () async {
+        var page = <Map<String, dynamic>>[];
+        final chat = ChatConversation(read: (_) async => _page(page));
+        await chat.open();
+        hear(chat, [start('a'), start('b')]);
+        expect(tools(chat), {'a': 'over', 'b': 'runs'});
+        page = [start('a'), start('b'), end('b')];
+        await chat.readNewest();
+        expect(tools(chat), {'a': 'runs', 'b': 'done'});
+        hear(chat, [_event('turn_ended', {})]);
+        await chat.readNewest();
+        expect(tools(chat), {'a': 'over', 'b': 'done'});
+      });
+
+      test('read while two run, neither is ended by the turn before', () async {
+        final read = Completer<ChatHistoryPage>();
+        final chat = ChatConversation(read: (_) => read.future);
+        final opening = chat.open();
+        final asked = _event('user_message', {'content': 'build'});
+        hear(chat, [_event('turn_ended', {}), asked, start('a'), start('b')]);
+        read.complete(_page([asked, start('a'), start('b'), end('b')]));
+        await opening;
+        expect(tools(chat), {'a': 'runs', 'b': 'done'});
+      });
+
+      test('read while it runs, is not ended by the turn before it', () async {
+        final read = Completer<ChatHistoryPage>();
+        final chat = ChatConversation(read: (_) => read.future);
+        final opening = chat.open();
+        final asked = _event('user_message', {'content': 'build'});
+        hear(chat, [_event('turn_ended', {}), asked, start('a')]);
+        read.complete(_page([asked, start('a')]));
+        await opening;
+        expect(tools(chat), {'a': 'runs'});
+
+        hear(chat, [_event('turn_ended', {})]);
+        expect(tools(chat), {'a': 'over'});
+      });
+    });
+
+    for (final (what, before, after, held) in [
+      (
+        'words said anew after the rows that stayed',
+        ['Done.', 'b', 'x'],
+        ['b', 'x', 'c', 'Done.'],
+        [1, 2, null, null],
+      ),
+      (
+        'words said before and after them, of which the last were held',
+        ['a', 'b', 'Done.'],
+        ['Done.', 'a', 'b', 'Done.'],
+        [null, 0, 1, 2],
+      ),
+      (
+        'words said before and after them, of which the first were held',
+        ['Done.', 'b', 'x'],
+        ['Done.', 'b', 'x', 'c', 'Done.'],
+        [0, 1, 2, null, null],
+      ),
+    ]) {
+      test('read again, a new message is not taken for an old one: '
+          '$what', () async {
+        final pages = [before, after];
+        final conversation = ChatConversation(
+          read: (_) async => _page([
+            for (final text in pages.removeAt(0))
+              _event('text_delta', {'content': text}),
+          ]),
+        );
+        await conversation.open();
+        final was = [...conversation.items];
+        await conversation.readNewest();
+        expect(conversation.items.map((row) => row.text), after);
+        expect([
+          for (final row in conversation.items)
+            was.contains(row) ? was.indexOf(row) : null,
+        ], held);
+      });
+    }
+
+    test('the page before the oldest is put above it', () async {
+      final conversation = ChatConversation(
+        read: (before) async => before == null
+            ? _page(
+                [
+                  _event('user_message', {'content': 'second'}),
+                ],
+                hasMore: true,
+                cursor: 'c1',
+              )
+            : _page([
+                _event('user_message', {'content': 'first'}),
+              ]),
+      );
+      await conversation.open();
+      await conversation.loadOlder();
+
+      expect(conversation.items.map((i) => i.text), ['first', 'second']);
+      expect(conversation.hasMore, isFalse);
+    });
+
+    test('a failed read says so and can be asked again', () async {
+      var fail = true;
+      final conversation = ChatConversation(
+        read: (_) async {
+          if (fail) throw StateError('ENGINE_BUSY');
+          return _page([
+            _event('user_message', {'content': 'hi'}),
+          ]);
+        },
+      );
+      await conversation.open();
+      expect(conversation.load, ChatLoad.failed);
+
+      fail = false;
+      await conversation.open();
+      expect(conversation.load, ChatLoad.loaded);
+      expect(conversation.items.single.text, 'hi');
+    });
+  });
+
+  test('a tool is summed up by what it was given', () {
+    expect(
+      toolInputSummary({'file_path': '/a/b.dart', 'old': 'x'}),
+      '/a/b.dart',
+    );
+    expect(toolInputSummary({'command': 'ls\nrm -rf x'}), 'ls');
+    expect(toolInputSummary('git status'), 'git status');
+    expect(toolInputSummary(null), '');
+  });
+
+  group('the conversations held', () {
+    test('read once each, and only an open one hears live events', () async {
+      var reads = 0;
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) => (_) async {
+          reads++;
+          return _page([]);
+        },
+      );
+      final first = conversations.open('m1', 'a1', 's1');
+      expect(identical(conversations.open('m1', 'a1', 's1'), first), isTrue);
+      await Future<void>.delayed(Duration.zero);
+      expect(reads, 1);
+
+      conversations
+        ..ingest('m1', 'a1', 's1', 'text_delta', {'content': 'mine'})
+        ..ingest('m1', 'a2', 's2', 'text_delta', {'content': 'not mine'});
+      expect(first.items.map((i) => i.text), ['mine']);
+    });
+
+    test('an agent nobody has talked to yet is an empty chat, read from nowhere, and its first session a chat of its own', () async {
+      final read = <String>[];
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) => (_) async {
+          read.add(sessionId);
+          return _page([]);
+        },
+      );
+      // OpenCode makes its session at the first message (MSI, 2026-11-17: Show chat did nothing on such an agent).
+      final empty = conversations.open('m1', 'a1', null);
+      await Future<void>.delayed(Duration.zero);
+      expect(empty.load, ChatLoad.loaded);
+      expect(empty.items, isEmpty);
+      expect(read, isEmpty);
+
+      final first = conversations.open('m1', 'a1', 's1');
+      await Future<void>.delayed(Duration.zero);
+      expect(identical(first, empty), isTrue);
+      expect(read, isEmpty);
+    });
+
+    test('the first answer reaches the empty chat it was asked from, though the page names the session only after it', () async {
+      // Pixel, 2026-11-26: "hi" from Chat UI to a new OpenCode agent got no answer there, though the terminal had one.
+      // The daemon sends the session (agent_synced) just before the turn, and the page opens that session's chat a
+      // frame later: the turn had already gone by, and the read, made while OpenCode was answering, held only "hi".
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) =>
+            (_) async => _page([
+              _event('user_message', {'content': 'hi'}),
+            ]),
+      );
+      final empty = conversations.open('m1', 'a1', null);
+      await Future<void>.delayed(Duration.zero);
+
+      conversations
+        ..ingest('m1', 'a1', 's1', 'turn_started', {'userMessage': 'hi'})
+        ..ingest('m1', 'a1', 's1', 'text_delta', {'content': 'Hello!'});
+      final chat = conversations.open('m1', 'a1', 's1');
+      await Future<void>.delayed(Duration.zero);
+      expect(chat.working, isTrue);
+      conversations.ingest('m1', 'a1', 's1', 'turn_ended', {});
+
+      expect(identical(chat, empty), isTrue);
+      expect(chat.items.map((i) => (i.role, i.text)), [
+        (ChatRole.user, 'hi'),
+        (ChatRole.assistant, 'Hello!'),
+      ]);
+      expect(chat.working, isFalse);
+      expect(chat.lastTurn, isNotNull);
+    });
+  });
+
+  group("a shared agent's conversation", () {
+    test('is read once, and asked again is the same one', () async {
+      var reads = 0;
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) =>
+            (_) async => _page([]),
+      );
+      Future<ChatHistoryPage> read(String? before) async {
+        reads++;
+        return _page([
+          _event('user_message', {'content': 'since the grant'}),
+        ]);
+      }
+
+      final shared = conversations.openShared('m1', 'a1', read);
+      await Future<void>.delayed(Duration.zero);
+      expect(reads, 1);
+      expect(shared.load, ChatLoad.loaded);
+      expect(shared.items.single.text, 'since the grant');
+
+      expect(
+        identical(conversations.openShared('m1', 'a1', read), shared),
+        isTrue,
+      );
+      expect(identical(conversations.sharedOf('m1', 'a1'), shared), isTrue);
+      expect(conversations.sharedOf('m1', 'a2'), isNull);
+      await Future<void>.delayed(Duration.zero);
+      expect(reads, 1);
+    });
+
+    test(
+      'live events arrive as a list, and a turn shows working then not',
+      () async {
+        final conversations = ChatConversations(
+          reader: (machineId, sessionId) =>
+              (_) async => _page([]),
+        );
+        final shared = conversations.openShared(
+          'm1',
+          'a1',
+          (_) async => _page([]),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        conversations.ingestShared('m1', 'a1', [_event('turn_started', {})]);
+        expect(shared.working, isTrue);
+        conversations.ingestShared('m1', 'a1', [
+          _event('text_delta', {'content': 'hi'}),
+        ]);
+        expect(shared.items.map((i) => (i.role, i.text)), [
+          (ChatRole.assistant, 'hi'),
+        ]);
+        expect(shared.working, isTrue);
+        conversations.ingestShared('m1', 'a1', [_event('turn_ended', {})]);
+        expect(shared.working, isFalse);
+
+        // Another agent's events reach no one.
+        conversations.ingestShared('m1', 'a2', [
+          _event('text_delta', {'content': 'not mine'}),
+        ]);
+        expect(shared.items.map((i) => i.text), ['hi']);
+      },
+    );
+
+    test(
+      'dropped, it holds nothing, and later events change nothing',
+      () async {
+        final conversations = ChatConversations(
+          reader: (machineId, sessionId) =>
+              (_) async => _page([]),
+        );
+        final shared = conversations.openShared(
+          'm1',
+          'a1',
+          (_) async => _page(
+            [
+              _event('user_message', {'content': 'secret'}),
+            ],
+            hasMore: true,
+            cursor: 'c1',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        var told = 0;
+        shared.addListener(() => told++);
+
+        conversations.dropShared('m1', 'a1');
+        expect(shared.items, isEmpty);
+        expect(shared.hasMore, isFalse);
+        expect(shared.load, ChatLoad.idle);
+        expect(told, greaterThan(0));
+        expect(conversations.sharedOf('m1', 'a1'), isNull);
+
+        conversations.ingestShared('m1', 'a1', [
+          _event('text_delta', {'content': 'after'}),
+        ]);
+        expect(shared.items, isEmpty);
+        // Not disposed: a page still showing it may still listen.
+        expect(() => shared.addListener(() {}), returnsNormally);
+      },
+    );
+
+    test('a read still out when it is dropped lands nowhere', () async {
+      final page = Completer<ChatHistoryPage>();
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) =>
+            (_) async => _page([]),
+      );
+      final shared = conversations.openShared('m1', 'a1', (_) => page.future);
+      await Future<void>.delayed(Duration.zero);
+
+      conversations.dropShared('m1', 'a1');
+      page.complete(
+        _page([
+          _event('user_message', {'content': 'secret'}),
+        ]),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(shared.items, isEmpty);
+      expect(shared.load, ChatLoad.idle);
+    });
+
+    test(
+      'a read the owner cannot answer is unavailable; any other is failed',
+      () async {
+        final conversations = ChatConversations(
+          reader: (machineId, sessionId) =>
+              (_) async => _page([]),
+        );
+        final old = conversations.openShared(
+          'm1',
+          'a1',
+          (_) async => throw const ChatUnavailable(),
+        );
+        final broken = conversations.openShared(
+          'm1',
+          'a2',
+          (_) async => throw StateError('TIMEOUT'),
+        );
+        await Future<void>.delayed(Duration.zero);
+
+        expect(old.load, ChatLoad.unavailable);
+        expect(broken.load, ChatLoad.failed);
+      },
+    );
+
+    test("opening more of one's own chats keeps the shared one", () async {
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) =>
+            (_) async => _page([]),
+      );
+      final shared = conversations.openShared(
+        'm1',
+        'a1',
+        (_) async => _page([]),
+      );
+      for (var i = 0; i < ChatConversations.maxOpen; i++) {
+        conversations.open('m2', 'own$i', 's$i');
+      }
+      await Future<void>.delayed(Duration.zero);
+
+      expect(identical(conversations.sharedOf('m1', 'a1'), shared), isTrue);
+    });
+
+    test('clear forgets them too', () async {
+      final conversations = ChatConversations(
+        reader: (machineId, sessionId) =>
+            (_) async => _page([]),
+      );
+      final shared = conversations.openShared(
+        'm1',
+        'a1',
+        (_) async => _page([
+          _event('user_message', {'content': 'secret'}),
+        ]),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      conversations.clear();
+      expect(shared.items, isEmpty);
+      expect(conversations.sharedOf('m1', 'a1'), isNull);
+    });
+  });
+
+  group('how agents open', () {
+    test(
+      'terminal until Chat UI is on; one agent can be switched either way',
+      () async {
+        final storage = MemoryKeyValueStore();
+        final store = ChatViewStore(storage: storage);
+        await store.load();
+        expect(store.showsChat('m', 'a'), isFalse);
+
+        await store.setShowsChat('m', 'a', true);
+        expect(store.showsChat('m', 'a'), isTrue);
+        expect(store.showsChat('m', 'b'), isFalse);
+
+        // The Settings switch says how every agent opens.
+        await store.setChatByDefault(true);
+        expect(store.showsChat('m', 'b'), isTrue);
+        await store.setShowsChat('m', 'b', false);
+        expect(store.showsChat('m', 'b'), isFalse);
+
+        final again = ChatViewStore(storage: storage);
+        await again.load();
+        expect(again.chatByDefault, isTrue);
+        expect(again.showsChat('m', 'a'), isTrue);
+        expect(again.showsChat('m', 'b'), isFalse);
+      },
+    );
+  });
+}

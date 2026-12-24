@@ -43,10 +43,9 @@ export function fakeCore(over: Overrides = {}): CoreApi {
     turns: {
       send: vi.fn(), stop: vi.fn(), recent: vi.fn(async () => []), asks: vi.fn(async () => []),
       deliver: vi.fn(), cancelDelivery: vi.fn(() => false), onDelivery: vi.fn(() => () => {}),
-      leaseDeliveries: vi.fn(async () => true),
       ...over.turns,
     },
-    questions: { answer: vi.fn(), answerReviewed: vi.fn(async () => false), ...over.questions },
+    questions: { answer: vi.fn(), answerReviewed: vi.fn(async () => false), open: vi.fn(async () => null), ...over.questions },
     transcripts: { databaseHistory: vi.fn(() => undefined), lastTurn: vi.fn(async () => null), ...over.transcripts },
 
     account: {
@@ -75,7 +74,7 @@ export function fakeCore(over: Overrides = {}): CoreApi {
       ...over.account,
     },
     clients: {
-      viewerChanged: vi.fn(), viewerFrame: vi.fn(() => false), gridNamed: vi.fn(), gridModelsChanged: vi.fn(), dshInstallStatus: vi.fn(), windows: vi.fn(), observer: vi.fn(() => true),
+      viewerChanged: vi.fn(), viewerFrame: vi.fn(() => false), gridNamed: vi.fn(), dshInstallStatus: vi.fn(), windows: vi.fn(), observer: vi.fn(() => true),
       sendLocal: vi.fn(), sendToWindow: vi.fn(() => true), hasWindow: vi.fn(() => true), devicesChanged: vi.fn(), dialWatching: vi.fn(),
       turnCard: vi.fn(), turnSummary: vi.fn(),
       ...over.clients,
@@ -91,6 +90,8 @@ export function fakeCore(over: Overrides = {}): CoreApi {
       transcripts: vi.fn(), watching: vi.fn(), streams: vi.fn(),
       ...over.wifi,
     },
+    // Only a spec that gives a counter has one, as only a core that offers it does.
+    ...(over.count ? { count: over.count } : {}),
     // Only a spec that gives the cloud agents doors has them, as only a core that offers them does.
     ...(over.cloud ? { cloud: Object.assign({ publish: vi.fn(), ask: vi.fn(), unask: vi.fn() }, over.cloud) } : {}),
   }

@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import * as fs from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { env } from '../config/env.js'
 import { ensureBundledCoreHarnesses, ensureBundledDevices, ensureBundledHarnessMonitor, ensureBundledMemories, ensureBundledModelManager,
-  DEVICES_HARNESS_ID, HARNESS_MONITOR_ID, HARNESS_MONITOR_BUILTIN_SOURCE, MEMORIES_BUILTIN_SOURCE, MEMORIES_ID, MODEL_MANAGER_ID, type BundledFiles } from './builtins.js'
+  DEVICES_HARNESS_ID, HARNESS_MONITOR_ID, HARNESS_MONITOR_BUILTIN_SOURCE, isHiddenBuiltin, MEMORIES_BUILTIN_SOURCE, MEMORIES_ID,
+  MODEL_MANAGER_ID, type BundledFiles } from './builtins.js'
 import { dshListRows } from './wire.js'
 import { installedDsh, invalidateInstalledDsh, readInstalledIndex, upsertInstalledRecord } from './installed.js'
 import { lockDsh } from './lock.js'
@@ -12,6 +14,8 @@ import * as packageLock from './lock.js'
 import { createHash } from 'node:crypto'
 import { bundledRevisions } from './builtinIds.js'
 import { bundledPending } from '../core/viewersWake.js'
+
+vi.mock('node:fs', async (original) => ({ ...await original<object>() }))
 
 let root: string
 let original: string
@@ -34,6 +38,7 @@ beforeEach(() => {
   invalidateInstalledDsh()
 })
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   env.DSH_DIR = original
   invalidateInstalledDsh()
@@ -85,6 +90,35 @@ it.each(['not json', JSON.stringify({ spec: 1, id: 'other/package', name: 'Wrong
   expect(installedDsh(MODEL_MANAGER_ID)).toBeUndefined()
   expect(ensureBundledModelManager(bundle())).toBe(true)
 })
+// What Windows answers to the removal of a folder another program still holds a file in.
+const holdStaging = () => {
+  const remove = fs.rmSync
+  vi.spyOn(fs, 'rmSync').mockImplementation((path, options) => {
+    if (/[\\/]\.bundled[\\/].*\.tmp$/.test(String(path))) throw Object.assign(new Error('EBUSY: fixture'), { code: 'EBUSY' })
+    remove(path, options)
+  })
+}
+
+it('throws the error that stopped the install, not the removal of its staging folder\'s, and releases its lock', () => {
+  const denied = Object.assign(new Error('EACCES: fixture'), { code: 'EACCES' })
+  const write = fs.writeFileSync
+  vi.spyOn(fs, 'writeFileSync').mockImplementation((path, data, options) => {
+    if (String(path).endsWith('AGENTS.md')) throw denied
+    write(path, data, options)
+  })
+  holdStaging()
+  expect(() => ensureBundledModelManager(bundle())).toThrow(denied)
+  vi.restoreAllMocks()
+  expect(ensureBundledModelManager(bundle())).toBe(true)
+})
+
+it('installs when its staging folder cannot be removed', () => {
+  holdStaging()
+  expect(ensureBundledModelManager(bundle())).toBe(true)
+  expect(installedDsh(MODEL_MANAGER_ID)?.manifest.name).toBe('Model Manager')
+  expect(ensureBundledModelManager(bundle('next'))).toBe(true)
+})
+
 const bundle = (instructions = 'Help with local models') => ({
   'harness.json': { content: JSON.stringify({ spec: 1, id: MODEL_MANAGER_ID, name: 'Model Manager', engine: 'codex' }), executable: false },
   'AGENTS.md': { content: instructions, executable: false },
@@ -238,7 +272,7 @@ it('reports a non-Error dependency failure and still prepares the other bundled 
   const failure = vi.spyOn(packageLock, 'lockDsh').mockImplementationOnce(() => { throw 'lock backend unavailable' })
   try {
     expect(ensureBundledCoreHarnesses(log)).toBe(false)
-    expect(log).toHaveBeenCalledExactlyOnceWith('[core-harnesses] Could not prepare Model Manager: lock backend unavailable')
+    expect(log).toHaveBeenCalledExactlyOnceWith('[core-harnesses] Could not prepare Model Manager: string')
     expect(installedDsh(MODEL_MANAGER_ID)).toBeUndefined()
     expect(installedDsh(DEVICES_HARNESS_ID)).toBeDefined()
     expect(installedDsh(HARNESS_MONITOR_ID)).toBeDefined()
@@ -260,4 +294,22 @@ it('ships Memories with the release, adopting the Store copy and never a develop
   expect(ensureBundledMemories(coreFiles(MEMORIES_ID, 'next release'))).toBe(true)
   expect(readInstalledIndex().find(row => row.id === MEMORIES_ID)!.dir).toBe(linked)
   expect(ensureBundledMemories({})).toBe(false)
+})
+
+it('keeps an installed Hachi as it was and out of every list: nothing uninstalls it (#5466)', () => {
+  const dir = join(root, 'autonomous', 'hachi')
+  mkdirSync(dir, { recursive: true })
+  for (const [name, file] of Object.entries(coreFiles('autonomous/hachi', 'an earlier release'))) writeFileSync(join(dir, name), file.content)
+  upsertInstalledRecord({ id: 'autonomous/hachi', dir, source: 'builtin:hachi', ref: null, commit: null, revision: 'h1', linked: false, installedAt: 9 })
+  const record = readInstalledIndex().find(row => row.id === 'autonomous/hachi')
+  const installed = installedDsh('autonomous/hachi')!
+  expect(isHiddenBuiltin(installed)).toBe(true)
+  expect(dshListRows([installed], [])).toEqual([])
+  vi.stubGlobal('__MODEL_MANAGER_BUNDLE__', JSON.stringify(coreFiles(MODEL_MANAGER_ID)))
+  vi.stubGlobal('__DEVICES_BUNDLE__', JSON.stringify(coreFiles(DEVICES_HARNESS_ID)))
+  vi.stubGlobal('__HARNESS_MONITOR_BUNDLE__', JSON.stringify(coreFiles(HARNESS_MONITOR_ID)))
+  vi.stubGlobal('__MEMORIES_BUNDLE__', JSON.stringify(coreFiles(MEMORIES_ID)))
+  expect(ensureBundledCoreHarnesses()).toBe(true)
+  expect(readInstalledIndex().find(row => row.id === 'autonomous/hachi')).toEqual(record)
+  expect(readFileSync(join(dir, 'AGENTS.md'), 'utf8')).toBe('an earlier release')
 })

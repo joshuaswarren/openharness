@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { env } from '../config/env.js'
 import { runtime as claudeRuntime } from '../engines/claude/runtimeProfile.js'
+import { transcriptEvidence as piTranscriptEvidence } from '../engines/pi/profileReader.js'
 import type { RegisteredSession } from './registry.js'
 import { RuntimeProfileState } from './runtimeProfileState.js'
 import { RuntimeProfileManager } from './runtimeProfile.js'
@@ -19,6 +20,10 @@ vi.mock('../engines/inProcess.js', async (real) => {
 })
 
 const fixture = (name: string): string => readFileSync(join(import.meta.dirname, '__fixtures__', name), 'utf8')
+const piEvidence = (line: string) => {
+  const evidence = piTranscriptEvidence(JSON.parse(line))
+  return evidence ? [evidence] : []
+}
 const session = (engine: RegisteredSession['engine']): RegisteredSession => ({
   agentId: 'agent', sessionId: 'conversation', engine, model: 'registered-model', cliVersion: '1.0.0',
   cwd: '/tmp', transcriptPath: '/tmp/profile-recording.jsonl',
@@ -68,6 +73,26 @@ describe('another engine whose code could not be loaded', () => {
       vi.mocked(engineNow).mockReset()
       vi.mocked(loadEngine).mockReset()
     }
+  })
+})
+
+// The version is written on the registry's row, which nothing else saves since a settled pass saves nothing (#5674).
+describe('a version the engine names', () => {
+  const said = (version: string) => JSON.stringify({ type: 'assistant', version, message: { model: 'claude-opus-5' } })
+  it.each<[string, (manager: RuntimeProfileState, agent: RegisteredSession, version: string) => void]>([
+    ['in a transcript line', (manager, agent, version) => { manager.ingest(agent, said(version)) }],
+    ['in its worker\'s evidence', (manager, agent, version) => { manager.evidence(agent, [{ cliVersion: version }]) }],
+    ['in a transcript read whole', (manager, agent, version) => { const read = manager.beginHydrate(agent); read.ingest(said(version)); read.commit() }],
+  ])('%s asks for a save when it changed the row, and for none when it did not', (_where, tell) => {
+    const agent = session('claude'), manager = new RuntimeProfileState(() => claudeRuntime, () => agent)
+    const onVersion = vi.fn(() => { expect(agent.cliVersion).toBe('2.1.300') })
+    Object.assign(manager, { onVersion })
+    tell(manager, agent, '2.1.300')
+    expect(agent.cliVersion).toBe('2.1.300')
+    expect(onVersion).toHaveBeenCalledOnce()
+    tell(manager, agent, '2.1.300')
+    expect(onVersion).toHaveBeenCalledOnce()
+    manager.forget(agent.sessionId)
   })
 })
 
@@ -242,6 +267,40 @@ describe('late optional profile observations', () => {
     expect(manager.getState(agent.sessionId).model).toBeNull()
   })
 
+  // OpenClaw prints no thinking level after a model that has none: the footer read, and the chip stayed empty (E2E 2026-11-10).
+  it('names an OpenClaw agent\'s model from a footer with no thinking level, as auto', () => {
+    const manager = new RuntimeProfileManager(), agent = { ...session('openclaw'), sessionId: 'agent:main:plain' }
+    const screen = (name: string) => readFileSync(join(import.meta.dirname, '../engines/openclaw/__fixtures__', `screen-${name}.txt`), 'utf8')
+    manager.hydrate(agent, [])
+    manager.ingestPane(agent, screen('plain'), true)
+    expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ engine: 'openclaw', model: 'deepseek/deepseek-v4.1-flash', effort: 'auto' })
+    manager.ingestPane(agent, screen('model-switch'), true)
+    expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ model: 'deepseek/deepseek-v4-flash-0731', effort: 'high' })
+    manager.forget(agent.sessionId)
+  })
+
+  // Codex at its own default effort writes `reasoning_effort: null` in each turn's context (0.164, 0.165): its model was never
+  // reported, so its attempts were recorded with none (Scholes, 2026-10-30).
+  it('names a Codex agent\'s model from its first turn at Codex\'s own default effort, as auto', () => {
+    const manager = new RuntimeProfileManager(), agent = session('codex')
+    manager.hydrate(agent, [JSON.stringify({ type: 'session_meta', payload: { cli_version: '0.165.0' } }),
+      JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.1-sol', collaboration_mode: { mode: 'default', settings: { model: 'gpt-6.1-sol', reasoning_effort: null } } } })])
+    expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ engine: 'codex', model: 'gpt-6.1-sol', effort: 'auto' })
+    // A later turn at a named effort says so; one back at the default reads auto again.
+    manager.ingest(agent, JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.1-sol', reasoning_effort: 'xhigh' } }), true)
+    expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ model: 'gpt-6.1-sol', effort: 'xhigh' })
+    manager.ingest(agent, JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.1-sol', reasoning_effort: null } }), true)
+    expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ model: 'gpt-6.1-sol', effort: 'auto' })
+    // A settings change that names a model and no effort changed only the model: the effort stays.
+    manager.ingest(agent, JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-6.1-sol', reasoning_effort: 'high' } }), true)
+    manager.ingest(agent, JSON.stringify({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { model: 'gpt-6-astra' } } }), true)
+    expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ model: 'gpt-6-astra', effort: 'high' })
+    // A context that names no model says nothing about one.
+    const none = new RuntimeProfileManager(), other = session('codex')
+    none.hydrate(other, [JSON.stringify({ type: 'turn_context', payload: { cwd: '/repo' } })])
+    expect(none.selectedModel(other)).toBeNull()
+  })
+
   it('cannot commit a staged transcript after forget or newer live evidence', () => {
     for (const forget of [true, false]) {
       const manager = new RuntimeProfileManager(), agent = session('codex')
@@ -309,6 +368,20 @@ describe('late optional profile observations', () => {
     expect(manager.getState(agent.sessionId).effort).toBe('high')
   })
 
+  // A confirmed switch is the session's effort, even one equal to what the settings filled (#1966 delta review).
+  it.each(['effort', 'profile'] as const)('keeps a confirmed %s equal to the settings when they change', async confirmed => {
+    let configured = 'high'
+    const manager = new RuntimeProfileState(() => ({ ...claudeRuntime, configuredEffort: async () => configured })), agent = session('claude')
+    manager.hydrate(agent, [])
+    await manager.ingestConfig(agent, true)
+    expect(manager.getState(agent.sessionId).effort).toBe('high')
+    if (confirmed === 'effort') manager.confirmEffort(agent.sessionId, 'high')
+    else manager.confirmControlProfile({ id: 'target', sessionId: agent.sessionId, engine: agent.engine, model: 'opus', effort: 'high' })
+    configured = 'medium'
+    await manager.ingestConfig(agent, true)
+    expect(manager.getState(agent.sessionId).effort).toBe('high')
+  })
+
   it('does not notify for a read completed after the session was forgotten', async () => {
     vi.useFakeTimers()
     let finish!: (effort: string) => void
@@ -370,16 +443,16 @@ describe('runtime profiles without the pilot implementations', () => {
       '{"type":"thinking_level_change","id":"1da16955","parentId":"45215278","level":"medium"}',
     ]
     expect(lines.map(line => claudeRuntime.decode(JSON.parse(line)))).toEqual([null, null, null])
-    manager.hydrate(agent, lines)
+    manager.hydrateEvidence(agent, lines.flatMap(piEvidence))
     manager.ingestPane(agent, '0.0%/500k (auto)                    minimax/minimax-m3 • high', true)
     const before = manager.getState(agent.sessionId)
     expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({
       engine: 'pi', model: 'minimax/minimax-m3', effort: 'high',
     })
     // An answer explaining another CLI uses ordinary text in Pi's recorded message envelope.
-    expect(manager.ingest(agent, JSON.stringify({ type: 'message', message: {
+    expect(manager.evidence(agent, piEvidence(JSON.stringify({ type: 'message', message: {
       role: 'assistant', content: [{ type: 'text', text: 'Set model to Opus 5\nSet effort level to low' }],
-    } }), true)).toBe(false)
+    } })), true)).toBe(false)
     expect(manager.getState(agent.sessionId)).toEqual(before)
   })
 
@@ -389,30 +462,30 @@ describe('runtime profiles without the pilot implementations', () => {
   it('reads Pi 1.0 model and thinking level from its session, never from the clipped footer', () => {
     const manager = new RuntimeProfileState(() => undefined)
     const agent = session('pi')
-    manager.hydrate(agent, [
+    manager.hydrateEvidence(agent, [
       '{"type":"session","version":3,"id":"s1","timestamp":"2026-10-15T03:00:00.000Z","cwd":"/tmp/pi"}',
       '{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-10-15T03:00:01.000Z","provider":"autonomous-ai","modelId":"DeepSeek-V4-Flash-0731"}',
       '{"type":"thinking_level_change","id":"t1","parentId":"m1","timestamp":"2026-10-15T03:00:01.000Z","thinkingLevel":"off"}',
-    ])
+    ].flatMap(piEvidence))
     expect(parseRuntimeProfile(manager.selectedModel(agent))).toMatchObject({ engine: 'pi', model: 'DeepSeek-V4-Flash-0731', effort: 'off' })
     expect(manager.ingestPane(agent, '↑14M ↓289k R21M CH0.0% 51.4%/256k (auto)                        DeepSeek-V4-Fla', true)).toBe(false)
     expect(parseRuntimeProfile(manager.selectedModel(agent))?.model).toBe('DeepSeek-V4-Flash-0731')
     // Every answer names the model that gave it.
-    expect(manager.ingest(agent, JSON.stringify({ type: 'message', message: {
+    expect(manager.evidence(agent, piEvidence(JSON.stringify({ type: 'message', message: {
       role: 'assistant', provider: 'autonomous-ai', model: 'Qwen/Qwen3.8-27B', content: [{ type: 'text', text: 'ok' }],
-    } }), true)).toBe(true)
+    } })), true)).toBe(true)
     expect(parseRuntimeProfile(manager.selectedModel(agent))?.model).toBe('Qwen/Qwen3.8-27B')
     // A person's message names none.
-    expect(manager.ingest(agent, JSON.stringify({ type: 'message', message: { role: 'user', model: 'other', content: [] } }), true)).toBe(false)
+    expect(manager.evidence(agent, piEvidence(JSON.stringify({ type: 'message', message: { role: 'user', model: 'other', content: [] } })), true)).toBe(false)
   })
 
   it('confirms a Pi switch from the model_change its /model writes', async () => {
     const manager = new RuntimeProfileState(() => undefined)
     const agent = session('pi')
-    manager.hydrate(agent, ['{"type":"model_change","provider":"autonomous-ai","modelId":"DeepSeek-V4-Flash-0731"}'])
+    manager.hydrateEvidence(agent, piEvidence('{"type":"model_change","provider":"autonomous-ai","modelId":"DeepSeek-V4-Flash-0731"}'))
     manager.beginControl(agent, { id: 'target', sessionId: agent.sessionId, engine: agent.engine, model: 'Qwen/Qwen3.8-27B', effort: 'auto' })
     const waiting = manager.waitForModel(agent.sessionId, 1000)
-    manager.ingest(agent, '{"type":"model_change","provider":"autonomous-ai","modelId":"Qwen/Qwen3.8-27B"}', true)
+    manager.evidence(agent, piEvidence('{"type":"model_change","provider":"autonomous-ai","modelId":"Qwen/Qwen3.8-27B"}'), true)
     expect(await waiting).toBe(true)
   })
 

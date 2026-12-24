@@ -14,8 +14,8 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { DaemonWebSocket, daemonDataDir, daemonFetch, daemonSocketPath } from './localDaemon.mjs';
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
@@ -36,7 +36,7 @@ export function bridgeUrl(env = process.env) {
 
 /** Where the CLI keeps its own state. Read-only here, and only for facts the app shows too. */
 export function dataDir(env = process.env) {
-  return env.ADAPTER_DATA_DIR || join(homedir(), '.harness', 'cli', 'data');
+  return daemonDataDir(env);
 }
 
 /**
@@ -44,13 +44,16 @@ export function dataDir(env = process.env) {
  *
  * Since Harness 0.4.21 the loopback port (REST and `/api/local-ws`) answers 401 to a process that does
  * not show `X-Harness-Local: <credential>`, the 0600 `hook-credential` file in Harness's data folder
- * (`ADAPTER_DATA_DIR`, default `~/.harness/cli/data`) — so only the OS user Harness runs as gets in.
+ * (`ADAPTER_DATA_DIR`, default `cli/data` in Harness's data root) — so only the OS user Harness runs as gets in.
  * Read with the CLI's own checks (cli/src/lib/hookAuth.ts `readHookCredential`): a folder that is ours
  * and nobody else can write, a 0600 regular file of ours, a 43-character base64url value. Anything else
  * is no credential and no header (the CLI also tightens a 0755 folder; a reader leaves it alone).
  * The same function, by the same name, is in every Store package that talks to the daemon.
  */
 export function localCredentialHeaders(env = process.env) {
+  // Where a socket can be, and on Windows, where the daemon's pipe is the way, nothing carries the credential: a holder of the
+  // TCP port would hear it (localDaemon.mjs; on Windows the Team account's daemon can hold it from boot, audit W1).
+  if (process.platform === 'win32' || daemonSocketPath(65_535, env)) return {};
   const dir = dataDir(env);
   const uid = typeof process.getuid === 'function' ? process.getuid() : null;
   const opened = [];
@@ -77,7 +80,9 @@ const CREDENTIAL_REFUSED = "Harness refused this process's local credential. Run
 
 /** Whether the daemon behind a bridge socket that would not open refused the credential: a WebSocket
  *  cannot report the 401, so the same headers are shown once over plain HTTP, which can. */
-async function credentialRefused(url, headers) {
+async function credentialRefused(url, headers, env = process.env) {
+  // Over the socket or the pipe no credential is shown, and the port may be anyone's: there is nothing to ask it.
+  if (process.platform === 'win32' || daemonSocketPath(65_535, env)) return false;
   try {
     const answer = await fetch(url.replace(/^ws:/, 'http:'), { headers, signal: AbortSignal.timeout(2000) });
     await answer.body?.cancel();
@@ -90,7 +95,8 @@ async function credentialRefused(url, headers) {
 async function call(method, path, { body, timeoutMs = 15_000, env = process.env } = {}) {
   let res;
   try {
-    res = await fetch(new URL(path, daemonBase(env)), {
+    res = await daemonFetch(new URL(path, daemonBase(env)), {
+      env,
       method,
       headers: { 'x-adapter-local': '1', ...localCredentialHeaders(env), ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
@@ -199,7 +205,7 @@ function sessionsFor(WebSocketImpl) {
 function openSession(machineId, { env, WebSocketImpl, timeoutMs, forceReconnect = false }) {
   const byMachine = sessionsFor(WebSocketImpl);
   let socket, url, headers;
-  try { url = bridgeUrl(env); headers = localCredentialHeaders(env); socket = new WebSocketImpl(url, { headers }); }
+  try { url = bridgeUrl(env); headers = localCredentialHeaders(env); socket = new WebSocketImpl(url, { headers, env }); }
   catch { return Promise.reject({ ok: false, error: DOWN }); }
   const session = { socket, waiters: new Map(), heartbeat: null };
   const fail = (answer) => {
@@ -223,7 +229,7 @@ function openSession(machineId, { env, WebSocketImpl, timeoutMs, forceReconnect 
     })); });
     socket.addEventListener('error', () => {
       if (opened) { settle(reject, { ok: false, error: DOWN }); fail({ ok: false, error: DOWN }); return; }
-      refusal = credentialRefused(url, headers).then(refused => {
+      refusal = credentialRefused(url, headers, env).then(refused => {
         const answer = { ok: false, error: refused ? CREDENTIAL_REFUSED : DOWN };
         settle(reject, answer); fail(answer);
       });
@@ -278,7 +284,7 @@ function ask(session, timeoutMs) {
   });
 }
 
-export async function listHarnesses(machineId, { timeoutMs = 20_000, env = process.env, WebSocketImpl = globalThis.WebSocket } = {}) {
+export async function listHarnesses(machineId, { timeoutMs = 20_000, env = process.env, WebSocketImpl = DaemonWebSocket } = {}) {
   if (!WebSocketImpl) return { ok: false, error: 'Node 22 or newer is required to read a machine roster.' };
   const byMachine = sessionsFor(WebSocketImpl);
   const existing = byMachine.get(machineId);

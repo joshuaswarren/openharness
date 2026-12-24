@@ -11,21 +11,26 @@
  * command it sandboxes whether or not Harness runs; but kill(pid, 0) still answers ESRCH for a pid that is gone. With a
  * sandbox and no daemon, the agent is told to start Harness outside the sandbox, where `harness start` can write.
  */
-import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { env } from '../config/env.js'
+import { readPidFile } from './daemonState.js'
+import { type KnownLines, lineOf } from './knownLine.js'
 
-export const NOT_RUNNING = 'Harness is not running here. Start it with `harness start`.'
-/**
- * Where Harness set Codex up, its rules run a `harness` agent command outside the sandbox only when every command in
- * the line is one (codex-rs core/src/exec_policy.rs, 0.162.1): `harness wait x; echo $?` is sandboxed and lands here.
- * Run alone, it needs no escalation; where Harness has no rules, it does.
- */
-export const SANDBOXED = 'Harness is running, but a sandbox keeps this shell from reaching it (Codex runs commands in one). '
-  + 'Run this harness command by itself, not piped or joined with other commands: Harness lets Codex run it outside the '
-  + 'sandbox then, without asking. If it is still blocked, run it outside the sandbox. Harness needs no starting.'
-/** Nothing running, and the sandbox refuses `harness start` its data folder as well (mkdir EPERM). */
-export const START_OUTSIDE = 'Harness is not running here, and this sandbox keeps it from starting. '
-  + 'Run `harness start` outside the sandbox (with escalated permissions).'
+export type UnreachableKind = 'daemon_not_running' | 'daemon_sandboxed' | 'daemon_start_outside'
+
+export const UNREACHABLE_LINES: KnownLines<UnreachableKind> = {
+  daemon_not_running: 'Harness is not running here. Start it with `harness start`.',
+  // Where Harness set Codex up, its rules run a `harness` agent command outside the sandbox only when every command in
+  // the line is one (codex-rs core/src/exec_policy.rs, 0.162.1): `harness wait x; echo $?` is sandboxed and lands here.
+  // Run alone, it needs no escalation; where Harness has no rules, it does.
+  daemon_sandboxed: 'Harness is running, but a sandbox keeps this shell from reaching it (Codex runs commands in one). Run this harness command by itself, not piped or joined with other commands: Harness lets Codex run it outside the sandbox then, without asking. If it is still blocked, run it outside the sandbox. Harness needs no starting.',
+  // Nothing running, and the sandbox refuses `harness start` its data folder as well (mkdir EPERM).
+  daemon_start_outside: 'Harness is not running here, and this sandbox keeps it from starting. Run `harness start` outside the sandbox (with escalated permissions).',
+}
+
+export const NOT_RUNNING = lineOf(UNREACHABLE_LINES, 'daemon_not_running')
+export const SANDBOXED = lineOf(UNREACHABLE_LINES, 'daemon_sandboxed')
+export const START_OUTSIDE = lineOf(UNREACHABLE_LINES, 'daemon_start_outside')
 
 export interface SandboxEvidence {
   /** What failed: a connection's or a file's error. */
@@ -36,12 +41,11 @@ export interface SandboxEvidence {
   signal?: (pid: number, signal: 0) => void
 }
 
-/** The daemon's pid, as the pid file in [dataDir] names it (lib/daemonState.ts `PID_FILE`). */
+/** The daemon's pid, as the pid file in [dataDir] names it (lib/daemonState.ts `PID_FILE`); a file that cannot be read
+ *  names none. */
 export function pidIn(dataDir: string): number | null {
-  try {
-    const pid = parseInt(readFileSync(join(dataDir, 'adapter.pid'), 'utf8').trim(), 10)
-    return pid > 0 ? pid : null
-  } catch { return null }
+  const read = readPidFile(join(dataDir, 'adapter.pid'))
+  return read.state === 'pid' ? read.pid : null
 }
 
 /** A connection or a file refused by a policy on the way, not by a daemon that is not there (ECONNREFUSED, ENOENT). */
@@ -65,10 +69,21 @@ export function sandboxed({ error, pid = null, env = process.env, signal = (p, s
   return refused(error) || codexSandbox(env)
 }
 
+/** Which line tells that the daemon cannot be reached. */
+export function unreachableKind(evidence: SandboxEvidence = {}): UnreachableKind {
+  if (sandboxed(evidence)) return 'daemon_sandboxed'
+  return codexSandbox(evidence.env ?? process.env) ? 'daemon_start_outside' : 'daemon_not_running'
+}
+
 /** What to say when the daemon cannot be reached. */
 export function unreachableText(evidence: SandboxEvidence = {}): string {
-  if (sandboxed(evidence)) return SANDBOXED
-  return codexSandbox(evidence.env ?? process.env) ? START_OUTSIDE : NOT_RUNNING
+  return lineOf(UNREACHABLE_LINES, unreachableKind(evidence))
+}
+
+/** What to say when this shell cannot reach the daemon of [dataDir]: stopped, or out of reach in a sandbox. The agent
+ *  verbs reach the daemon that made their pane, whose folder may not be this CLI's. */
+export function daemonUnreachableText(error?: unknown, dataDir: string = env.ADAPTER_DATA_DIR): string {
+  return unreachableText({ error, pid: pidIn(dataDir) })
 }
 
 /** What `harness start` says for [evidence.error] in place of the error itself, or null when it is no sandbox's doing:

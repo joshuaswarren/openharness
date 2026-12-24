@@ -228,7 +228,11 @@ Future<GroupSyncOutcome> syncTrustGroup({
     if (pin == null) return GroupSyncOutcome.none;
     final identity = await keys.identity();
     final selfPub = b64e(identity.pub);
-    final local = await _seeded(keys, selfPub, await suspended?.call() ?? const {});
+    final local = await _seeded(
+      keys,
+      selfPub,
+      await suspended?.call() ?? const {},
+    );
     final self = GroupMember(
       pub: selfPub,
       kind: 'viewer',
@@ -240,8 +244,10 @@ Future<GroupSyncOutcome> syncTrustGroup({
       identity: identity,
       peerPub: pin.pub,
     );
-    final uri = Uri.parse('$wsBaseUrl/api/web-ws')
-        .replace(queryParameters: {'autonomousEnv': autonomousEnv});
+    // It says what it is (`?client=`; backend lib/wsAttribution.ts, WebSocket roadmap Phase 0).
+    final uri = Uri.parse('$wsBaseUrl/api/web-ws').replace(
+      queryParameters: {'autonomousEnv': autonomousEnv, 'client': 'group-sync'},
+    );
     final ch = channel = socket(uri, [accessToken]);
     final reply = await () async {
       await ch.ready;
@@ -254,7 +260,8 @@ Future<GroupSyncOutcome> syncTrustGroup({
       });
     }().timeout(timeout, onTimeout: () => null);
     if (reply == null || reply['error'] != null) return GroupSyncOutcome.none;
-    if (reply['devlog'] != null) await onDevlog?.call(b64e(pin.pub), reply['devlog']);
+    if (reply['devlog'] != null)
+      await onDevlog?.call(b64e(pin.pub), reply['devlog']);
 
     final incoming = GroupRoster.parse(reply);
     final theirs = GroupMember.tryParse(reply['self']);

@@ -18,6 +18,8 @@ import time
 import unicodedata
 import urllib.request
 
+import harness_home
+
 ROOT = Path(__file__).resolve().parents[1]
 PORT = int(os.environ.get('HN_WORKSPACE_PORT', '19920'))
 assert 19920 <= PORT <= 19929, 'refusing a non-test workspace port'
@@ -276,17 +278,21 @@ def machine_prompt_journey():
         # The question is asked in its own box; the panel's search line stays the search.
         shown('┌─' + title)
         shown('[ Cancel ]  [ ' + action + ' ]')
-        assert 'Search machines, links and steps' in screen()
+        assert 'Search machines' in screen()
 
+    # The list's own column: the preview beside it may name the row too.
+    list_x = 40
     hn('devices')
-    shown('Set password…')
-    click_text('Set password…')
+    shown('Remote password')
+    shown('not set')
+    # With no password yet, its one row asks for one at once.
+    click_text('Remote password', before=list_x)
     shown('New remote password')
     dialog('Set Remote Password', 'Continue')
     paste_password()
     assert '│' + '•' * len('fixture pasted password') in screen(), 'the password is typed into the dialog input'
     # A list click used to become Enter and accept the unfinished password.
-    click_text('Refresh links')
+    click_text('Add a machine', before=list_x)
     shown('New remote password')
     assert 'Repeat password' not in screen()
     click_text('Continue')
@@ -301,13 +307,17 @@ def machine_prompt_journey():
     shown('Nothing changed')
     assert not actions() and 'fixture pasted password' not in screen()
 
-    click_text('Set password…')
+    click_text('Remote password', before=list_x)
     paste_password()
     click_text('Continue')
     paste_password()
     click_text('Continue')
     click_text('[ Yes ]')
     wait(lambda: actions() == ['set'], 'one explicitly confirmed password write')
+    # Once there is one, its row opens Change and Clear.
+    shown('✓ Remote password')
+    click_text('Remote password', before=list_x)
+    shown('Change password…')
     shown('Clear password…')
     click_text('Clear password…')
     shown('Prevent new links')
@@ -321,8 +331,12 @@ def machine_prompt_journey():
         snapshot(f'machine-confirmation-{cols}x{rows}')
     click_text('Cancel')
     assert actions() == ['set']
-    keys('Escape')
     tmux('resize-window', '-t', 'test', '-x', '170', '-y', '44')
+    # Esc leaves the password's level first, then closes the panel.
+    keys('Escape')
+    shown('Your machines')
+    keys('Escape')
+    wait(lambda: 'Machines & devices' not in screen(), 'the panel closes')
     shown('Alpha task terminal')
     print('PASS workspace: machine prompts accept mouse confirmation, protect pasted passwords, cancel and resize', flush=True)
 
@@ -345,7 +359,7 @@ def placement_restart_journey(command, alpha):
     assert len(requests('agent_create')) == 1
     made = requests('agent_create')[0]['payload']['creationId']
     replacement = next(a['id'] for a in api()['agents'][api()['local']] if a['name'] == 'Alpha task' and a['status'] != 'stopped')
-    sessions_file = BASE / '.harness' / 'tui' / f'sessions-{PREFIX}.json'
+    sessions_file = harness_home.path(BASE, ENV, 'tui') / f'sessions-{PREFIX}.json'
     wait(lambda: sessions_file.exists() and any(r.get('agent') == replacement for r in json.loads(sessions_file.read_text()).get('pending_workspace', [])), 'pending view is saved before client exit')
     snapshot('placement-pending-before-restart')
     tmux('set-window-option', '-t', TARGET, 'remain-on-exit', 'on')
@@ -420,7 +434,7 @@ def mirror_journey(command, source):
     api({'action': 'activity', 'agent': replacement_agent, 'activity': 'working'})
     before_stop = len(requests('agent_close'))
     close_from_menu(row=0)
-    shown('Stop? Saved history will remain.')
+    shown('Stopping this harness will close this pane. History will be saved.')
     click_text('[ Stop ]')
     wait(lambda: original_pane not in hn('list-panes', '-s', '-t', 'mirror-review', '-F', '#{pane_id}').splitlines(), 'confirmed Stop closes the owning session view')
     wait(lambda: source not in tmux('capture-pane', '-p', '-t', 'test:0').splitlines()[0], 'owner no longer shows the stopped harness')
@@ -604,7 +618,9 @@ try:
     with socket.socket() as probe:
         probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(('127.0.0.1', PORT))
-    mock = subprocess.Popen(['node', str(ROOT / 'tests/workspace-mock.mjs'), str(PORT)], env=ENV,
+    # The mock puts its socket where a daemon on this computer would; hn finds it by its own rule.
+    mock = subprocess.Popen(['node', str(ROOT / 'tests/workspace-mock.mjs'), str(PORT)],
+                            env={**ENV, 'ADAPTER_DATA_DIR': str(harness_home.path(BASE, ENV, 'cli') / 'data')},
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     for _ in range(100):
         assert mock.poll() is None, mock.stderr.read().decode() if mock.poll() is not None else ''
@@ -881,13 +897,17 @@ try:
     wait(lambda: 'Cancel' not in screen(), 'Cancel is the default stop action')
     assert len(hn('list-panes', '-F', '#{pane_id}').splitlines()) == 2
     close_from_menu(occurrence=1, row=y - 1)
-    shown('Stop? Saved history will remain.')
+    shown('Stopping this harness will close this pane. History will be saved.')
     click_text('[ Stop ]')
     shown('could not save')
+    # As Desktop: the failure keeps the pane, and offers to close only the view.
+    shown('[ Keep open ]')
+    shown('[ Close pane ]')
     assert len(hn('list-panes', '-F', '#{pane_id}').splitlines()) == 2
     snapshot('stop-save-failed')
     keys('Escape')
     wait(lambda: 'Stop not confirmed' not in screen(), 'dismiss stop failure')
+    assert len(hn('list-panes', '-F', '#{pane_id}').splitlines()) == 2
     print('PASS workspace: busy stop defaults to Cancel and a save failure keeps its pane', flush=True)
 
     # Mouse reporting inside the program is still the program's. Header controls consume their
@@ -986,7 +1006,7 @@ try:
     # and a missing progress phrase alone can also mean its frame has not been drawn yet.
     hn('select-window', '-t', workspace)
     wait(lambda: 'Alpha task terminal' in (painted := screen())
-         and 'Stop Harness' not in painted and 'Remote' not in painted.splitlines()[-1],
+         and 'Close pane' not in painted and 'Remote' not in painted.splitlines()[-1],
          'idle stop paints the remaining workspace and dismisses its dialog')
 
     # Mouse creation keeps the GUI: + opens a harness dialog in this window;
@@ -1062,7 +1082,7 @@ try:
     tmux('set-window-option', '-t', 'test', 'remain-on-exit', 'on')
     hn('hn-hand-over')
     wait(lambda: tmux('display-message', '-p', '-t', 'test', '#{pane_dead}').strip() == '1', 'client hands off for restart')
-    sessions_file = BASE / '.harness' / 'tui' / f'sessions-{PREFIX}.json'
+    sessions_file = harness_home.path(BASE, ENV, 'tui') / f'sessions-{PREFIX}.json'
     saved = json.loads(sessions_file.read_text())
     old_identity = {'machine': joined, 'localOnly': False}
     stale = {'name': 'old-account-session', 'id': 90000, 'desk': False, 'owner': None,

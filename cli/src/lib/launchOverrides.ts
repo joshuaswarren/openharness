@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs'
 /**
  * What a pane has to be launched WITH, beyond the engine's own argv, for the engine to come back
  * where it was: on the same grid with the same credential, or under the same Codex profile.
@@ -8,13 +9,14 @@
  * its own login, spending the wrong account while looking identical. Written once so the three
  * callers cannot drift: the half that drifts is the half nobody ran today.
  *
- * Dependency-injected like restoreAgents.ts, because the two machine-specific parts (the tmux version
- * probe and the config directory writer) are exactly the parts worth stubbing in a spec.
+ * Dependency-injected like restoreAgents.ts, because the two machine-specific parts (the terminal
+ * backend's capabilities and the config directory writer) are exactly the parts worth stubbing in a spec.
  */
 
 import type { NativeLaunch, NativeLaunchResult, NativeLaunchSource } from '../engines/nativeLaunch.js'
 import type { AgentEngine } from '../engines/types.js'
 import { subscriptionModelLaunch } from './subscriptionModel.js'
+import { launchModelArgs, type LaunchModel } from './launchModel.js'
 import { ownLoginProviderArgs } from '../engines/launches.js'
 import { namedAgentArgs, supportsNamedAgent } from './engineLaunch.js'
 import { profileEnvironment } from './engineHomes.js'
@@ -28,15 +30,22 @@ import {
   type GridLaunchRecord,
   type GridLaunchRequest,
 } from './gridLaunchWire.js'
-import { TMUX_SESSION_ENV_MIN } from './tmuxVersion.js'
+import type { TerminalBackendCapabilities } from './terminalTypes.js'
+import { tmuxTooOldForSessionEnv } from './tmuxVersion.js'
 import { harnessEnvToClear } from '../dsh/launch.js'
 import type { DshLaunchAnswer } from '../dsh/launchWire.js'
-import { scmLaunchEnv } from '../scm/scmProjects.js'
+import { scmLaunchEnv } from '../scm/launch.js'
 import type { ScmLaunchRecord } from '../scm/types.js'
 import { agentLaunchArgs, joinedInstructions, type StartedBy } from './agentAttribution.js'
+import { machineMcpLaunchArgs } from './machineMcp.js'
+import { checkLaunchWords } from './launchArgs.js'
+import { codeOrLength } from './log.js'
 import type { CreationAuthority } from './agentCreationReceipt.js'
 import type { publishGridConfigDir } from './publishedGridConfig.js'
 import { nativeHookLocations } from '../engines/kit/nativeLocations.js'
+import { hooksHeldDetail } from '../engines/kit/hooksHeldDetail.js'
+import { OPENCLAW_LOCAL } from '../engines/openclaw/contract.js'
+import { WindowsLaunchRefused } from './windows/launch.js'
 
 export interface LaunchOverrides {
   native?: NativeLaunch
@@ -44,6 +53,9 @@ export interface LaunchOverrides {
   env: Record<string, string>
   /** Appended to the engine's argv (`-c model_providers…`, `-m …`, `--mcp-config …`). */
   extraArgs: string[]
+  /** The owner's own launch words, checked at this launch: they go LAST on the command line (`ownerArgs` of
+   *  engineLaunch.ts), not into `extraArgs`. Absent when there are none, or when one is now refused. */
+  ownerArgs?: string[]
   /** Vendor credentials the launch must hide from the engine — see `gridConflictingEnvToClear`. */
   clearEnv: string[]
   /**
@@ -84,7 +96,8 @@ export interface LaunchOverridesDeps {
     files: NonNullable<GridEngineLaunch['configDir']>['files'],
     links: NonNullable<GridEngineLaunch['configDir']>['links'],
   ) => Promise<string>
-  tmuxSupportsSessionEnv: () => Promise<boolean>
+  /** What the backend the pane is made on can do (`TerminalBackend.capabilities`). */
+  capabilities: () => Promise<TerminalBackendCapabilities>
   /** Install the daemon's hooks into a non-default Codex profile. The caller decides whether hook
    *  installation is enabled at all. */
   installCodexHooks: (codexHome: string) => boolean | Promise<boolean>
@@ -112,6 +125,8 @@ export interface LaunchOverridesDeps {
 export interface LaunchSource extends NativeLaunchSource {
   gridLaunch?: GridLaunchOverride | null
   codexHome?: string | null
+  /** OpenClaw's `--local` folder (the registry row's `openclawLocal`): every relaunch runs on it, or does not run. */
+  openclawLocal?: string | null
   /**
    * The engine's OWN model to come back to, when this relaunch is a move off a grid.
    *
@@ -119,6 +134,12 @@ export interface LaunchSource extends NativeLaunchSource {
    * engine decide", which is what happens for an engine with no cited mechanism.
    */
   subscriptionModel?: string | null
+  /**
+   * The model and effort the session was launched with, or a person moved it onto since — the registry row's
+   * `launchModel`. Passed again on every relaunch on the engine's own login, after a model remembered off a grid, which
+   * names the model the session is coming back to.
+   */
+  launchModel?: LaunchModel
   /** The DSH the agent was created as; its env rides on every relaunch (`HARNESS_DSH` included). */
   dsh?: string | null
   /** The session-scoped runtime bundle. Older rows use their stable agent id. */
@@ -138,6 +159,9 @@ export interface LaunchSource extends NativeLaunchSource {
   agent?: string | null
   /** `agent` when another agent started it (the row's `startedBy`): every relaunch keeps its pull request line. */
   startedBy?: StartedBy | null
+  /** The owner's extra launch words (the registry row's `launchArgs`). Checked again at each launch (`checkLaunchWords`):
+   *  a row edited by hand, or a flag a later release refuses, applies none. */
+  launchArgs?: string[]
 }
 
 /** Fresh each time: callers hand `env` to tmux and may extend it, and a shared object would carry
@@ -158,7 +182,7 @@ const noOverrides = (): LaunchOverrides => ({ env: {}, extraArgs: [], clearEnv: 
  * builds — config directory included — once it holds the pane).
  */
 export async function validateLaunchOverrides(
-  deps: Pick<LaunchOverridesDeps, 'tmuxSupportsSessionEnv' | 'machine' | 'gridLaunch'>,
+  deps: Pick<LaunchOverridesDeps, 'capabilities' | 'machine' | 'gridLaunch'>,
   engine: AgentEngine,
   source: LaunchSource,
   native?: NativeLaunch,
@@ -171,14 +195,13 @@ export async function validateLaunchOverrides(
 
 /** Only a launch that SETS variables needs the tmux that can set them. */
 async function tmuxRefusal(
-  deps: Pick<LaunchOverridesDeps, 'tmuxSupportsSessionEnv'>, engine: AgentEngine, override: GridLaunchOverride,
+  deps: Pick<LaunchOverridesDeps, 'capabilities'>, engine: AgentEngine, override: GridLaunchOverride,
 ): Promise<{ ok: true } | { ok: false; error: string; detail: string }> {
-  if (await deps.tmuxSupportsSessionEnv()) return { ok: true }
+  if ((await deps.capabilities()).sessionEnv) return { ok: true }
   return {
     ok: false,
     error: 'TMUX_TOO_OLD_FOR_GRID',
-    detail: `this machine's tmux is older than ${TMUX_SESSION_ENV_MIN.major}.${TMUX_SESSION_ENV_MIN.minor}, `
-      + `which is the first version that can give a pane its own environment — so ${engine} could not be `
+    detail: `${tmuxTooOldForSessionEnv('a pane')} — so ${engine} could not be `
       + `pointed at grid ${override.networkName}.`,
   }
 }
@@ -207,12 +230,19 @@ export async function prepareLaunchOverrides(
 ): Promise<LaunchPreparationResult> {
   const changed = { ok: false, error: 'AGENT_CHANGED', detail: 'The harness changed or stopped during launch preparation.' } as const
   if (!current()) return changed
+  // Harness never makes the folder again, nor falls back to the shared one: a run whose folder is gone stops here, with no
+  // service asked and no hold to wait on, since waiting brings no folder back.
+  if (source.openclawLocal && !isFolder(source.openclawLocal)) return { ok: false, error: 'OPENCLAW_FOLDER_GONE', detail: OPENCLAW_LOCAL.folderGone }
   const owner = current
   source = structuredClone(source)
   const inspected = capturedNative ? { ok: true as const, launch: capturedNative } : await deps.native?.(engine, source, { id: configKey, current: owner })
   if (!current()) return changed
   if (inspected && !inspected.ok) return inspected
   const native = inspected?.ok ? inspected.launch : undefined
+  // Only a launch prepared for this folder sets its state and `--local`; any other would run on the shared state folder.
+  if (source.openclawLocal && native?.openclawLocal !== source.openclawLocal) {
+    return { ok: false, error: 'OPENCLAW_LOCAL_UNPREPARED', detail: OPENCLAW_LOCAL.unprepared }
+  }
   if (engine === 'codex' && native) source.codexHome = nativeHookLocations(native.environment).CODEX_HOME
   current = () => owner() && native?.current() !== false
   if (!current()) return changed
@@ -262,7 +292,7 @@ export async function prepareLaunchOverrides(
     // File-configured engines can move their native home. Prepare hooks after
     // those operation-owned locations are known, before any native dispatch.
     if (native && deps.prepareNative && !await deps.prepareNative(native, owner, overrides.env, overrides.clearEnv)) {
-      return { ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: 'Waiting to confirm the engine’s native hook preparation.' }
+      return { ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: hooksHeldDetail(engine, 'Waiting to confirm the engine’s native hook preparation.') }
     }
     if (!current()) return changed
     const scmEnv = scmLaunchEnv(source.scmLaunch)
@@ -277,14 +307,34 @@ export async function prepareLaunchOverrides(
     if (source.agent && supportsNamedAgent(engine, opencodeMajor)) {
       overrides = { ...overrides, extraArgs: [...overrides.extraArgs, ...namedAgentArgs(engine, source.agent, opencodeMajor)] }
     }
+    // The person's machine MCP servers (lib/machineMcp.ts, #1872), in the slot `agent_create` gave them, read again.
+    const machineMcp = machineMcpLaunchArgs(engine, source.cwd ?? null)
+    if (machineMcp.length) overrides = { ...overrides, extraArgs: [...overrides.extraArgs, ...machineMcp] }
+    // The owner's own flags (`agent_restart`'s `launchArgs`) are the owner's, so they come last on the command line, in a
+    // slot of their own (`ownerArgs`). Checked again here, as they were when typed: a row edited by hand, or a flag a
+    // later release refuses, applies none, and the log says why.
+    if (source.launchArgs?.length) {
+      const checked = checkLaunchWords(engine, source.launchArgs)
+      if (checked.ok) overrides = { ...overrides, ownerArgs: [...source.launchArgs] }
+      else console.warn(`[launch] ${configKey.slice(0, 8)} saved launch flags not applied · ${codeOrLength(checked.detail)}`)
+    }
     // What Harness tells the agent rides every relaunch, in the slot `agent_create` gave it: last. Read again each
     // time, with the person's switches and settings as they are now.
     const told = agentLaunchArgs(engine, source.startedBy, {
       cwd: source.cwd ?? null, profile: source.codexHome, environment: native?.environment, read: deps.readAttribution,
     })
     if (told.length) overrides = { ...overrides, extraArgs: joinedInstructions(engine, [...overrides.extraArgs, ...told]) }
-    return { ok: true, overrides: { ...overrides, ...(native ? { native, env: { ...overrides.env, ...native.environment } } : {}), clearEnv: [...overrides.clearEnv, ...harnessEnvToClear(overrides.env)] } }
+    const launchEnv = { ...overrides.env, ...native?.environment }
+    return { ok: true, overrides: { ...overrides, ...(native ? { native } : {}), env: launchEnv, clearEnv: [...overrides.clearEnv, ...harnessEnvToClear(overrides.env)] } }
   } }
+}
+
+function isFolder(path: string): boolean {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
 }
 
 async function prepareBaseLaunchOverrides(
@@ -308,7 +358,16 @@ async function prepareBaseLaunchOverrides(
   // back on the DEFAULT profile, reading hooks from a folder that was not the one it writes to.
   let ownLogin: LaunchOverrides | null = null
   if (!source.gridLaunch) {
-    const restored = subscriptionModelLaunch(engine, source.subscriptionModel, (await deps.machine(engine)).opencodeMajor ?? null)
+    const remembered = subscriptionModelLaunch(engine, source.subscriptionModel, (await deps.machine(engine)).opencodeMajor ?? null)
+    // The flags it was launched with hold for that launch alone: reopened without them, an agent launched on Opus at
+    // xhigh ran its engine's own default, the machine's last-used Claude Code model (task #3395, anh Dee 11-05). They outrank
+    // the model remembered when it left for a grid: that one is a model alone and stays after the move home, so ranked
+    // first an agent back from a grid lost its xhigh on every relaunch, and a later pick lost too (task #3449). A launch model
+    // that names no model keeps the remembered one beside its effort; an engine with no launch flags keeps the remembered one.
+    const launched = source.launchModel ? launchModelArgs(engine, source.launchModel) : []
+    const restored = !launched.length ? remembered
+      : source.launchModel?.model || !remembered ? { env: {}, args: launched }
+      : { ...remembered, args: [...remembered.args, ...launched] }
     // Ahead of the model on the command line: `-c` configures, `-m` selects, and Codex resolves the
     // model against the provider it has been given.
     const provider = ownLoginProviderArgs(engine, source.codexHome, { read: deps.readCodexConfig })
@@ -339,7 +398,8 @@ async function prepareBaseLaunchOverrides(
           args.push(...handOff.args)
         } catch (error) {
           const detail = `could not write ${engine}'s grid configuration · ${error instanceof Error ? error.message : error}`
-          return { ok: false, error: 'GRID_CONFIG_FAILED', detail, ...(deps.native ? { unavailable: 'native' } : {}) }
+          // A launch Windows cannot make is refused, never held: no retry makes it (lib/windows/launch.ts).
+          return { ok: false, error: 'GRID_CONFIG_FAILED', detail, ...(deps.native && !(error instanceof WindowsLaunchRefused) ? { unavailable: 'native' } : {}) }
         }
       }
       // Derived from what this launch actually provides (the config-dir variable included), so an
@@ -364,7 +424,7 @@ async function prepareBaseLaunchOverrides(
       // A production native preparation covers the selected profile before any
       // grid/configuration commit. Legacy callers must also await and check it.
       if (!deps.native && !await deps.installCodexHooks(home)) return {
-        ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: 'Waiting to confirm Codex’s hooks in the selected profile.',
+        ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: hooksHeldDetail('codex', 'Waiting to confirm Codex’s hooks in the selected profile.'),
       }
       return {
         ok: true,

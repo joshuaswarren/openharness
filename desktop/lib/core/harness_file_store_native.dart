@@ -1,11 +1,16 @@
+import 'home_dir.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:path/path.dart' as p;
 
+import 'harness_home.dart';
 import 'host_platform.dart';
 import 'posix_file_mode.dart';
+import 'test_run.dart';
 import 'viewer_mode.dart';
 import 'local_key_value_store.dart';
 
@@ -23,9 +28,9 @@ class HarnessFileStore implements BatchLocalKeyValueStore {
   // rather than in it. On a Mac, where the viewer path is developed with
   // `--dart-define=HARNESS_VIEWER_MODE=true`, the two would otherwise overwrite
   // each other's state.
-  static final String directoryName = kViewerMode
-      ? 'viewer-app-v2'
-      : 'desktop-app-v2';
+  static final HarnessEntry _ownEntry = kViewerMode
+      ? HarnessEntry.viewerApp
+      : HarnessEntry.desktopApp;
   static const fileName = 'state.json';
   static const lockFileName = 'state.lock';
 
@@ -38,31 +43,34 @@ class HarnessFileStore implements BatchLocalKeyValueStore {
   static Future<ProcessResult> Function(String executable, List<String> args)
   runProcess = Process.run;
 
+  /// What names the person's folders a store refuses under `flutter test`: this
+  /// process's own environment, which a test home never changes. A test hands
+  /// in stand-ins to prove the refusal.
+  @visibleForTesting
+  static Map<String, String> realEnvironment = Platform.environment;
+
   final Directory directory;
 
   HarnessFileStore({Directory? directory})
     : directory = directory ?? Directory(defaultDirectoryPath());
 
-  /// [name] names the sibling under `~/.harness`; it defaults to this store's own.
+  /// [entry] names the sibling under `~/.harness`; it defaults to this store's own.
+  /// [look] is for tests: Harness's folders are found by it, by this computer's
+  /// look at [environment] by default.
   static String defaultDirectoryPath({
     Map<String, String>? environment,
-    String? name,
+    HarnessEntry? entry,
+    HomeLook? look,
   }) {
-    final env = environment ?? Platform.environment;
-    var home = env['HOME'];
-    if ((home == null || home.isEmpty) && Platform.isWindows) {
-      home = env['USERPROFILE'];
-      if (home == null || home.isEmpty) {
-        final drive = env['HOMEDRIVE'];
-        final path = env['HOMEPATH'];
-        if (drive != null && path != null) home = '$drive$path';
-      }
-    }
-    if (home == null || home.isEmpty) home = containerHome;
-    if (home == null || home.isEmpty) {
+    final home = maybeHomeDir(environment: environment);
+    if (home == null) {
       throw StateError('Could not resolve the current user home directory');
     }
-    return _join(_join(home, '.harness'), name ?? directoryName);
+    return HarnessHome.of(
+      home,
+      join: _join,
+      look: look ?? platformHomeLook(environment: environment),
+    ).path(entry ?? _ownEntry);
   }
 
   File get stateFile => File(_join(directory.path, fileName));
@@ -86,6 +94,10 @@ class HarnessFileStore implements BatchLocalKeyValueStore {
     });
   }
 
+  /// The keys the document holds, without their values.
+  Future<Set<String>> keys() =>
+      _serialized(() async => (await _readDocument()).keys.toSet());
+
   @override
   Future<void> write(String key, String value) => _serialized(() async {
     final values = await _readDocument();
@@ -100,7 +112,22 @@ class HarnessFileStore implements BatchLocalKeyValueStore {
     await _writeDocument(values);
   });
 
+  /// Removes [keys] in one write, however many there are.
+  Future<void> deleteAll(Iterable<String> keys) {
+    final gone = keys.toSet();
+    if (gone.isEmpty) return Future.value();
+    return _serialized(() async {
+      final values = await _readDocument();
+      final before = values.length;
+      values.removeWhere((key, _) => gone.contains(key));
+      if (values.length == before) return;
+      await _writeDocument(values);
+    });
+  }
+
   Future<T> _serialized<T>(Future<T> Function() operation) {
+    final refused = _refusedUnderTest();
+    if (refused != null) return Future.error(refused);
     final result = Completer<T>();
     final path = directory.absolute.path;
     final previous = _pathTails[path] ?? Future<void>.value();
@@ -119,6 +146,29 @@ class HarnessFileStore implements BatchLocalKeyValueStore {
       }),
     );
     return result.future;
+  }
+
+  /// Under `flutter test` a store in the person's home, or another folder of
+  /// theirs ([personalFolders]), would read and overwrite their sign-in and
+  /// keys, so it refuses before touching anything (#5923). The system temp
+  /// folder is a test's scratch where it lies in such a folder (the home, on
+  /// Windows), never where it holds one (a HOME under TMPDIR).
+  StateError? _refusedUnderTest() {
+    if (!kUnderTest) return null;
+    final path = p.absolute(directory.path);
+    final temp = Directory.systemTemp.path;
+    bool inside(String folder) =>
+        p.equals(folder, path) || p.isWithin(folder, path);
+    final reached = personalFolders(realEnvironment).any(
+      (folder) =>
+          inside(folder) &&
+          !(p.isWithin(folder, temp) && p.isWithin(temp, path)),
+    );
+    if (!reached) return null;
+    return StateError(
+      'A test reached the real Harness state in $path: '
+      "inject a store or use the test's own home",
+    );
   }
 
   Future<T> _withFileLock<T>(Future<T> Function() operation) async {

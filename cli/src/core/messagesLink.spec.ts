@@ -63,8 +63,6 @@ describe('Agent Messages in its own process, as the core keeps it', () => {
       ['DELETE', `/api/agent-messages/shares/${SID}/members/u-bob_7`],
       ['DELETE', `/api/agent-messages/shares/${SID}`],
       ['POST', `/api/agent-messages/shares/${SID}/move`, { machineId: 'm2' }],
-      // The tab's leader, which the person chooses for a shared tab from any computer of the account (`share_leader`).
-      ['PATCH', '/api/agent-messages/tabs/tab-1_A', { leader: { machineId: 'm1', agentId: 'a1' } }],
     ]
     for (const [method, path, body] of allowed) {
       expect(await l.answer('backend', { method, path, ...(body === undefined ? {} : { body }) })).toMatchObject({ status: 200 })
@@ -89,16 +87,20 @@ describe('Agent Messages in its own process, as the core keeps it', () => {
       { method: 'POST', path: `/api/agent-messages/shares/${SID}0/invites` }, { method: 'DELETE', path: '/api/agent-messages/invites/../../machines' },
       { method: 'POST', path: '/api/agent-messages/invites/inv-1/accept' }, { method: 'DELETE', path: `/api/agent-messages/shares/${SID}/../../machines` },
       { method: 7, path: '/api/agent-messages' }, { method: 'GET', path: ['/api/agent-messages'] },
-      // A tab's setting only by PATCH, of one desk tab's id, and nothing after it.
-      { method: 'PUT', path: '/api/agent-messages/tabs/tab-1' }, { method: 'PATCH', path: '/api/agent-messages/tabs' },
+      // A tab's setting by no method: no tab has a leader (#5165), and nothing else of it is Agent Messages' to write.
+      { method: 'PATCH', path: '/api/agent-messages/tabs/tab-1_A' }, { method: 'PUT', path: '/api/agent-messages/tabs/tab-1' }, { method: 'PATCH', path: '/api/agent-messages/tabs' },
       { method: 'PATCH', path: '/api/agent-messages/tabs/../machines' }, { method: 'PATCH', path: `/api/agent-messages/tabs/${'t'.repeat(65)}` },
       { method: 'PATCH', path: '/api/agent-messages/tabs/tab-1/roster' },
       // The move, only as a POST of a shared tab's own id, and nothing after it.
       { method: 'POST', path: `/api/agent-messages/shares/${SID}/move/x` }, { method: 'GET', path: `/api/agent-messages/shares/${SID}/move` },
       { method: 'POST', path: '/api/agent-messages/shares/tab-1/move' },
     ]
-    for (const asked of refused) expect(await l.answer('backend', asked as Record<string, unknown>)).toEqual({ error: 'INVALID_REQUEST' })
+    // Each is refused, and said in the core's log as an experiment's is (core/experimentQueries.ts `createRouteRefusals`).
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    for (const asked of refused) expect(await l.answer('backend', asked as Record<string, unknown>)).toEqual({ error: 'ROUTE_NOT_DECLARED' })
     expect(backend).not.toHaveBeenCalled()
+    expect(warned).toHaveBeenCalledWith('[services] messages asked for a backend route which it has not declared, and was refused: PATCH /api/agent-messages (core/api.ts)')
+    warned.mockRestore()
   })
 
   it('says which account is signed in here, as the core reads it, or that it cannot', async () => {
@@ -135,7 +137,18 @@ describe('Agent Messages in its own process, as the core keeps it', () => {
     }
     expect(create).not.toHaveBeenCalled()
     expect(stop).not.toHaveBeenCalled()
-    expect([...MESSAGES_QUERIES].sort()).toEqual(['account', 'activity', 'backend', 'daemon', 'observers', 'shown', 'tab_key', 'tab_relay', 'windows', 'writable'])
+    expect([...MESSAGES_QUERIES].sort()).toEqual(['account', 'activity', 'backend', 'count', 'daemon', 'observers', 'shown', 'tab_key', 'tab_relay', 'windows', 'writable'])
+  })
+
+  it('counts a counter a service may count, and no other', () => {
+    const count = vi.fn()
+    const { link: l } = link({ count })
+    expect(l.answer('count', { metric: 'agent_keys_sent' })).toEqual({ ok: true })
+    expect(l.answer('count', { metric: 'agent_keys_refused_not_yours' })).toEqual({ ok: true })
+    for (const metric of ['not_a_metric', 7]) {
+      expect(l.answer('count', { metric })).toEqual({ error: 'INVALID_REQUEST' })
+    }
+    expect(count.mock.calls).toEqual([['agent_keys_sent'], ['agent_keys_refused_not_yours']])
   })
 
   it('answers the working state of at most 64 agents', async () => {
@@ -236,12 +249,16 @@ describe('Agent Messages in its own process, as the core keeps it', () => {
     expect(notify.mock.calls).toEqual([[{ type: 'service_event', payload: { kind: 'settings' } }]])
   })
 
-  it('tells the process the desk changed, and no other notice', () => {
+  it('tells the process the desk or the machine list changed, and no other notice', () => {
     const { link: l, notify } = link()
     l.notice({ type: 'desk_changed', revision: 7 })
     l.notice({ type: 'machines_changed', reason: 'renamed' })
     l.notice({ type: 'connectors_changed', revision: 1 })
-    expect(notify.mock.calls).toEqual([[{ type: 'service_event', payload: { kind: 'notice', notice: { type: 'desk_changed', revision: 7 } } }]])
+    l.notice({ type: 'zoo_changed', revision: 2 })
+    expect(notify.mock.calls).toEqual([
+      [{ type: 'service_event', payload: { kind: 'notice', notice: { type: 'desk_changed', revision: 7 } } }],
+      [{ type: 'service_event', payload: { kind: 'notice', notice: { type: 'machines_changed', reason: 'renamed' } } }],
+    ])
   })
 })
 

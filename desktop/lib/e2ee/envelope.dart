@@ -36,11 +36,12 @@ const Set<String> encryptedDownTypes = {
   'viewer_surface',
   'api_connections',
   'connectors',
+  // An Intern 3 managed from here (CLI services/osDevice.ts): its passwords and Wi-Fi pass through.
+  'os_device',
   // Sharing a machine across accounts (CLI services/sharedMachines.ts): the addresses it is shared with,
   // and where a guest may start a harness (the owner's folders).
   'shared_machines',
   'guest_folders',
-  'super_tabs',
   'orchestrator',
   'route_task',
   'route_send',
@@ -65,11 +66,31 @@ const Set<String> encryptedDownTypes = {
   'agent_recent',
   // Writes the conversation record a switched agent reads (cli/src/lib/agentHandoff.ts).
   'agent_handoff_prepare',
+  'agent_handoff_complete',
   'agent_update',
   'agent_files',
   'agent_read_file',
+  // An agent's Browser (CLI services/agentBrowser.ts): its settings carry the proxy and its password.
+  'agent_browser_available',
+  'agent_browser_retry',
+  'agent_browser_settings',
+  'agent_browser_settings_save',
+  'agent_browser_proxy_test',
+  // Start, Stop and the window's size (applicationFrames.ts `MACHINE_REQUESTS`): unsealed, the machine answers
+  // E2EE_REQUIRED.
+  'agent_browser_start',
+  'agent_browser_stop',
+  'agent_browser_window',
+  // Its stream's control (applicationFrames.ts `AGENT_BROWSER_DOWN_TYPES`).
+  'agent_browser_open',
+  'agent_browser_ack',
+  'agent_browser_close',
   'fs_list_dir',
   'project_preview',
+  // A clone followed and cancelled from its pane (`state/clone_pane_follow.dart`): the address a
+  // person typed and the repository it clones. A `MACHINE_REQUESTS` type in the CLI.
+  'project_clone_watch',
+  'project_clone_cancel',
   'git_project_info',
   // The harness's branch and pull-request history is a machine RPC too (applicationFrames.ts
   // `MACHINE_REQUESTS`): unsealed, the machine answers E2EE_REQUIRED.
@@ -84,6 +105,19 @@ const Set<String> encryptedDownTypes = {
   'cloud_agents',
   // The trust-group roster swap (`viewer/group_sync.dart`): the keys every member trusts.
   'group_sync',
+  // A computer's Claude Code and Codex accounts (CLI services/accounts.ts): names, emails and folders.
+  // `MACHINE_REQUESTS` types in the CLI.
+  'accounts_list',
+  'accounts_update',
+  'accounts_add',
+  'accounts_remove',
+  'accounts_choices',
+  'accounts_switch',
+  'claude_profiles_list',
+  'claude_profile_link',
+  // Claude Code or Codex signed in on a computer (CLI services/engineProbe.ts): its page, its redirect
+  // and its code.
+  'engine_sign_in',
   'codex_profiles_list',
   'codex_profile_link',
   // Asks the machine to read its OWN agent accounts' usage (cli/src/lib/accountUsage.ts). Missing

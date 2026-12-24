@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import './lib/connectWait.js'
+import './config/startHome.js'
 import './config/loadEnv.js'
-import { runDevicesCommand } from './devices/client.js'
+import { runDevicesCommand, runDialWatch, type DevicesClientDeps } from './devices/client.js'
 import { fingerprint as e2eeCoreFingerprint, b64d as e2eeCoreDecode } from './lib/e2ee/core.js'
 /**
  * machine-adapter CLI (the `harness` command) — connect this computer to a "remote" agent.
@@ -17,35 +19,53 @@ import { fingerprint as e2eeCoreFingerprint, b64d as e2eeCoreDecode } from './li
  * and the backend socket (events up / chat + RPCs down).
  */
 
-import { readFileSync, readdirSync, writeFileSync, mkdirSync, openSync, existsSync, rmSync, statSync } from 'fs'
-import { join, resolve } from 'path'
+import { readFileSync, readdirSync, writeSync, mkdirSync, openSync, existsSync, statSync } from 'fs'
+import { dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
 import { spawn } from 'child_process'
 import { createServer } from 'http'
 import { createInterface, emitKeypressEvents } from 'readline'
-import { homedir, hostname } from 'os'
+import { hostname, release } from 'os'
 import { env } from './config/env.js'
 import { VERSION } from './version.js'
 import { runCoreInForeground } from './core/main.js'
 import { startCoreProcess } from './coreProcess.js'
-import { GRID_MINT_TIMEOUT_MS, backendHttpBase, requestJson, postJson, controlPlaneAuth } from './lib/controlPlane.js'
-import { LEGACY_LOG_FILE, MACHINE_NAME_FILE, tildify, computerId, thisDeviceLabel, DAEMON_LOG_FILE, HARNESSD_STATUS_FILE, daemonPort, isAlive, isDaemonRunning, readPid, daemonUnreachableText } from './lib/daemonState.js'
-import { sandboxed, startRefusalText } from './lib/unreachable.js'
-import { onError, BIND_WAIT_MS, connectFailure, defaultLaunchDeps, waitForBind } from './lib/daemonLaunch.js'
+import { backendHttpBase } from './lib/backendHttpBase.js'
+import { GRID_MINT_TIMEOUT_MS, requestJson, postJson, controlPlaneAuth } from './lib/controlPlane.js'
+import { LEGACY_LOG_FILE, MACHINE_NAME_FILE, tildify, computerId, thisDeviceLabel, DAEMON_LOG_FILE, HARNESSD_STATUS_FILE, daemonPort, failForegroundStart, isAlive, readPid } from './lib/daemonState.js'
+import { onError, onErrorExit } from './lib/commandFailure.js'
+import { endHere } from './lib/processEnd.js'
+import { BACKEND_LINES } from './lib/backendLine.js'
+import { knownCode, lineOf, shownLine } from './lib/knownLine.js'
+import { LocalPathRefused, refusedPath } from './config/localPath.js'
+import { ComputerIdUnreadable } from './lib/computerIdentity.js'
+import { START_READ_MS, daemonCame, notWorkingLines, startExitCode } from './lib/startReport.js'
+import { daemonUnreachableText, sandboxed, startRefusalText } from './lib/unreachable.js'
+import { BIND_WAIT_MS, connectFailure, daemonSpawnOptions, defaultLaunchDeps, waitForBind } from './lib/daemonLaunch.js'
 import { ensureUtf8Locale } from './lib/childLocale.js'
-import { buildLogBundle, bundleFileName, redactSecretsInText } from './lib/logBundle.js'
+import { collectBundleFacts, runCommand } from './lib/logBundleFacts.js'
+import { logsExportCommand } from './lib/logsExportCommand.js'
 
 import { machineListCachePath } from './device/machineList.js'
 import { registry } from './lib/registry.js'
 import { readSafeModeMarker } from './lib/daemonSafeMode.js'
-import { SpawnLockBusyError, describeSpawnLockBusyPlainly, describeSpawnLockFailure, describeSpawnLockOwner, describeSpawnLockWaitPlainly, withSpawnLock } from './lib/daemonSpawnLock.js'
-import { stopDaemonProcess } from './lib/daemonStop.js'
-import { installedPlatform, osDaemonUnit, serviceDefinition, startUnderPlatform } from './lib/platformDaemon.js'
+import { SpawnLockBusyError, describeSpawnLockBusyPlainly, describeSpawnLockFailure, describeSpawnLockOwner, describeSpawnLockWaitPlainly, readSpawnLockOwner, withSpawnLock } from './lib/daemonSpawnLock.js'
+import { didNotStopSentence, leftRunning, stopDaemonOrExit, stopDaemonProcess } from './lib/daemonStop.js'
+import { isDaemonRunning, settlePidFile } from './lib/pidFileSettle.js'
+import { AT_LOGON_FLAG, clearTaskStopped, installedPlatform, launchMaster, osDaemonUnit, platformDaemonDeps, serviceDefinition, startThroughTask, startUnderPlatform, taskStoppedThisBoot, waitForMaster } from './lib/platformDaemon.js'
+import { processIfDownDeps, releaseAbandonedLock, runningDaemon, startIfDown } from './lib/startIfDown.js'
+import { isInstalledCopy } from './lib/installedCopy.js'
 import { askRuntimePort, readCgroup, takeRuntimeBack } from './lib/osUnitTakeover.js'
 import { serviceCommand, serviceCommandDeps } from './lib/serviceCommand.js'
+import { infoBlockFooter } from './lib/infoBlockFooter.js'
+import { readMoveRecord } from './homeMove/record.js'
+import { moveStatusLine } from './homeMove/statusLine.js'
 import { flashCommand } from './lib/flash.js'
-import { awaitLoginCallback, extractCallbackParams, LOGIN_TIMEOUT_MESSAGE, type LoginCallbackParams } from './lib/loginCallback.js'
-import { AUTH_DIR, AuthSessionError, AuthSessionManager, clearAuthSession, knownSsoClientId, newSignInEpoch, readAuthSession, ssoClientIdFor, writeAuthSession, type AuthSession } from './lib/authSession.js'
+import { awaitLoginCallback, extractCallbackParams, LOGIN_LINES, LoginLine, ssoRefusal, type LoginCallbackParams } from './lib/loginCallback.js'
+import { ancestorsOnce, removeSignIn, SIGN_OUT_BUTTON_FLAG, signOutAsked, type Asker, type SignOutAsked } from './lib/signOut.js'
+import { AUTH_DIR, AuthSessionError, knownSsoClientId, recordMachineId, newSignInEpoch, readAuthSession, readSignedOut, ssoClientIdFor, updateAuthSession, writeSignIn, type AuthSession } from './lib/authSession.js'
+import { AuthSessionManager, harnessSessionRequest } from './lib/authRefresh.js'
+import { computerName } from './lib/computerName.js'
 import { handOffToGrid } from './lib/gridHandoff.js'
 import { claimTicket, qrSignIn, type QrSignInTokens } from './lib/qrSignIn.js'
 import { pickSignInMethod, signInMethodFlag, signInProviderName, withSignInProvider, type SignInMethod, type SignInProvider } from './lib/signInMethodPicker.js'
@@ -61,36 +81,57 @@ import { dshCommand, dshUsage } from './dsh/command.js'
 import { ApiConnections } from './lib/apiConnections.js'
 import { apiCommand, apiUsage } from './lib/apiCommand.js'
 import { connectionsCommand, connectionsUsage } from './lib/connectors/command.js'
+// Static, not import(): --help prints DEVICE_USAGE, so the module loads at start anyway, and the core and services never load cli.ts.
+import { DEVICE_USAGE, runDeviceCommand } from './deviceClaude/command.js'
+import { EYE_USAGE, runEye } from './eye/command.js'
+import { writeStdoutLine } from './deviceClaude/inboxCommand.js'
+import { vscodeExtensionDeps } from './devices/vscodeExtension.js'
+import { carriedClaudePlugin, claudeRun, claudeRunIn } from './devices/claudePlugin.js'
+import { codexInstalled, codexRunIn } from './devices/codexPlugin.js'
+import { orcaHomesDeps, readOrcaHomes } from './devices/orcaHomes.js'
+import { orcaPluginRun } from './devices/orcaPlugin.js'
 import { remoteCommand } from './remoteCommand.js'
 import { tuiCommand } from './tui/index.js'
 import { machineChoices, newCommand, type MachineRow, type NewMachine } from './lib/newCommand.js'
 import { gridSetupCommand } from './lib/gridSetupCommand.js'
-import { localCredentialHeaders } from './lib/localCredential.js'
 import { WebSocket as NewCommandSocket } from 'ws'
 import { describeMasterStatus, readStatusFile } from './harnessd/master.js'
 import { namedNode } from './harnessd/processName.js'
 import { probeThisMaster, startMaster, startMasterInForeground } from './masterProcess.js'
 import { startServiceProcess } from './serviceProcess.js'
-import { askDataFolderServer, isLocalSocketName, localSocketPath, refuseServedDataFolder } from './lib/localSocket.js'
-import { legacyDaemonStatus, localDaemonStatus } from './lib/daemonEndpoint.js'
+import { askDataFolderServer, isLocalSocketName, localSocketPath, refuseServedDataFolder, shortSocketFolder, servedFolderDeps } from './lib/localSocket.js'
+import { nodeRow, readNodeStatus, type NodeStatus } from './lib/nodeStatus.js'
+import { legacyDaemonStatus, localDaemonCall, localDaemonStatus } from './lib/daemonEndpoint.js'
+import { openInBrowser } from './lib/openInBrowser.js'
+import { commandProcessTable } from './lib/windows/commandProcessTable.js'
+import { PipeUnproven } from './lib/windows/pipeClient.js'
+import { ptyManifestUrl, ptyPlatformKey, type PtyEntry } from './lib/windows/ptyPayload.js'
+import { newerPtyForUpdate } from './lib/windows/ptyUpdateCommand.js'
+import { runUpdateSteps } from './lib/updateCommand.js'
+import { PTY_PROTOCOL } from './lib/ptyHost/protocol.js'
 import { runAutonomousDeviceCommand } from './lib/autonomous-device/command.js'
-import { E2eeStore, identitySpent, peekIdentityPub } from './lib/e2ee/store.js'
+import { E2eeStore, identitySpent, peekIdentityPub, REMOTE_PASSWORD_NOT_DELETED } from './lib/e2ee/store.js'
+import { deleteHeld, errnoOf, SecretNotDeleted } from './lib/deleteSecretFile.js'
 import { confirmsRemoval, deviceRegistration, deviceStatusValue, formatDeviceDetail, formatDeviceHistory, formatDeviceList, logOrder, removeConfirmation } from './lib/e2ee/deviceDisplay.js'
 import { b64e } from './lib/e2ee/core.js'
 import { MachinePeerStore } from './lib/e2ee/machinePeers.js'
 import { connectWithPassword, type PwConnectProgress } from './lib/e2ee/relayClient.js'
 import type { LinkedPeer } from './lib/e2ee/manager.js'
 import { DeviceLogStore } from './lib/e2ee/deviceLogStore.js'
+import { DEVLOG_LINES, DEVLOG_REFUSALS, type DevLogLineKind } from './lib/e2ee/deviceLog.js'
+import { StateFileUnreadable } from './lib/secureState.js'
+import { unreadableTrustLines } from './lib/trustFiles.js'
 import { TrustGroupStore } from './lib/e2ee/trustGroup.js'
-import { confirm as confirmUpdate, fetchManifest, downloadVerified, canary, stage, semverGt, isLocalDevBuild, type UpdateEntry } from './lib/selfUpdate.js'
+import { fetchManifest, semverGt, isLocalDevBuild, type UpdateEntry } from './lib/selfUpdate.js'
 import { managedNodePath } from './lib/nodeRuntime.js'
 import { updateManagedTui } from './tui/manage.js'
-import { ensureHnLauncher, ensureLauncher } from './lib/launchers.js'
+import { ensureHnLauncher, ensureLauncher, ensureLauncherLine } from './lib/launchers.js'
 import { ensureManagedGrid, ensureManagedRuntime } from './lib/runtimeInstall.js'
 // Before ANY child is spawned: on Linux an absent locale makes tmux and ps mangle their output,
 // which silently costs the daemon every pane it would have discovered. See lib/childLocale.ts.
 ensureUtf8Locale()
-import { prepareLogFile } from './lib/log.js'
+import { errorKind, prepareLogFile, ts } from './lib/log.js'
+import { narrowOwnEnvironment, startEnvLine } from './lib/startEnvironment.js'
 import { privacyCommand } from './lib/privacyCommand.js'
 
 
@@ -98,6 +139,26 @@ import { privacyCommand } from './lib/privacyCommand.js'
 const LOG_FILE = DAEMON_LOG_FILE
 
 
+/** `harness start --help`: the start options alone (`harness --help` lists them among the rest). */
+const START_HELP = `harness start — start the Harness daemon on this computer, using the saved sign-in
+
+Usage: harness start [options]
+
+  -f, --foreground       run the daemon in the FOREGROUND (for a supervisor; logs to stdout)
+  --repair               also re-verify the managed Node runtime and repoint the launcher at it
+  --if-down              start only if it is not running, \`harness stop\` has not stopped it and
+                         \`harness flash\` or \`harness uninstall\` is not at work (what Windows's
+                         scheduled task and the Harness Device app run; quiet otherwise)
+  --at-logon             with --if-down: the sign-in task's start, first forgets a \`harness stop\`
+  --restart              stop the daemon that is running for this data folder and start it over
+                         (without it, a running daemon is never replaced by a start that has no
+                         sign-in of its own)
+  --device-dump[=<file>] record every frame to/from the paired Autonomous device, decrypted
+  -h, --help             print this and exit; nothing is started
+
+The data folder is ~/.harness/cli/data under the HOME this runs with (or ADAPTER_DATA_DIR).`
+
+// Ends by itself, not by process.exit, which can hang for good (lib/processEnd.ts, #5784).
 function usage(exitCode = 0): never {
   // An agent is pointed to its own help first (agentClient/help.ts); one that asks gets it before the rest.
   console.log(helpFor(process.env, `harness v${VERSION} — connect this computer to your machine
@@ -133,35 +194,66 @@ Machine:
   harness start --repair       also re-verify the managed Node runtime and repoint the launcher at it
                                (normally done once by the installer; use this if a start fails because
                                the launcher points at a Node that no longer runs)
+  harness start --restart      stop the daemon that is running and start it over (a start with no sign-in of its own
+                               never replaces a running daemon without it)
+  harness start --help         the start options; starts nothing
+  harness start --if-down      start the daemon only if it is not running, \`harness stop\` has not stopped it
+                               since the computer started and \`harness flash\` or \`harness uninstall\` is not at
+                               work (what Windows's scheduled task and the Harness Device app run; quiet otherwise).
+                               --at-logon (the sign-in task's start) first forgets a \`harness stop\`
   harness logout               stop the adapter and clear this computer's SSO session
   harness stop                 stop the background adapter (keeps the SSO session)
   harness reset                stop the adapter and clear local CLI state
+  harness uninstall            remove Harness from this computer: harnesses, daemon, hooks, PATH and ~/.harness
+                               (asks first; --yes skips it, --keep-data keeps your sign-in and history)
   harness status               show whether it's running (+ version)
-  harness service install      run the daemon under launchd (macOS) or systemd (Linux): it starts at login
-                               and comes back if it dies; start and stop then go through it (opt-in)
+  harness service install      run the daemon under launchd (macOS) or systemd (Linux): it starts at login and comes
+                               back if it dies. On Windows, Task Scheduler starts it when you sign in, and again
+                               within 5 minutes if it stops. \`harness start\` and \`harness stop\` then go through
+                               it (opt-in)
   harness service uninstall    undo that: the daemon goes back to \`harness start\`
-  harness service status       what launchd or systemd has registered, and whether it runs (--json)
+  harness service status       what launchd, systemd or Task Scheduler has registered, and whether it runs (--json)
   harness logs export          zip the last 7 days of logs (app, CLI, dial, daemon) to the Desktop
-  harness tui                  all of Harness in this terminal: swarms, panes, every machine (⌥O ⌥P ⌥N)
+  harness hooks hermes         the hook entries to add by hand to a Hermes config.yaml that has its own \`hooks:\`
+  harness tui                  all of Harness in this terminal: tabs, panes, every machine (⌥O ⌥P ⌥N)
   harness new [agent] [--machine <name>] [folder|name] [-- task]
                                make a harness from a shell: \`harness new\` is claude here; see \`harness new -h\`
+  harness ensure <openclaw|hermes> --name <n> --program-token-file <p> --json
+                               a program's own harness, kept across its tasks: live, resumed or new
   harness machines             list the machines on this account (this computer's is marked)
   harness search <words>       find the conversation on this computer that said them: every turn of
                                every harness, live or stopped (--limit=N, --json)
-  harness send <name> "text"   from an agent's pane: message a teammate in this tab (Agent Messages,
-                               Settings ▸ Experimental); \`harness send\` alone lists who is here
+  harness send <name> "text"   from an agent's pane: message a harness of your account (Agent Messages,
+                               Settings ▸ Experimental); \`harness send\` alone lists them
+  harness keys <name> <key>... press Enter, Esc, an arrow, Tab or a digit in another harness of your
+                               account; \`harness keys --help\` lists them
   harness whoami               who you are to Harness: which agent, which machine, whether you may start harnesses
   harness ps [--all]           the harnesses here: state, who started each, what each is about
-  harness show <name>          a harness's state and last turn: what it was asked and what it answered
+  harness show <name>          a harness's state and last turn: what it was asked and what it answered;
+                               a Name-xxxx reaches any harness of your account (Agent Messages)
   harness wait <name>[,<name>] wait until they stop working (--any, --timeout 30m); exit 3 = needs the person
+  harness watch <name>         follow a harness: a line (--json: an object) each time it changes, until it stops
   harness close <name> [--now] save a harness's screen and stop it; an agent closes only what it started
+  harness delete <name>        stop a harness and erase its conversation and what Harness kept of it
+  harness tell <name> -- <w>   from an agent's pane: more work for a harness it started (agents-tell-agents)
+  harness accounts             your Claude Code and Codex accounts on each machine: how much of their limits is used,
+                               and which harnesses run on each (--next <claude|codex>: the one with room)
+  harness switch [<name>] --account <label>
+                               move a Claude Code agent to another of your accounts, same conversation;
+                               see \`harness switch --help\`
   harness reply <name> -- <w>  say words to a cloud harness (Devin Cloud, Cursor Cloud, Fo): its answer or what next
-                               new, ps, show, wait, reply and close take --machine <name> for another of your
-                               machines: \`harness show --machine office x\`
+  harness route [--send] -- <w>  which harness words belong to, or new work; --send types them into an idle one (programs-reply)
+  harness resume <name>        open a closed harness again, with its conversation, for a program to reply to (programs-reply)
+                               new, ps, show, wait, watch, tell, reply, route, resume, accounts, switch and close take --machine <name>
+                               for another of your machines: \`harness show --machine office x\`
   harness mcp                  the agent verbs as an MCP server on stdin/stdout, for agents that use MCP
   harness help agents          the agent commands, states, exit codes and rules on one screen
-  harness settings [<name> on|off]  what agents may do (agents-start-agents, pull-request-line, agent-messages): your account's experiments in Settings ▸ Experimental, each off by default
+  harness settings [<name> on|off]  what agents may do (agents-start-agents, agents-tell-agents, pull-request-line, agent-messages): your account's experiments in Settings ▸ Experimental, each off by default
+  harness mcp-servers [add|remove]  local MCP servers (a paired lamp's lamp-mcp) for the agents Harness starts here: yours alone to change
+  harness computer-use [on|off]  Harness OS: browser (Playwright) and desktop tools for agents to try what they build; off until you turn them on
   harness machines delete <id> remove ANOTHER machine (refuses this one; use \`harness logout\`)
+  harness machines engines <machine> [--engine E]… [--json]
+                               ask another of your machines now which engines it has: installed, signed in, first prompt
   harness e2e plan             which coding tools have a new version out (the grid-switch e2e trigger)
   harness e2e grid-switch      move a fresh agent subscription -> grid -> back home with its tool + MCP; leaves a review bundle
   harness remote               from a Harness terminal tile: open a terminal on another of your machines and move this tile to it
@@ -190,8 +282,13 @@ ${apiUsage}
 
 ${connectionsUsage}
 
+${DEVICE_USAGE}
+
+Harness Eye:
+  ${EYE_USAGE}
+
 Browser end-to-end encryption:
-  harness autonomous-device <command>     pair/status/list/revoke an Autonomous device
+  harness autonomous-device <command>     pair/status/list/revoke an Autonomous device; addon state/propose/proposal
   harness pair <code>          pair a BROWSER (code shown on the machine page)
   harness pairings             list paired clients
   harness unpair <#|fp>        unpair one browser (by list number or fingerprint)
@@ -234,17 +331,20 @@ no durable home, a container or CI job, pin ADAPTER_COMPUTER_ID instead.
 
 Env: BACKEND_WS_URL (${env.BACKEND_WS_URL}), WEB_URL (${env.WEB_URL}), ADAPTER_DATA_DIR,
      ADAPTER_COMPUTER_ID, CLAUDE_PROJECTS_DIR, PORT`))
-  process.exit(exitCode)
+  endHere(exitCode)
 }
 
 /** The `supervisor` row: who keeps the daemon running when it is not `harness start`. */
 function supervisorRow(platform: string): string {
+  // Task Scheduler starts the master at logon and checks every five minutes; it does not run it (lib/startIfDown.ts).
+  if (platform === 'taskscheduler') return 'Task Scheduler · starts it when you sign in to Windows, and again within 5 minutes if it stops (harness service status)'
   return `${platform} · starts at login, comes back if it dies (harness service status)`
 }
 
 
 /** The currently-running script — dist/cli.js when built, src/cli.ts under tsx. */
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
+ensureLauncherLine(SCRIPT_PATH)
 ensureHnLauncher(SCRIPT_PATH)
 
 
@@ -259,7 +359,7 @@ async function resolveComputerMachine(signal?: AbortSignal): Promise<AuthSession
   const accessToken = await auth.accessToken()
   const result = await postJson<{ machine?: { machineId?: string } }>('/api/machines/resolve-computer', {
     computerId: current.computerId,
-    label: hostname(),
+    label: await computerName(),
     // Same claim the adapter-ws dial carries: a machine deleted while this computer was offline must
     // come back as 403, not as a quietly minted replacement.
     ...(current.machineId ? { machineId: current.machineId } : {}),
@@ -270,13 +370,10 @@ async function resolveComputerMachine(signal?: AbortSignal): Promise<AuthSession
   const machineId = result.machine?.machineId
   if (!machineId) throw new Error('Backend did not return a machine id for this computer')
   // Refresh can atomically replace the session while this request is in flight. Always merge the
-  // machine id into the newest file so a stale caller never rolls its rotated refresh token back.
-  const latest = readAuthSession()
-  if (!latest) throw new Error('SSO session disappeared while resolving this computer')
-  const next = latest.machineId === machineId
-    ? latest
-    : { ...latest, machineId, updatedAt: Date.now() }
-  if (next !== latest) writeAuthSession(next)
+  // machine id into the newest file, under the lock, so a stale caller never rolls its rotated refresh
+  // token back nor writes over a signed-out mark; and only into the sign-in it was asked for.
+  const next = await recordMachineId(machineId, current.signInEpoch)
+  if (!next) throw new Error('SSO session disappeared while resolving this computer')
   return next
 }
 
@@ -295,9 +392,8 @@ async function recordSignInAccount(accessToken: string, signInEpoch: string, aut
       authorization: `Bearer ${accessToken}`, 'x-autonomous-env': autonomousEnv,
     })
     const acct = me?.user?.id
-    const latest = readAuthSession()
-    if (typeof acct !== 'string' || !acct || latest?.signInEpoch !== signInEpoch) return
-    writeAuthSession({ ...latest, signInAcct: acct })
+    if (typeof acct !== 'string' || !acct) return
+    await updateAuthSession((latest) => latest.signInEpoch === signInEpoch ? { ...latest, signInAcct: acct } : null)
   } catch { /* no account recorded */ }
 }
 
@@ -316,20 +412,28 @@ function thisDeviceFingerprint(create: boolean): string | null {
  *  on-disk-but-about-to-expire gets refreshed here rather than reporting loggedIn:true and 401ing on
  *  the caller's very next request. */
 async function authStatusCommand(json: boolean): Promise<void> {
-  const session = readAuthSession()
+  const auth = new AuthSessionManager(backendHttpBase())
+  // A sign-in whose refresh was refused is kept, marked signed out (lib/authSession.ts `markSignedOut`), and
+  // tried again each time this is asked: the refusal may have been the service's. A revoked one is not.
+  const session = readAuthSession() ?? (await auth.retrySignedOut() ? readAuthSession() : null)
   if (!session) {
     // The computer id travels even signed out: it is the id this computer's daemon serves itself
     // under, and the app keys the local machine by it until a sign-in hands out a machineId.
-    if (json) console.log(JSON.stringify({ loggedIn: false, computerId: computerId() }))
+    const waiting = signedOutWaiting()
+    if (json) console.log(JSON.stringify({ loggedIn: false, computerId: computerId(), ...(waiting ? { signedOut: waiting } : {}) }))
+    else if (waiting === 'pending-refresh') console.log('\n  ✗ Signed out: this computer\'s sign-in could not be renewed. It is tried again; or run: harness login\n')
     else console.log('\n  ✗ Not signed in. Run: harness login\n')
     return
   }
-  const auth = new AuthSessionManager(backendHttpBase())
   let loggedIn = true
   let offline = false
+  let signInAgain = false
   try {
     await auth.accessToken()
   } catch (err) {
+    // SSO has not confirmed this sign-in for its whole grace (backend lib/ssoSession.ts): kept, and the person asked to
+    // sign in again.
+    if (err instanceof AuthSessionError && err.code === 'SIGN_IN_AGAIN') signInAgain = true
     // Only a session the SSO service will never renew (or none at all) is "not signed in". A refresh
     // that could not be SERVED right now — no network, service down — is a signed-in computer that is
     // offline, and says so; it used to read as signed out and send the desktop app to a login screen
@@ -340,8 +444,10 @@ async function authStatusCommand(json: boolean): Promise<void> {
   const latest = readAuthSession()
   const signedIn = loggedIn && latest !== null
   const fingerprintNow = thisDeviceFingerprint(false)
+  const waiting = signedIn ? null : signInAgain ? 'sign-in-again' : signedOutWaiting()
   const payload = {
     loggedIn: signedIn,
+    ...(waiting ? { signedOut: waiting } : {}),
     ...(signedIn && offline ? { offline: true } : {}),
     computerId: latest?.computerId,
     machineId: latest?.machineId,
@@ -352,7 +458,9 @@ async function authStatusCommand(json: boolean): Promise<void> {
     ...(fingerprintNow ? { fingerprint: fingerprintNow } : {}),
   }
   if (json) console.log(JSON.stringify(payload))
-  else {
+  else if (signInAgain) {
+    console.log('\n  ✗ Sign in again: this computer\'s sign-in could not be confirmed with your Autonomous account for 7 days. Run: harness login\n')
+  } else {
     console.log(`\n  ${payload.loggedIn ? '✓ Signed in' : '✗ Not signed in'}${payload.machineId ? ` (machine ${payload.machineId})` : ''}${payload.loggedIn && payload.method === 'qr' ? ' — by your phone' : ''}\n`)
     // A session a phone approved is Harness's own, and billing's Autonomous service does not take it.
     // Say so where the person looks, not only when billing refuses. Grid is not named: it learns who
@@ -511,20 +619,25 @@ async function loginCommand(
     // `/api/machines/resolve-computer` reached `onError`, which is JSON-unaware — so the ONE mode a
     // client drives answered a stack trace and NO result line at all, on the commonest path there
     // is (a computer that is already signed in).
+    let stuck = false
     try {
       await resolveComputerMachine()
     } catch (err) {
-      // An `AuthSessionError` is passed on rather than coded here: it is not the backend failing, it
-      // is THIS computer's harness session, and only the caller knows which of the two sign-ins the
-      // person should be sent to. `harness login` is unaffected — it never caught this before either.
-      if (json && !(err instanceof AuthSessionError)) {
-        emit({ type: 'result', status: 'error', code: 'BACKEND_ERROR', message: (err as Error).message })
-        process.exitCode = 1
-        return { signedIn: false }
+      // A sign-in SSO has not confirmed for 7 days ("sign in again", backend lib/ssoSession.ts) is kept, but cannot be
+      // renewed: signing in is what that message asks for, so this goes on to a fresh sign-in that replaces it, as
+      // --force would. Without this, `harness login` retried the same refused renewal and never opened a sign-in.
+      if (!(err instanceof AuthSessionError && err.code === 'SIGN_IN_AGAIN')) {
+        // An `AuthSessionError` is passed on rather than coded here: it is not the backend failing, it
+        // is THIS computer's harness session, and only the caller knows which of the two sign-ins the
+        // person should be sent to. `harness login` is unaffected — it never caught this before either.
+        if (err instanceof AuthSessionError) throw err
+        // The backend's own message is another program's words: the person reads a fixed line (#5366).
+        return signInFailure(json, emit)('BACKEND_ERROR', shownLine(err, BACKEND_LINES.unreachable).line)
       }
-      throw err
+      stuck = true
     }
-    return await succeed(true)
+    if (!stuck) return await succeed(true)
+    force = true
   }
   if (opts.method === 'ask') {
     const picked = await askSignInMethod()
@@ -552,8 +665,21 @@ async function loginCommand(
       // here would take every local terminal on this computer down for as long as the person is in
       // the browser. There is nothing to race either: the lock is held, and the identity swap happens
       // afterwards, once there is an identity to swap to (`restartDaemonForIdentity`).
-      const stopped = readAuthSession() ? (await stopDaemonProcess()).pid !== null : false
+      const stop = readAuthSession() ? await stopDaemonProcess() : null
+      // Windows: a stop that left the old account's Harness running (lib/daemonStop.ts). Signing in under it would
+      // put the new session on disk beside a daemon still serving the old one.
+      if (stop && leftRunning(stop)) {
+        const message = didNotStopSentence(stop.pid)
+        if (json) emit({ type: 'result', status: 'error', code: 'DAEMON_DID_NOT_STOP', message })
+        else console.error(`\n  ✗ ${message}\n`)
+        process.exitCode = 1
+        return { signedIn: false }
+      }
+      const stopped = stop !== null && stop.pid !== null
+      const replaced = readAuthSession()?.refreshToken
       const outcome = await signIn()
+      // The sign-in this one replaced ends on the server too.
+      if (outcome.signedIn && replaced && readAuthSession()?.refreshToken !== replaced) await endSignInOnServer(replaced, 'the previous sign-in')
       // The daemon stopped for the switch comes back once it is made (`restartDaemonForIdentity`).
       return outcome.signedIn && stopped ? { ...outcome, stoppedDaemon: true } : outcome
     }, {
@@ -624,7 +750,7 @@ async function qrSignInCommand(
   const result = await qrSignIn({
     post: (path, body) => postJson(path, body),
     ...(hooks.onStarted ? { onStarted: hooks.onStarted } : {}),
-    label: hostname().slice(0, 80),
+    label: await computerName(),
     computerId: computerId(),
     ...(hooks.spoken ? {
       showCode: (code: string, expiresIn: number) => {
@@ -704,7 +830,7 @@ async function saveSignIn(
 ): Promise<SignInOutcome> {
   const signInEpoch = newSignInEpoch()
   const autonomousEnv = tokens.autonomousEnv ?? env.AUTONOMOUS_ENV
-  writeAuthSession({
+  writeSignIn({
     version: 1,
     accessToken: tokens.token,
     ...(tokens.refreshToken ? { refreshToken: tokens.refreshToken } : {}),
@@ -719,16 +845,17 @@ async function saveSignIn(
   try {
     await resolveComputerMachine()
   } catch (err) {
-    return await unresolved((err as Error).message)
+    // A fixed line, never the backend's words (#5366).
+    return await unresolved(shownLine(err, BACKEND_LINES.unreachable).line)
   }
   return await succeed(tokens.email)
 }
 
 /**
  * The browser half of a sign-in: a loopback callback server, the SSO page, the code exchange, and
- * the new session — machine id included — on disk. Under --json every failure is a result line and
- * an exit code (`emit`); on the human path it is thrown. `succeed` finishes the job once the
- * session is on disk. `provider` is the account the page opens on (Google, Apple); without one it
+ * the new session — machine id included — on disk. Every refusal is a fixed line (#5366) and an exit
+ * code: a result line under --json, a line on stderr otherwise (`signInFailure`). `succeed` finishes
+ * the job once the session is on disk. `provider` is the account the page opens on (Google, Apple); without one it
  * is the page's own chooser. The sign-in is made as [entryPoint]'s own auth-service client
  * (`ssoClientIdFor`), and the session keeps the client the backend says the tokens were issued to.
  */
@@ -739,6 +866,7 @@ async function browserSignIn(
   { entryPoint, provider }: { entryPoint: string; provider?: SignInProvider },
   hooks: Pick<SignInHooks, 'onCommitted'> = {},
 ): Promise<SignInOutcome> {
+  const fail = signInFailure(json, emit)
   const callback = createServer()
   await new Promise<void>((resolve, reject) => {
     callback.once('error', reject)
@@ -761,8 +889,8 @@ async function browserSignIn(
       })
       if (!start.authorizeUrl || !start.tx) throw new Error('Backend did not return an SSO authorize URL')
     } catch (err) {
-      if (json) { emit({ type: 'result', status: 'error', code: 'BACKEND_ERROR', message: (err as Error).message }); process.exitCode = 1; return { signedIn: false } }
-      throw err
+      // In both modes, a fixed line: the backend's message, or SSO's, is another program's words (#5366).
+      return fail('BACKEND_ERROR', shownLine(err, BACKEND_LINES.unreachable).line)
     }
     const authorizeUrl = withSignInProvider(start.authorizeUrl, provider)
     if (json) {
@@ -781,9 +909,8 @@ async function browserSignIn(
     try {
       callbackResult = await awaitLoginCallback({ server: callback, redirectUri, manual: manual?.promise ?? null, timeoutMs: 5 * 60_000, entryPoint })
     } catch (err) {
-      const timedOut = (err as Error).message === LOGIN_TIMEOUT_MESSAGE
-      if (json) { emit({ type: 'result', status: 'error', code: timedOut ? 'TIMEOUT' : 'CALLBACK_ERROR', message: (err as Error).message }); process.exitCode = 1; return { signedIn: false } }
-      throw err
+      const timedOut = err instanceof LoginLine && err.kind === 'timed_out'
+      return fail(timedOut ? 'TIMEOUT' : 'CALLBACK_ERROR', shownLine(err, LOGIN_LINES.failed).line)
     } finally {
       manual?.cancel()
     }
@@ -797,11 +924,12 @@ async function browserSignIn(
         tx: start.tx,
         // The utm_* and rid auth.autonomous.ai carried back: how the account came (PR #785).
         ...(callbackResult.attribution ? { attribution: callbackResult.attribution } : {}),
+        // A Harness session in place of the SSO tokens (backend lib/ssoSession.ts); an older backend sends those.
+        harnessSession: await harnessSessionRequest(),
       })
       if (!exchanged.token) throw new Error('SSO exchange returned no access token')
     } catch (err) {
-      if (json) { emit({ type: 'result', status: 'error', code: 'EXCHANGE_FAILED', message: (err as Error).message }); process.exitCode = 1; return { signedIn: false } }
-      throw err
+      return fail('EXCHANGE_FAILED', shownLine(err, BACKEND_LINES.unreachable).line)
     }
     const id = computerId()
     const signInEpoch = newSignInEpoch()
@@ -818,13 +946,12 @@ async function browserSignIn(
       updatedAt: Date.now(),
       signInEpoch,
     }
-    writeAuthSession(session)
+    writeSignIn(session)
     await recordSignInAccount(session.accessToken, signInEpoch, session.autonomousEnv)
     try {
       await resolveComputerMachine()
     } catch (err) {
-      if (json) { emit({ type: 'result', status: 'error', code: 'BACKEND_ERROR', message: (err as Error).message }); process.exitCode = 1; return { signedIn: false } }
-      throw err
+      return fail('BACKEND_ERROR', shownLine(err, BACKEND_LINES.unreachable).line)
     }
     return await succeed()
   } finally {
@@ -977,7 +1104,8 @@ function promptForCallbackUrl(redirectUri: string): {
           const trimmed = answer.trim()
           if (!trimmed) { ask(); return }
           const { code, state, error, attribution } = extractCallbackParams(trimmed, redirectUri)
-          if (error) { reject(new Error(`SSO login failed: ${error}`)); return }
+          // A pasted `?error=` is anyone's words: it only picks a fixed line (#5366).
+          if (error) { reject(ssoRefusal(error)); return }
           if (!code || !state) {
             console.log('  No login code found in that — paste the full callback URL or its code=...&state=... part.')
             ask()
@@ -999,14 +1127,43 @@ function promptForCallbackUrl(redirectUri: string): {
   }
 }
 
-/** Best-effort: a failed open is not a failed connect, the URL is printed above either way. */
-function openInBrowser(url: string): void {
-  const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'start' : 'xdg-open'
-  try {
-    const child = spawn(cmd, [url], { stdio: 'ignore', detached: true, shell: process.platform === 'win32' })
-    child.on('error', () => { /* no browser here (headless/ssh) — the printed URL is the fallback */ })
-    child.unref()
-  } catch { /* ignore */ }
+/** This process is the scheduled task's `harness start --if-down` (Windows), which never forgets a `harness stop`. */
+let startedByTheTask = false
+
+/** `harness start` is the command: login, update and service uninstall start the daemon on their way. */
+let startIsTheCommand = false
+
+/**
+ * Says what keeps the daemon `pid` from working, and exits; returns when it works, or is still starting after
+ * `waitMs` (lib/startReport.ts). Only `harness start` fails by it: a command that starts the daemon on its way keeps
+ * its own exit code.
+ */
+async function exitIfNotWorking(pid: number, waitMs: number): Promise<void> {
+  const came = await daemonCame(pid, waitMs)
+  if (came.works) return
+  for (const line of notWorkingLines(came.reason, { platform: process.platform, log: LOG_FILE, tildify })) console.error(line)
+  process.exit(startIsTheCommand ? startExitCode(came, process.stdout.isTTY === true) : 0)
+}
+
+/**
+ * The pid of the daemon that runs, for `harness start`. On Windows the process table judges the pid file, with the
+ * judge `--if-down` uses (lib/startIfDown.ts `runningDaemon`): Windows gives a freed pid to the next process quickly,
+ * and a pid file whose pid is proven another process now does not count, so the start goes ahead instead of saying
+ * "already running" about it; one that cannot be told counts as running. `underLock`: the caller holds the spawn lock,
+ * and such a pid file is forgotten too. Outside the lock it is only judged: a start that holds the lock may write a
+ * fresh pid file between the read and the remove. macOS and Linux: its liveness, as before.
+ */
+async function runningDaemonPid(underLock: boolean = false): Promise<number | null> {
+  if (process.platform === 'win32') return runningDaemon(processIfDownDeps(process.platform, {}, { forget: underLock }))
+  const pid = await settledPid()
+  return pid && isAlive(pid) ? pid : null
+}
+
+/** The pid file's pid, once a pid file that cannot be read has been asked of the daemon or set aside
+ *  (lib/pidFileSettle.ts). */
+async function settledPid(): Promise<number | null> {
+  await settlePidFile()
+  return readPid()
 }
 
 /**
@@ -1023,7 +1180,19 @@ function openInBrowser(url: string): void {
  * the very value the backend binds a machine to at login) — so a later sign-in ADOPTS this machine
  * rather than replacing it.
  */
-async function startCommand(foreground: boolean, repair: boolean = false): Promise<void> {
+async function startCommand(foreground: boolean, repair: boolean = false, ifDown: boolean = false, atLogon: boolean = false, restart: boolean = false): Promise<void> {
+  startIsTheCommand = true
+  // The scheduled task's start (Windows, lib/startIfDown.ts): nothing to do is the usual answer, and it is quiet. The
+  // logon task's (`--at-logon`) forgets a `harness stop` first; the five-minute task's honours it.
+  if (ifDown) {
+    const decision = await startIfDown(processIfDownDeps(), { atLogon })
+    if (!decision.start) { console.log(`harness start --if-down: ${decision.why} — nothing to do`); process.exit(0) }
+    startedByTheTask = true
+  } else if (process.platform === 'win32') {
+    // Any `harness start` but the task's own is a person asking for the daemon: a `harness stop` written down earlier
+    // (harnessd/platform.ts TASK_STOPPED_FILE) is forgotten, even when the daemon turns out to run already.
+    clearTaskStopped()
+  }
   const session = readAuthSession()
   // The session file is the ONLY thing `start` needs. It used to pull the newest bundle and resolve
   // this computer's machine against the backend before launching — so a computer that could not reach
@@ -1036,28 +1205,67 @@ async function startCommand(foreground: boolean, repair: boolean = false): Promi
     // A daemon that is already up is left ALONE. The desktop app re-runs `harness start` whenever its
     // 400ms probe misreads a busy daemon as down; `spawnDaemon` repeats this check under the lock, for
     // the daemon that comes up while we are waiting our turn.
-    const running = readPid()
-    if (running && isAlive(running)) {
+    const running = await runningDaemonPid()
+    if (running) {
+      // The task's start never stops a daemon: a stop here would write `harness stop`'s marker, and the task would
+      // then leave the daemon down until the computer restarts (harnessd/platform.ts TASK_STOPPED_FILE).
+      if (ifDown) { console.log(`harness start --if-down: it runs (pid ${running}) — nothing to do`); process.exit(0) }
       // Left alone only when it serves THIS sign-in. A daemon on another account — what a forced
       // login left behind whenever a start landed while its browser was open — is stopped here and
       // started over on the session that is on disk: "already running" is exactly what kept it
       // there, with `auth status` naming the new machine and the socket serving the old one. Asked
       // of the daemon itself; one that cannot answer (still booting, mid-update) is trusted as before.
       const serving = (await runningDaemonStatus())?.machineId
+      // `--restart` is the person asking for it: stopped whatever it serves, and started over below.
+      if (restart) {
+        console.log(`machine running (pid ${running}) — restarting it (--restart)`)
+        await stopDaemonOrExit()
       // Signed out, the daemon serves this computer under its own id and there is no account to be on
-      // the wrong one of — `wantedDaemonIdentity` is the same answer `restartDaemonForIdentity` uses.
-      if (!serving || serving === wantedDaemonIdentity()) {
+      // the wrong one of — `daemonIdentity` is the same answer `restartDaemonForIdentity` uses.
+      } else if (!serving || servesThisSignIn(serving)) {
         // `--repair` still does its provisioning here: it touches the managed runtimes, never the
         // bundle, and the live daemon picks a grid laid down now up on its next resolve (see
         // repairManagedRuntimes). Without this, a new pin could only be followed by a restart.
         if (repair) await repairManagedRuntimes(false)
+        await exitIfNotWorking(running, 0)
         console.log(`machine already running (pid ${running}) — it auto-reconnects.`)
         console.log('  check: harness status   ·   stop: harness stop   ·   update now: harness update')
         process.exit(0)
+      } else if (!session) {
+        // Nothing on disk says this daemon is on the wrong account: this start has only its own computer id, which a
+        // run under another HOME always differs from. A daemon is never replaced on that evidence.
+        console.error(`machine already running (pid ${running}) as another account — not replacing it: this start has no sign-in of its own.`)
+        console.error('  check: harness status   ·   replace it: harness start --restart')
+        process.exit(1)
+      } else {
+        console.log(`machine running (pid ${running}) as another account — restarting it on this sign-in`)
+        await stopDaemonOrExit()
       }
-      console.log(`machine running (pid ${running}) as another account — restarting it on this sign-in`)
-      await stopDaemonProcess()
     }
+    // Windows, the task registered: it starts the master, as the task would at logon; not under the spawn lock,
+    // which its own `harness start --if-down` takes (lib/platformDaemon.ts startThroughTask).
+    if (!ifDown && installedPlatform() === 'taskscheduler') {
+      // A pid file proven another process's is forgotten first, under the lock and only for that moment: the wait
+      // below would take that process for the master the task started.
+      const up = await withSpawnLock('start', () => runningDaemonPid(true)).catch(() => null)
+      if (up) {
+        await exitIfNotWorking(up, 0)
+        console.log(`machine already running (pid ${up}) — it auto-reconnects.`)
+        console.log('  check: harness status   ·   stop: harness stop')
+        process.exit(0)
+      }
+      const started = await startThroughTask(serviceDefinition({ logFile: LOG_FILE }), { ...platformDaemonDeps(), lockHeld: () => readSpawnLockOwner() !== null })
+      if (started.ok) return reportStarted(session, started.pid, 'taskscheduler')
+      if (!started.direct) {
+        console.error(`\n✗ ${started.detail}`)
+        console.error(`  logs   ${tildify(LOG_FILE)}   ·   harness service status`)
+        process.exit(1)
+      }
+      console.log(`  ${started.detail} — starting it directly`)
+    }
+    // Windows: a lock whose holder's pid was given to another process since would hold this start for the whole
+    // wait and then fail it; it is released first, judged again as it goes (`--if-down` did this already).
+    if (!ifDown && process.platform === 'win32') await releaseAbandonedLock(processIfDownDeps())
     await withSpawnLock('start', async () => {
       if (session) await resolveMachineIfUnknown(session)
       await launch(foreground, repair)
@@ -1088,8 +1296,25 @@ async function startCommand(foreground: boolean, repair: boolean = false): Promi
  * `restartDaemonForIdentity` (must it be swapped?) and the daemon itself (what does it boot as?). They
  * disagreeing is how a window ends up asking a daemon for a machine it does not serve.
  */
-function wantedDaemonIdentity(): string {
+function daemonIdentity(): string {
   return readAuthSession()?.machineId || computerId()
+}
+
+/** [daemonIdentity] for the commands that cannot go on without it: a failure ends the command, said as `onErrorExit`
+ *  says it (most read it while making their arguments, outside the promise whose `catch` would). */
+function wantedDaemonIdentity(): string {
+  try { return daemonIdentity() } catch (error) { return onErrorExit(error) }
+}
+
+/** Whether a daemon that serves `machineId` serves this sign-in. A computer-id that cannot be read says nothing
+ *  against it: that daemon is left to report the file itself. */
+function servesThisSignIn(machineId: string): boolean {
+  try {
+    return machineId === daemonIdentity()
+  } catch (error) {
+    if (error instanceof ComputerIdUnreadable) return true
+    throw error
+  }
 }
 
 /**
@@ -1104,31 +1329,26 @@ async function resolveMachineIfUnknown(session: AuthSession): Promise<void> {
   try {
     await resolveComputerMachine(AbortSignal.timeout(RESOLVE_ON_START_TIMEOUT_MS))
   } catch (err) {
-    console.log(`  (machine id not resolved yet — ${err instanceof Error ? err.message : String(err)}; starting on the computer id, resolved on the next login or online start)`)
+    console.log(`  (machine id not resolved yet — ${errorKind(err)}; starting on the computer id, resolved on the next login or online start)`)
   }
 }
 const RESOLVE_ON_START_TIMEOUT_MS = 10_000
 
-/** Download + sha256-verify + canary the manifest's cli.js/notify.mjs, then atomically swap them into
- *  the installed CLI dir (dropping the .prev backups on success). The freshly-written cli.js is what the
- *  NEXT spawned daemon (`node cli.js __run`) executes — so staging here = "update, then run the new build".
- *  Runs in the short-lived CLI process, distinct from the daemon's own background `startSelfUpdater`. */
-async function downloadCanaryStage(entry: UpdateEntry, dir: string, log: (m: string) => void): Promise<boolean> {
-  const cliBuf = await downloadVerified(entry.cli)
-  const notifyBuf = await downloadVerified(entry.notify)
-  if (!await canary(cliBuf, dir, entry.version)) { log(`  ✗ the new build failed its self-check — keeping v${VERSION}`); return false }
-  // Asked for by name, so a version this machine once rolled back is installed and no longer rejected.
-  stage(dir, cliBuf, notifyBuf, entry.version)
-  confirmUpdate(dir) // canary passed + bytes already verified ⇒ drop the .prev backups
-  return true
+/** The terminal host payload newer than the one installed under [rootDir], or null (also when this platform or the
+ *  update URL has none: the CLI's update goes on). */
+async function newerPtyFor(rootDir: string): Promise<PtyEntry | null> {
+  const key = ptyPlatformKey()
+  let url: string
+  try { url = ptyManifestUrl(env.ADAPTER_UPDATE_URL) } catch { return null }
+  return key === null ? null : newerPtyForUpdate({ url, key, rootDir })
 }
 
 /** An explicit hn update manages only the installed bundle, never a checkout or a canary. */
 function isInstalledCli(): boolean {
   const installedCli = join(env.ADAPTER_CLI_DIR, 'cli.js')
   try {
-    const running = statSync(SCRIPT_PATH)
-    const installed = statSync(installedCli)
+    const running = statSync(SCRIPT_PATH, { bigint: true })
+    const installed = statSync(installedCli, { bigint: true })
     return running.dev === installed.dev && running.ino === installed.ino
   } catch { return SCRIPT_PATH === installedCli }
 }
@@ -1137,6 +1357,10 @@ function isInstalledCli(): boolean {
  *  background poll. Checks the manifest; if a newer build exists it stops any running daemon first (so
  *  its poller can't race our staging), swaps in the new bytes, then relaunches on them. No-op on a
  *  dev/repo build, and leaves the daemon running-on-the-old-build untouched when already up to date.
+ *
+ *  On Windows the terminal host's promoted payload counts too (lib/windows/ptyUpdateCommand.ts): a newer one is
+ *  installed under the same lock, before the CLI, and with the CLI current it is installed alone and the daemon
+ *  restarted. As for the CLI, a version this machine rolled back is installed anyway.
  *
  *  On a LOCAL build (`install-cli.sh`) it stops and says so: the automatic paths leave those alone
  *  (see {@link shouldAutoUpdate}), and a command that silently did the opposite would be the same
@@ -1168,38 +1392,48 @@ async function updateCommand(force: boolean): Promise<void> {
   // level with — the check that keeps a release from stomping the build is also the check that would
   // make the deliberate swap a no-op.
   const replacingLocalBuild = force && isLocalDevBuild(VERSION)
-  if (!entry || !(semverGt(entry.version, VERSION) || replacingLocalBuild)) {
+  const cliEntry = entry && (semverGt(entry.version, VERSION) || replacingLocalBuild) ? entry : null
+  // Asked before anything stops: a host that is current must not cost the daemon a restart.
+  const ptyRoot = process.platform === 'win32' ? dirname(resolve(env.ADAPTER_CLI_DIR)) : null
+  const pty = ptyRoot === null ? null : await newerPtyFor(ptyRoot)
+  if (!cliEntry && !pty) {
     console.log(`✓ Already on the latest version (v${VERSION}).`)
     process.exit(0)
   }
 
-  // A newer build exists. Stop the running daemon FIRST so its own background updater can't race our
-  // staging on the .prev/.tmp files, then swap the bytes and bring it back up on the new build.
+  // A newer build or terminal host exists. Stop the running daemon FIRST so its own background updater can't
+  // race our staging on the .prev/.tmp files, then swap the bytes and bring it back up on the new build.
   //
   // The whole stop → stage → relaunch sequence runs under the spawn lock. Between the stop and the
   // relaunch there is no pid file for several seconds, and anything that spawns `harness start` on
   // "no daemon" (the desktop app does, every few seconds) used to land a second child in that gap.
-  const staged = entry
   await withSpawnLock('update', async () => {
-    const running = readPid()
+    const running = await settledPid()
     const wasRunning = !!(running && isAlive(running))
     const relaunch = async (): Promise<void> => {
       await new Promise((r) => setTimeout(r, 1000)) // grace for the backend to release the one-machine claim
       await launch(false) // spawns a fresh daemon on the new bytes, prints status, and exits
     }
-    if (wasRunning) { console.log('  stopping the running adapter…'); await stopDaemonProcess() }
+    if (wasRunning) { console.log('  stopping the running adapter…'); await stopDaemonOrExit() }
 
-    console.log(`▸ Updating v${VERSION} → v${staged.version}…`)
-    let ok = false
-    try { ok = await downloadCanaryStage(staged, resolve(env.ADAPTER_CLI_DIR), (m) => console.log(m)) }
-    catch (e) { console.error(`✗ Update failed: ${e instanceof Error ? e.message : e}`); ok = false }
-    if (!ok) {
-      if (wasRunning) await relaunch() // staging failed → bring the OLD build back so `update` never leaves it down
-      process.exit(1)
+    // Download, verify and canary the host and the build, then put them in, the host first (lib/updateCommand.ts). The
+    // freshly-written cli.js is what the NEXT spawned daemon (`node cli.js __run`) executes — so staging here =
+    // "update, then run the new build". An installed host is on probation, and the master the relaunch (or the next
+    // `harness start`) brings up keeps it or rolls it back; with the build it was paired with, both.
+    const done = await runUpdateSteps({ cliEntry, pty, cliDir: resolve(env.ADAPTER_CLI_DIR), ptyRoot, currentVersion: VERSION })
+    // Nothing new went in: bring the OLD build back so `update` never leaves it down. A host only a newer build could
+    // use, left out, is no failure: there was nothing this build could take.
+    const nothing = done.cli === 'failed' || (done.cli === 'none' && done.pty !== 'installed')
+    if (nothing) {
+      const leftOut = done.cli === 'none' && done.pty === 'paired'
+      if (leftOut) console.log(`✓ Already on the latest version (v${VERSION}).`)
+      if (wasRunning) await relaunch()
+      process.exit(leftOut ? 0 : 1)
     }
-    console.log(`  ✓ installed v${staged.version}`)
     if (wasRunning) { await relaunch(); return }
-    console.log(`✓ Updated to v${staged.version}. Run \`harness start\` to connect.`)
+    console.log(done.cli === 'installed'
+      ? `✓ Updated to v${cliEntry?.version}. Run \`harness start\` to connect.`
+      : `✓ Updated the terminal host to ${pty?.version}. Run \`harness start\` to connect.`)
     process.exit(0)
   }, {
     onWaiting: (owner) => console.log(`  the daemon is ${describeSpawnLockOwner(owner)} — waiting for it to finish…`),
@@ -1211,7 +1445,8 @@ async function updateCommand(force: boolean): Promise<void> {
 }
 
 /**
- * Stop the local adapter and discard this computer's SSO session — local, and unable to fail.
+ * Stop the local adapter and discard this computer's SSO session — local, and failing only when the session's file cannot
+ * be deleted.
  *
  * **This DOES sign the grid out too, as of the one-sign-in flow.** That reverses the rule this
  * comment used to state, so the reversal is written down rather than left to be rediscovered: one
@@ -1227,18 +1462,46 @@ async function updateCommand(force: boolean): Promise<void> {
  * It runs BEFORE the harness session is cleared, because `grid logout` tears down every serve child
  * on this box first, while the token that makes their deregistration authoritative still exists.
  */
+/** How long signing out waits for the server to end a Harness session. */
+const SIGN_OUT_REVOKE_TIMEOUT_MS = 5_000
+
+/**
+ * End a Harness session ([refreshToken]) on the server: signing out, `reset`, and a `login --force` that replaced it.
+ * An SSO sign-in is not ours to end. Best effort and bounded — never waits on, or fails over, the network — and says
+ * so when the server could not be reached.
+ */
+async function endSignInOnServer(refreshToken: string | undefined, which = 'this sign-in'): Promise<void> {
+  if (!/^(hnr|htr)_/.test(refreshToken ?? '')) return
+  const ended = await postJson('/api/auth/revoke', { refreshToken }, {}, AbortSignal.timeout(SIGN_OUT_REVOKE_TIMEOUT_MS)).then(() => true, () => false)
+  if (!ended) console.log(`Could not end ${which} on the server; it can no longer be used from here, and ends on its own after 90 days unused.`)
+}
+
 async function logout(): Promise<void> {
+  const chain = ancestorsOnce()
+  const asked = personAsked('logout', chain)
   // Through the lock-taking stop, not an inline kill: a logout that lands mid-handoff would otherwise
   // SIGTERM the OLD daemon, leave the new one coming up, and then delete the session under it.
-  const { pid: stoppedPid } = await stopDaemonProcess()
-  // Before clearAuthSession: see the note above on serve children. Its exit code is deliberately
-  // dropped — this command cannot fail — and its own words have already reached the terminal.
+  const { pid: stoppedPid } = await stopDaemonOrExit()
+  // Before removeSignIn: see the note above on serve children. Its exit code is deliberately
+  // dropped — a grid condition does not fail this command — and its own words have already reached the terminal.
   const gridOut = await passThroughToGridLogout([])
-  clearAuthSession()
-  rmSync(MACHINE_NAME_FILE, { force: true })
-  // Same reason as the name above: the cached machine list describes the account that just left, and the
-  // local `/api/machines` fallback would otherwise hand it to whoever signs in next on this computer.
-  rmSync(machineListCachePath(), { force: true })
+  const refreshToken = readAuthSession()?.refreshToken
+  const endOnServer = endSignInOnServer(refreshToken)
+  const kept = keptSecret(() => removeSignIn('logout', asked, chain))
+  await endOnServer
+  // Not started again: a daemon would come back on the sign-in that is still here.
+  if (kept) signInStillHere(kept, 'logout')
+  // Same reason as the name: the cached machine list describes the account that just left, and the local
+  // `/api/machines` fallback would otherwise hand it to whoever signs in next on this computer. A held file is said in
+  // a word and its errno code, as `reset` says it: the raw error names the path. Not started again: a daemon would
+  // come back under the name of the account that left. Each is tried: a name held must not keep the list.
+  const stateKept = [MACHINE_NAME_FILE, machineListCachePath()].map((file) => {
+    try { deleteHeld(file, false); return null } catch (error) { return errnoOf(error) }
+  }).find((code) => code !== null)
+  if (stateKept) {
+    console.error(`\n  ✗ Local machine CLI state is still on this computer (STATE_NOT_DELETED (${stateKept})). Run \`harness logout\` again.\n`)
+    process.exit(1)
+  }
   // Only when there was no `grid` to run at all. A child that ran has already said what it did, and
   // repeating "your grid sign-in is still here" after a successful sign-out would be false.
   if (!gridOut.ran) warnIfGridSignInRemains()
@@ -1265,18 +1528,16 @@ async function logout(): Promise<void> {
  * route to the same end (a mutable id, a live re-bind) touches the socket, the E2EE identity and the
  * local binding at once, and the daemon already survives a restart cleanly for every update.
  *
- * No-op when nothing is running (`harness start` boots on the new session by itself) or when the daemon
- * already wears the right id (a `harness login` on a computer that was signed in all along) — unless the
- * sign-in itself stopped it (`stoppedDaemon`: `login --force` stops a signed-in daemon before switching
- * accounts). That one is started again on the new session: left down, the computer was off the account
- * until someone ran `harness start`, and the web showed it offline.
+ * If it was running before sign-in, or `login --force` stopped it before switching accounts, bring it back
+ * when sign-in leaves it down. A clean exit is intentional to launchd and systemd, so their restart policy
+ * does not bring a daemon back after its identity changes.
  */
-async function restartDaemonForIdentity(stoppedDaemon = false): Promise<void> {
+async function restartDaemonForIdentity(restartIfDown = false): Promise<void> {
   // OUR daemon, by its pid file and private socket. A login in another HOME must never restart a
   // different OS user's daemon just because it happens to hold the default TCP port.
-  const pid = readPid()
+  const pid = await settledPid()
   if (!pid || !isAlive(pid)) {
-    if (!stoppedDaemon) return
+    if (!restartIfDown) return
     console.log('  starting the daemon again on this account…')
     await launch(false)   // prints the status block and exits
     return
@@ -1285,7 +1546,7 @@ async function restartDaemonForIdentity(stoppedDaemon = false): Promise<void> {
   if (!daemon) return
   if (daemon.machineId === wantedDaemonIdentity()) return
   console.log('  restarting the daemon on this account…')
-  await stopDaemonProcess()
+  await stopDaemonOrExit()
   await launch(false)   // prints the status block and exits
 }
 
@@ -1309,11 +1570,11 @@ async function restartDaemonForIdentity(stoppedDaemon = false): Promise<void> {
 async function runningDaemonStatus(): Promise<{
   version: string; sessions: number; machineId: string | null; connected: boolean
   backendUrl: string | null; autonomousEnv: string | null; signedIn: boolean | null
-  dataDir: string | null; authDir: string | null
+  dataDir: string | null; authDir: string | null; node: NodeStatus | null
 } | null> {
   try {
     const body = await localDaemonStatus(env.ADAPTER_DATA_DIR, env.PORT)
-      ?? await legacyDaemonStatus(daemonPort(), readPid(), computerId(), env.ADAPTER_DATA_DIR)
+      ?? await legacyDaemonStatus(daemonPort(), await settledPid(), computerId(), env.ADAPTER_DATA_DIR)
     if (!body) return null
     const status = body as {
       version?: unknown; sessions?: unknown; machineId?: unknown; connected?: unknown
@@ -1331,6 +1592,7 @@ async function runningDaemonStatus(): Promise<{
       signedIn: typeof status?.signedIn === 'boolean' ? status.signedIn : null,
       dataDir: typeof status?.dataDir === 'string' ? status.dataDir : null,
       authDir: typeof status?.authDir === 'string' ? status.authDir : null,
+      node: readNodeStatus(body),
     }
   } catch {
     return null
@@ -1347,6 +1609,8 @@ function printInfoBlock(opts: {
   status: string; pid: number; machineId?: string; sessions: number; version: string
   /** The `device` row's text (this machine's key code and whether the account holds it); only `status` shows it. */
   device?: string
+  /** The daemon's Node, as it reports it; `status` shows it, and an older daemon sends none. */
+  node?: NodeStatus | null
   /** Who keeps the daemon running, when launchd or systemd does (`harness service install`). */
   supervisor?: string
   connection: { backendUrl: string | null; autonomousEnv: string | null; signedIn: boolean; dataDir: string | null; authDir: string | null }
@@ -1364,6 +1628,7 @@ function printInfoBlock(opts: {
   if (machineName) console.log(row('machine', machineName))
   if (opts.device) console.log(row('device', opts.device))
   console.log(row('version', `v${opts.version}`))
+  if (opts.node) console.log(row('node', nodeRow(opts.node)))
   console.log(row('backend', opts.connection.signedIn ? opts.connection.backendUrl ?? 'unknown · daemon not answering' : 'not signed in · harness login'))
   console.log(row('account', opts.connection.autonomousEnv ?? 'unknown · older daemon'))
   if (opts.connection.dataDir) console.log(row('state', tildify(opts.connection.dataDir)))
@@ -1377,7 +1642,8 @@ function printInfoBlock(opts: {
   // until that page went: nothing opened it.
   console.log(row('local api', `http://127.0.0.1:${daemonPort()}`))
   console.log(rule)
-  console.log('  running in background · stop with: harness stop')
+  const footer = infoBlockFooter(opts.status)
+  if (footer) console.log(footer)
   console.log('')
 }
 
@@ -1440,13 +1706,19 @@ async function launch(foreground: boolean, repair: boolean = false): Promise<voi
   if (foreground && process.env.HARNESS_NO_MASTER !== '1') {
     // Beside a daemon that serves this data folder, leave at once and say so, as its core would have:
     // the master would start its services and a core only to see the core refused, and end with 0.
-    await refuseServedDataFolder(localSocketPath(env.ADAPTER_DATA_DIR, env.PORT))
+    await refuseServedDataFolder(localSocketPath(env.ADAPTER_DATA_DIR, env.PORT), 1_000, servedFolderDeps(env.ADAPTER_DATA_DIR, env.PORT))
+    // This process becomes the daemon, so the shell's environment would be the daemon's and every child's: only the
+    // allowlist stays, then HARNESS_ENV_FILE is read again, its variables having gone with the rest
+    // (docs/plans/2026-11-17-daemon-minimal-env-design.md).
+    console.log(`${ts()} ${narrowOwnEnvironment()}`)
     startMasterInForeground(SCRIPT_PATH)
     return
   }
   // …and a dev/tsx run (a .ts is not spawned detached): the core inline, on its own. A repo run never updates
   // itself (runForeground), so it has no update to hand over.
   if (foreground || SCRIPT_PATH.endsWith('.ts')) {
+    // The same as the master's start above: the core runs in this process, a dev run's too (the design's decision 8).
+    console.log(`${ts()} ${narrowOwnEnvironment()}`)
     if (!foreground) console.log('[cli] dev mode — running in the foreground (Ctrl-C to stop)')
     await runCoreInForeground(session, SCRIPT_PATH)
     return
@@ -1472,8 +1744,10 @@ async function launch(foreground: boolean, repair: boolean = false): Promise<voi
 
 /** The part of `launch` that runs under the spawn lock: check, spawn, wait for bind, wait for connect. */
 async function spawnDaemon(session: AuthSession | null, runtimeNode: string | null): Promise<void> {
-  const running = readPid()
-  if (running && isAlive(running)) {
+  // Under the spawn lock (launch): a pid file proven another process's is forgotten here.
+  const running = await runningDaemonPid(true)
+  if (running) {
+    await exitIfNotWorking(running, 0)
     console.log(`machine already running (pid ${running}) — it auto-reconnects.`)
     console.log('  check: harness status   ·   stop: harness stop')
     process.exit(0)
@@ -1483,9 +1757,9 @@ async function spawnDaemon(session: AuthSession | null, runtimeNode: string | nu
   prepareLogFile(LOG_FILE, LEGACY_LOG_FILE) // adopt an older name + enforce the cap before we tail from here
   const logOffset = existsSync(LOG_FILE) ? readFileSync(LOG_FILE).length : 0
   // Opted in to launchd or systemd (`harness service install`): the platform runs the master, and one
-  // spawned here would be a second supervisor beside it (lib/platformDaemon.ts).
+  // spawned here would be a second supervisor beside it (lib/platformDaemon.ts). Task Scheduler only starts it.
   const platform = installedPlatform()
-  if (platform) {
+  if (platform && platform !== 'taskscheduler') {
     const started = await startUnderPlatform(serviceDefinition({ logFile: LOG_FILE }))
     if (!started.ok) {
       const fail = connectFailure(launchDeps.readLogSlice(logOffset), daemonPort())
@@ -1495,18 +1769,49 @@ async function spawnDaemon(session: AuthSession | null, runtimeNode: string | nu
     }
     return reportStarted(session, started.pid, platform)
   }
-  const logFd = openSync(LOG_FILE, 'a')
-  // The daemon starts on the managed runtime straight away rather than inheriting this process's
-  // interpreter and waiting for some later restart to adopt it.
   // harnessd: a master that keeps the daemon's core running (harnessd/supervisor.ts). HARNESS_NO_MASTER=1
   // starts the core on its own, as before, for a machine where the master itself is in question.
   const entry = process.env.HARNESS_NO_MASTER === '1' ? '__run' : '__harnessd'
+  if (process.platform === 'win32') {
+    if (startedByTheTask) {
+      // Asked again under the lock: a `harness stop` that held it while this start waited its turn wrote its stop down,
+      // and the task must not undo it.
+      if (taskStoppedThisBoot()) { console.log('harness start --if-down: `harness stop` stopped it meanwhile — nothing to do'); process.exit(0) }
+    } else {
+      // Any start but the task's own (a login, an update bringing it back) is the daemon wanted: a stop is forgotten.
+      clearTaskStopped()
+    }
+    // The master starts through harness-launch.exe (lib/windows/launcher.ts), outside this terminal's job, so closing
+    // it or an SSH session does not end it; the master writes its own log (masterProcess.ts). A build run from a
+    // checkout is not what the launcher would start, and keeps the spawn below.
+    if (entry === '__harnessd' && isInstalledCopy(SCRIPT_PATH, env.ADAPTER_CLI_DIR)) {
+      // With none of HARNESSD_* (harnessd/AGENTS.md rule 11): an ordinary start passes none.
+      const launched = await launchMaster()
+      if (!launched.ok) {
+        console.error(`\n✗ Harness could not start its daemon: ${launched.detail}`)
+        console.error(`  logs   ${tildify(LOG_FILE)}`)
+        process.exit(1)
+      }
+      const pid = await waitForMaster(platformDaemonDeps(), BIND_WAIT_MS)
+      if (pid === null) {
+        const fail = connectFailure(launchDeps.readLogSlice(logOffset), daemonPort())
+        console.error(`\n✗ ${fail?.detail ?? `the daemon did not bind within ${BIND_WAIT_MS / 1000}s`}`)
+        console.error(`  logs   ${tildify(LOG_FILE)}`)
+        process.exit(1)
+      }
+      return reportStarted(session, pid)
+    }
+  }
+  const logFd = openSync(LOG_FILE, 'a')
+  // The daemon gets only the allowlist of the shell that ran this start, not this process's environment: another
+  // program's session tokens would reach the daemon, its tmux server and every pane
+  // (docs/plans/2026-11-17-daemon-minimal-env-design.md). Its log says how many were left out, never which.
+  const options = daemonSpawnOptions(process.env, logFd)
+  writeSync(logFd, `${ts()} ${startEnvLine(process.env, options.env)}\n`)
+  // The daemon starts on the managed runtime straight away rather than inheriting this process's
+  // interpreter and waiting for some later restart to adopt it.
   // Under its own name in Activity Monitor (harnessd/processName.ts) rather than `node`.
-  const child = spawn(namedNode(runtimeNode ?? process.execPath, entry === '__run' ? 'harnessd-core' : 'harnessd', env.ADAPTER_RUNTIME_DIR), [SCRIPT_PATH, entry], {
-    detached: true,
-    env: { ...process.env },
-    stdio: ['ignore', logFd, logFd],
-  })
+  const child = spawn(namedNode(runtimeNode ?? process.execPath, entry === '__run' ? 'harnessd-core' : 'harnessd', env.ADAPTER_RUNTIME_DIR), [SCRIPT_PATH, entry], options)
   let childExited = false
   child.on('exit', () => { childExited = true })
   child.on('error', () => { childExited = true })
@@ -1528,9 +1833,10 @@ async function spawnDaemon(session: AuthSession | null, runtimeNode: string | nu
   return reportStarted(session, child.pid ?? 0)
 }
 
-/** What `harness start` says once the daemon it started is up, and its exit. `supervisor`: launchd or
- *  systemd started it (`harness service install`). */
+/** What `harness start` says once the daemon it started is up, and its exit. `supervisor`: launchd, systemd or
+ *  Task Scheduler started it (`harness service install`). */
 async function reportStarted(session: AuthSession | null, pid: number, supervisor?: string): Promise<never> {
+  await exitIfNotWorking(pid, START_READ_MS)
   // Bound is started. What the daemon does next — dial the backend, retry on its own backoff, sign
   // itself out on a 401, step aside on a 409 — is its own business and is logged by it; this command
   // used to sit here for up to ten seconds watching the log for "[backend] connected", and a computer
@@ -1562,9 +1868,10 @@ async function reportStarted(session: AuthSession | null, pid: number, superviso
   process.exit(0)
 }
 
-/** `harness stop` — SIGTERM the background adapter, SIGKILL if it lingers. */
+/** `harness stop` — SIGTERM the background adapter, SIGKILL if it lingers (Windows: lib/daemonStop.ts `stopOnWindows`). */
 async function stop(): Promise<void> {
-  const r = await stopDaemonProcess()
+  // Windows only: a process it could not confirm, or end, is left running; that is said, and it exits 1.
+  const r = await stopDaemonOrExit()
   if (!r.pid) {
     console.log('machine is not running.')
     process.exit(0)
@@ -1600,27 +1907,78 @@ function clearAdapterState(): void {
       `${SESSION_SEARCH_FILE}-wal`,
       `${SESSION_SEARCH_FILE}-shm`,
     ]) {
-      rmSync(join(dir, name), { recursive: true, force: true })
+      deleteHeld(join(dir, name), true)
     }
-    // Private sockets and actual TCP port records — whichever configured ports have run here.
-    try {
-      for (const name of readdirSync(dir)) {
-        if (isLocalSocketName(name) || /^daemon-\d+\.json$/.test(name)) rmSync(join(dir, name), { force: true })
-      }
-    } catch { /* no such directory */ }
+    // Private sockets and actual TCP port records — whichever configured ports have run here. Only a missing folder
+    // is skipped: a record left behind is a failed reset, said by `resetCommand`.
+    let names: string[] = []
+    try { names = readdirSync(dir) } catch (error) { if (errnoOf(error) !== 'ENOENT') throw error }
+    for (const name of names) {
+      if (isLocalSocketName(name) || /^daemon-\d+\.json$/.test(name)) deleteHeld(join(dir, name), false)
+    }
+    // A folder too long for a socket keeps its sockets here.
+    deleteHeld(shortSocketFolder(dir), true)
   }
   if (dataDir === cliDir) rmStateFiles(dataDir)
-  else rmSync(dataDir, { recursive: true, force: true })
+  else deleteHeld(dataDir, true)
   rmStateFiles(cliDir)
+}
+
+/** Why a sign-in kept on disk is signed out, as `auth status` tells the app: waiting for its refresh to be
+ *  tried again, or for a new sign-in (a revoke). Null when there is none, or it is signed in. */
+function signedOutWaiting(): 'pending-refresh' | 'waiting-for-sign-in' | null {
+  const signedOut = readSignedOut()
+  return signedOut === null ? null : signedOut.reason === 'refresh-refused' ? 'pending-refresh' : 'waiting-for-sign-in'
+}
+
+/**
+ * How a person asked for `harness [command]` to take this computer's sign-in away; exits with why not when
+ * nothing says one did. 10-27: a desktop test ran the real `harness logout`, with no person anywhere near it,
+ * and signed the whole Mac out, every agent on it with it (lib/signOut.ts).
+ */
+function personAsked(command: string, chain: () => readonly Asker[]): SignOutAsked {
+  const asked = signOutAsked({ interactive: process.stdin.isTTY === true, flags: process.argv.slice(2), ancestors: chain })
+  if (asked) return asked
+  console.error(`\n✗ \`harness ${command}\` signs this computer out, and nothing says a person asked: it has no terminal, `
+    + `and no ${SIGN_OUT_BUTTON_FLAG} from the desktop app's Sign out button. Run it in a terminal.\n`)
+  process.exit(1)
+}
+
+/** What [remove] said when it left its secret file on disk (lib/deleteSecretFile.ts), or null once the file is gone. */
+function keptSecret(remove: () => void): string | null {
+  try {
+    remove()
+    return null
+  } catch (error) {
+    if (error instanceof SecretNotDeleted) return error.message
+    throw error
+  }
+}
+
+/** Ends `harness [command]` over a sign-in it could not delete ([kept], its word): the person runs it again. */
+function signInStillHere(kept: string, command: string): never {
+  console.error(`\n  ✗ The sign-in is still on this computer (${kept}). Run \`harness ${command}\` again.\n`)
+  process.exit(1)
 }
 
 /** Stop the daemon and clear local state so the next login starts fresh. */
 async function resetCommand(): Promise<void> {
-  const r = await stopDaemonProcess()
-  clearAdapterState()
-  console.log(`\n  ✓ Cleared local machine CLI state at ${tildify(env.ADAPTER_DATA_DIR)}.`)
+  const chain = ancestorsOnce()
+  const asked = personAsked('reset', chain)
+  // Before anything is cleared: a pid file removed under a Harness still running leaves nothing able to stop it.
+  const r = await stopDaemonOrExit()
+  const refreshToken = readAuthSession()?.refreshToken
+  // A file held open stops the delete part way (the e2e folder holds the remote password and keys). It is said in a
+  // word and its errno code, as the raw error names the path, and the sign-in below is still removed and ended.
+  let stateKept: string | null = null
+  try { clearAdapterState() } catch (error) { stateKept = `STATE_NOT_DELETED (${errnoOf(error)})` }
+  if (stateKept) console.error(`\n  ✗ Local machine CLI state is still on this computer (${stateKept}). Run \`harness reset\` again.\n`)
+  else console.log(`\n  ✓ Cleared local machine CLI state at ${tildify(env.ADAPTER_DATA_DIR)}.`)
   if (r.pid) console.log(`    Stopped adapter process ${r.pid}.`)
-  clearAuthSession()
+  const kept = keptSecret(() => removeSignIn('reset', asked, chain))
+  await endSignInOnServer(refreshToken)
+  if (kept) signInStillHere(kept, 'reset')
+  if (stateKept) process.exit(1)
   console.log('\n  Start again with: harness login, then harness start\n')
   // The SECOND door onto the sign-out `logout` performs, and it clears MORE, so somebody running it
   // is if anything likelier to believe nothing is left. Same call, so the two cannot drift.
@@ -1628,22 +1986,18 @@ async function resetCommand(): Promise<void> {
   process.exit(0)
 }
 
-/** What every call to this daemon's loopback API carries: the CSRF mark its writes want, and the local
- *  credential every TCP call wants (lib/localCredential.ts). */
-function daemonHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return { 'x-adapter-local': '1', ...localCredentialHeaders(env.ADAPTER_DATA_DIR), ...extra }
+/** One call to the running daemon's control API: over its Windows pipe when it has one, else localhost. Throws as `fetch` does when it is not up. */
+function daemonRequest(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+  return localDaemonCall(env.ADAPTER_DATA_DIR, env.PORT, method, path, body, { tcpPort: daemonPort() })
 }
 
-/** Call the running daemon's localhost control API. Exits with a friendly message if it's not up. */
+/** Call the running daemon's control API (`daemonRequest`). Exits with a friendly message if it's not up. */
 async function daemonCall(method: 'GET' | 'POST', path: string, body?: unknown): Promise<{ res: Response; json: Record<string, unknown> }> {
-  const url = `http://127.0.0.1:${daemonPort()}${path}`
   let res: Response
   try {
-    const headers: Record<string, string> = daemonHeaders() // the local API's CSRF gate and credential
-    if (body) headers['content-type'] = 'application/json'
-    res = await fetch(url, { method, headers, body: body ? JSON.stringify(body) : undefined })
+    res = await daemonRequest(method, path, body)
   } catch (error) {
-    console.error(`\n  ✗ ${daemonUnreachableText((error as { cause?: unknown }).cause ?? error)}\n`)
+    console.error(`\n  ✗ ${error instanceof PipeUnproven ? error.message : daemonUnreachableText((error as { cause?: unknown }).cause ?? error)}\n`)
     process.exit(1)
   }
   const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
@@ -1818,11 +2172,7 @@ async function remotePasswordSetCommand(json: boolean, stdin: boolean): Promise<
   }
   let result: { fingerprint: string } | null = null
   try {
-    const res = await fetch(`http://127.0.0.1:${daemonPort()}/api/remote-password/set`, {
-      method: 'POST',
-      headers: daemonHeaders({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ password }),
-    })
+    const res = await daemonRequest('POST', '/api/remote-password/set', { password })
     if (res.ok) {
       const body = (await res.json().catch(() => null)) as { fingerprint?: unknown } | null
       if (typeof body?.fingerprint === 'string') result = { fingerprint: body.fingerprint }
@@ -1838,7 +2188,7 @@ async function remotePasswordSetCommand(json: boolean, stdin: boolean): Promise<
   console.log(`    fingerprint  ${result.fingerprint}   — verify it matches on the joining machine after \`harness link connect\`\n`)
   console.log(`  ▸ Run this on the OTHER machine:  harness link connect ${session.machineId}`)
   console.log('  ⚠ Anyone with this password can link a machine to this one. Keep it private.\n')
-  if (!readPid()) console.log('  Start the adapter with `harness start` if joins are being rejected.\n')
+  if (!await settledPid()) console.log('  Start the adapter with `harness start` if joins are being rejected.\n')
   process.exit(0)
 }
 
@@ -1846,17 +2196,26 @@ async function remotePasswordSetCommand(json: boolean, stdin: boolean): Promise<
  *  `harness link connect` against this machine always fails with NO_REMOTE_PASSWORD. */
 async function remotePasswordClearCommand(json: boolean): Promise<void> {
   let cleared = false
+  let kept: string | null = null
   try {
-    const res = await fetch(`http://127.0.0.1:${daemonPort()}/api/remote-password/clear`, {
-      method: 'POST',
-      headers: daemonHeaders(),
-    })
+    const res = await daemonRequest('POST', '/api/remote-password/clear')
     if (res.ok) cleared = true
+    else {
+      const body = (await res.json().catch(() => null)) as { error?: unknown } | null
+      if (typeof body?.error === 'string' && body.error.startsWith(`${REMOTE_PASSWORD_NOT_DELETED} (`)) kept = body.error
+    }
   } catch { /* fall back to the disk-backed store below */ }
-  if (!cleared) {
+  // Not after a daemon that could not delete it: it still holds the password in memory, and a delete here would only
+  // hide it until its next start.
+  if (!cleared && !kept) {
     const store = new E2eeStore()
     store.init()
-    store.clearRemotePassword()
+    kept = keptSecret(() => store.clearRemotePassword())
+  }
+  if (kept) {
+    if (json) console.log(JSON.stringify({ ok: false, error: kept }))
+    else console.error(`\n  ✗ The remote password is still on this computer (${kept}). Run \`harness remote-password clear\` again.\n`)
+    process.exit(1)
   }
   if (json) { console.log(JSON.stringify({ ok: true })); process.exit(0) }
   console.log('\n  ✓ Remote password cleared. This machine can no longer be linked by password until a new one is set.')
@@ -1868,7 +2227,7 @@ async function remotePasswordClearCommand(json: boolean): Promise<void> {
 async function remotePasswordStatusCommand(json: boolean): Promise<void> {
   let status: { hasPassword: boolean; fingerprint: string | null; setAt: number | null } | null = null
   try {
-    const res = await fetch(`http://127.0.0.1:${daemonPort()}/api/remote-password/status`, { headers: daemonHeaders() })
+    const res = await daemonRequest('GET', '/api/remote-password/status')
     if (res.ok) {
       const body = (await res.json().catch(() => null)) as { hasPassword?: unknown; fingerprint?: unknown; setAt?: unknown } | null
       if (typeof body?.hasPassword === 'boolean') {
@@ -2030,11 +2389,7 @@ async function linkMachineWithPassword(
  *  (and rewrites it whole), so the write has to go through it; with no daemon, the file is written directly. */
 async function trustLinkedMachine(peer: LinkedPeer): Promise<void> {
   try {
-    const res = await fetch(`http://127.0.0.1:${daemonPort()}/api/link/trust-peer`, {
-      method: 'POST',
-      headers: daemonHeaders({ 'content-type': 'application/json' }),
-      body: JSON.stringify(peer),
-    })
+    const res = await daemonRequest('POST', '/api/link/trust-peer', peer)
     if (res.ok) return
   } catch { /* fall back to the disk-backed store below */ }
   const store = new E2eeStore()
@@ -2079,11 +2434,7 @@ async function linkUnlinkCommand(machineId: string | undefined): Promise<void> {
 /** Ask the running daemon to remove a trust-group member; false when there is no daemon or no match. */
 async function daemonGroupRemove(selector: string): Promise<boolean> {
   try {
-    const res = await fetch(`http://127.0.0.1:${daemonPort()}/api/group/remove`, {
-      method: 'POST',
-      headers: daemonHeaders({ 'content-type': 'application/json' }),
-      body: JSON.stringify({ selector }),
-    })
+    const res = await daemonRequest('POST', '/api/group/remove', { selector })
     return res.ok
   } catch {
     return false
@@ -2109,10 +2460,10 @@ async function groupCommand(sub: string | undefined, arg: string | undefined, js
   }
   if (sub === 'sync') {
     try {
-      const res = await fetch(`http://127.0.0.1:${daemonPort()}/api/group/sync`, { method: 'POST', headers: daemonHeaders() })
+      const res = await daemonRequest('POST', '/api/group/sync')
       if (!res.ok) throw new Error(String(res.status))
     } catch (error) {
-      console.error(`\n  ✗ ${daemonUnreachableText((error as { cause?: unknown }).cause ?? error)}\n`)
+      console.error(`\n  ✗ ${error instanceof PipeUnproven ? error.message : daemonUnreachableText((error as { cause?: unknown }).cause ?? error)}\n`)
       process.exit(1)
     }
     console.log('\n  ✓ Comparing with every reachable member now.\n')
@@ -2130,6 +2481,7 @@ async function groupCommand(sub: string | undefined, arg: string | undefined, js
   console.error(`Unknown command: group ${sub}`)
   process.exit(1)
 }
+
 
 /** `harness devices list|show|remove|history|dismiss|rebaseline` — the account's device key log, as this machine verified it. */
 async function devicesCommand(sub: string | undefined, arg: string | undefined, flags: string[]): Promise<void> {
@@ -2221,7 +2573,12 @@ async function devicesCommand(sub: string | undefined, arg: string | undefined, 
       if (!confirmsRemoval(answer)) { console.log('\n  Cancelled — nothing removed.\n'); process.exit(0) }
     }
     const { status, json: out } = await call('POST', '/api/devices/remove', { pub: target.pub })
-    if (status !== 200) { console.error(`\n  ✗ Could not remove ${target.label}: ${String(out.error ?? status)}${out.detail ? ` (${String(out.detail)})` : ''}\n`); process.exit(1) }
+    // REFUSED's detail is the backend's code, shown only when the device log lists it; any other detail is the daemon's
+    // code for one of the device log's own lines (an unreadable devlog.json, and what to do about it). No word the
+    // daemon sent is shown (#5366).
+    const detail = out.error === 'REFUSED' ? knownCode(DEVLOG_REFUSALS, out.detail, 'REFUSED')
+      : typeof out.detail === 'string' && Object.hasOwn(DEVLOG_LINES, out.detail) ? lineOf(DEVLOG_LINES, out.detail as DevLogLineKind) : ''
+    if (status !== 200) { console.error(`\n  ✗ Could not remove ${target.label}: ${String(out.error ?? status)}${out.detail && detail ? ` (${detail})` : ''}\n`); process.exit(1) }
     console.log(`\n  ✓ Removed ${target.label}. Every device stops trusting it; it is signed out.\n`)
     process.exit(0)
   }
@@ -2435,12 +2792,16 @@ async function machinesDeleteCommand(id: string | undefined, assumeYes: boolean)
 
 /** `harness status` — print the info block with the current running state. */
 async function status(): Promise<void> {
-  const pid = readPid()
+  const pid = await settledPid()
   const alive = pid != null && isAlive(pid)
   const session = readAuthSession()
   const daemonStatus = alive ? await runningDaemonStatus() : null
   const signedIn = daemonStatus?.signedIn ?? session !== null
-  if (!alive) registry.load()
+  if (!alive) {
+    registry.load()
+    try { await registry.flush() }
+    catch (error) { console.error(`[registry] status flush failed · ${errorKind(error)}`) }
+  }
   // A daemon whose start-up failed is alive and answering, but nothing on this machine works. Say so
   // in the one line a person reads, rather than leaving it looking like an ordinary slow start.
   const safeMode = alive ? readSafeModeMarker(env.ADAPTER_DATA_DIR, isAlive) : null
@@ -2472,6 +2833,7 @@ async function status(): Promise<void> {
     sessions: daemonStatus?.sessions ?? 0,
     // A stopped daemon answers nothing, so this falls back to the local build — which is what will run.
     version: daemonStatus?.version ?? VERSION,
+    node: daemonStatus?.node,
     // Read from disk, not the daemon: it answers the same with the daemon stopped.
     // Signed out, devlog.json is the last account's copy: claiming membership from it would be wrong.
     // It is left on disk at logout on purpose: clearing it would drop the freeze and the rollback
@@ -2480,8 +2842,13 @@ async function status(): Promise<void> {
     // `status` can say "(in your account)" from it for a while; that window is accepted.
     // A retired key with none in its place still says something, though: being removed from the
     // account is itself what signs a machine out (the daemon clears the session as it spends the key).
+    // A log that cannot be read leaves the row out: the line below names the file.
     device: (() => {
-      const devlog = new DeviceLogStore().read()
+      let devlog: ReturnType<DeviceLogStore['read']>
+      try { devlog = new DeviceLogStore().read() } catch (error) {
+        if (error instanceof StateFileUnreadable) return undefined
+        throw error
+      }
       return deviceStatusValue(
         thisDeviceFingerprint(false),
         session
@@ -2500,48 +2867,33 @@ async function status(): Promise<void> {
       authDir: alive ? daemonStatus?.authDir ?? null : AUTH_DIR,
     },
   })
-  process.exit(0)
-}
-
-/**
- * `harness logs export [--to <dir>] [--days N] [--json]` — the last week of every log this product
- * writes, zipped to the Desktop (or `--to`), secrets blanked. The file a bug report is made of; the
- * desktop app's Settings ▸ Debug ▸ Export logs runs this same command.
- */
-async function logsExportCommand(json: boolean): Promise<void> {
-  const flagValue = (name: string): string | undefined => {
-    const at = process.argv.indexOf(name)
-    return at >= 0 ? process.argv[at + 1] : undefined
-  }
-  const days = Math.max(1, Number(flagValue('--days') ?? 7) || 7)
-  const desktop = join(homedir(), 'Desktop')
-  const to = flagValue('--to') ?? (existsSync(desktop) ? desktop : process.cwd())
-  const now = new Date()
-  const notes = [`machine: ${readAuthSession()?.machineId ?? 'not signed in'}`]
-  const { zip, included } = buildLogBundle({
-    logsDir: env.HARNESS_LOGS_DIR, dataDir: env.ADAPTER_DATA_DIR, days, now, version: VERSION, notes,
-    redact: redactSecretsInText,
-  })
-  mkdirSync(to, { recursive: true })
-  const path = join(to, bundleFileName(now))
-  writeFileSync(path, zip)
-  if (json) console.log(JSON.stringify({ path, included, bytes: zip.length }))
-  else {
-    console.log(`wrote ${tildify(path)} (${Math.round(zip.length / 1024)} KB)`)
-    for (const name of included) console.log(`  ${name}`)
-    if (!included.length) console.log('  (no logs found)')
-  }
+  // Only Linux moves ~/.harness; a move that is held or failed says what to do.
+  const moveLine = process.platform === 'linux' ? moveStatusLine(readMoveRecord(accountHome(), process.env)) : null
+  if (moveLine) console.log(`  ${moveLine}\n`)
+  const unreadable = unreadableTrustLines()
+  if (unreadable.length) console.log(`${unreadable.join('\n')}\n`)
   process.exit(0)
 }
 
 import { orchestratorCommand } from './orchestrator/command.js'
-import { superTabCommand } from './superTabs/command.js'
-import { paneOwner, sendCommand } from './messages/command.js'
-import { agentOrigin, closeCommand, psCommand, replyCommand, showCommand, waitCommand, whoamiCommand } from './agentClient/commands.js'
+import { paneOwner, sendCommand, sendPane } from './messages/command.js'
+import { keysCommand } from './messages/keysCommand.js'
+import { ensureCommand } from './agentClient/ensure.js'
+import { ensureDaemonForProgram } from './lib/programDaemon.js'
+import { agentOrigin, closeCommand, deleteCommand, psCommand, replyCommand, resumeCommand, routeCommand, showCommand, tellCommand, waitCommand, watchCommand, whoamiCommand } from './agentClient/commands.js'
 import { agentsHelp, helpFor } from './agentClient/help.js'
+import { accountsCommand } from './agentClient/accounts.js'
+import { switchCommand } from './agentClient/switch.js'
 import { openUrlCommand } from './agentClient/openUrl.js'
+import { deskDoor } from './agentClient/deskTab.js'
+import { whereFor } from './agentClient/daemon.js'
 import { harnessRunner, mcpCommand } from './agentClient/mcp.js'
 import { settingsCommand } from './agentClient/settings.js'
+import { mcpServersCommand } from './agentClient/mcpServers.js'
+import { computerUseCommand } from './agentClient/computerUse.js'
+import { browserCommand } from './agentClient/browser.js'
+import { accountHome } from './lib/accountHome.js'
+import { generalHelpAsked } from './lib/helpAsked.js'
 
 // ── arg parse ──────────────────────────────────────────────────────────────────────────────────
 // `hn` is the terminal client's short name (like tmux, fzf): the same CLI, entered at `tui`. A call
@@ -2565,17 +2917,33 @@ function withoutFirst(argv: string[], token: string): string[] {
   return at < 0 ? argv : [...argv.slice(0, at), ...argv.slice(at + 1)]
 }
 
-if (cmd === 'help' && args[0] === 'agents') { console.log(agentsHelp()); process.exit(0) }
+if (cmd === 'help' && args[0] === 'agents') { console.log(agentsHelp()); endHere(0) }
 if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') usage()
-if (cmd === 'version' || cmd === '--version' || cmd === '-v') { console.log(VERSION); process.exit(0) }
+// `--json` adds the terminal host protocol this build needs: the updater's canary reads it (lib/selfUpdate.ts
+// `runCanary`) to hold a build back until a host of that protocol is installed. A build from before prints its
+// version alone either way, which the canary reads as protocol 2.
+if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
+  console.log(flags.includes('--json') ? JSON.stringify({ version: VERSION, ptyProtocol: PTY_PROTOCOL }) : VERSION)
+  endHere(0)
+}
+// Before anything a command does: help at any position runs nothing (lib/helpAsked.ts, #5974).
+if (generalHelpAsked(cmd, rest)) usage()
+// On Windows a command reads the process table through the terminal host this account installed, never one its
+// environment names; harnessd's own processes read their host's (lib/windows/commandProcessTable.ts).
+commandProcessTable(cmd)
 
+/** The desk through the daemon `harness new` starts on, at the port it runs on now. */
+const newCommandDesk = () => deskDoor({ ...whereFor(undefined), port: daemonPort() })
 
 switch (cmd) {
   case 'privacy':
-    privacyCommand(args[0], flags.includes('--json')).catch(onError)
+    privacyCommand(args[0], flags.includes('--json')).catch(onErrorExit)
     break
   case 'send':
     sendCommand(rest).then(code => { process.exitCode = code }).catch(onError)
+    break
+  case 'keys':
+    keysCommand(rest).then(code => { process.exitCode = code }).catch(onError)
     break
   // A pane's BROWSER script asking whether a phone takes the page (agentClient/openUrl.ts). Not for people.
   case 'open-url':
@@ -2590,9 +2958,26 @@ switch (cmd) {
   case 'settings':
     settingsCommand(rest, { port: daemonPort() }).then(code => { process.exitCode = code }).catch(onError)
     break
+  case 'mcp-servers': {
+    // Refused in a pane a Harness daemon made, as `harness mcp` tells one (#1881's P3): an engine there may set none of
+    // the variables `outsideCaller` reads. A pty host pane (Windows) is always Harness's.
+    const pane = sendPane(process.env)
+    process.exitCode = mcpServersCommand(rest, { inPane: !!pane && (!pane.startsWith('%') || !!paneOwner(pane)) })
+    break
+  }
+  case 'computer-use': {
+    // Machine MCP servers too, refused in a Harness pane alike.
+    const pane = sendPane(process.env)
+    process.exitCode = computerUseCommand(rest, { inPane: !!pane && (!pane.startsWith('%') || !!paneOwner(pane)) })
+    break
+  }
+  case 'browser':
+    // An agent drives the browser its person started for it (agentClient/browser.ts).
+    browserCommand(rest).then(code => { process.exitCode = code }).catch(onErrorExit)
+    break
   case 'mcp': {
-    const pane = process.env.TMUX_PANE
-    mcpCommand({ run: harnessRunner(SCRIPT_PATH), inPane: !!pane && !!paneOwner(pane) }).then(code => { process.exitCode = code }).catch(onError)
+    const pane = sendPane(process.env), run = harnessRunner(SCRIPT_PATH)
+    mcpCommand({ run, letGo: run.letGo, inPane: !!pane && (!pane.startsWith('%') || !!paneOwner(pane)) }).then(code => { process.exitCode = code }).catch(onError)
     break
   }
   case 'show':
@@ -2601,42 +2986,71 @@ switch (cmd) {
   case 'reply':
     replyCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
     break
+  case 'route':
+    routeCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
+    break
+  case 'resume':
+    resumeCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
+    break
+  case 'tell':
+    tellCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
+    break
   case 'wait':
     waitCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
     break
+  case 'watch':
+    watchCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
+    break
+  case 'accounts':
+    // The account's own machines: one that someone else shares has their accounts.
+    accountsCommand(rest, { machines: ownedMachines }).then(code => { process.exitCode = code }).catch(onErrorExit)
+    break
+  case 'switch':
+    switchCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onErrorExit)
+    break
   case 'close':
-    closeCommand(rest, { machines: usableMachines }).then(code => { process.exitCode = code }).catch(onError)
+    closeCommand(rest, { machines: usableMachines, ask: askLine, terminal: process.stdin.isTTY === true && process.stdout.isTTY === true }).then(code => { process.exitCode = code }).catch(onError)
+    break
+  case 'delete':
+    deleteCommand(rest, { ask: askLine, terminal: process.stdin.isTTY === true && process.stdout.isTTY === true }).then(code => { process.exitCode = code }).catch(onError)
     break
   case 'orchestrator':
-    orchestratorCommand(rest).then(code => { process.exitCode = code }).catch(onError)
+    orchestratorCommand(rest).then(code => { process.exitCode = code }).catch(onErrorExit)
     break
-  case 'super-tab':
-    superTabCommand(rest).then(code => { process.exitCode = code }).catch(onError)
-    break
-  case 'login':
+  case 'login': {
     // The result line goes out FIRST (loginCommand prints it), then the daemon is swapped onto the
     // account: the desktop app reads that line and does not wait for a restart it observes anyway.
-    loginCommand(foreground, flags.includes('--force'), flags.includes('--json'), {
-      entryPoint: entryPointFlag(),
-      ticket: flags.find((f) => f.startsWith('--ticket='))?.slice('--ticket='.length) || undefined,
-      method: signInMethodFlag(flags) ?? (flags.includes('--json') || !process.stdin.isTTY ? undefined : 'ask'),
-    })
-      .then((outcome) => outcome.signedIn ? restartDaemonForIdentity(outcome.stoppedDaemon) : undefined)
-      .catch(onError)
+    // Capture before sign-in: the daemon can exit cleanly when its identity changes, and the installed
+    // service treats a clean exit as an intentional stop.
+    isDaemonRunning()
+      .then((daemonWasRunning) => loginCommand(foreground, flags.includes('--force'), flags.includes('--json'), {
+        entryPoint: entryPointFlag(),
+        ticket: flags.find((f) => f.startsWith('--ticket='))?.slice('--ticket='.length) || undefined,
+        method: signInMethodFlag(flags) ?? (flags.includes('--json') || !process.stdin.isTTY ? undefined : 'ask'),
+      })
+        .then((outcome) => outcome.signedIn ? restartDaemonForIdentity(outcome.stoppedDaemon || daemonWasRunning) : undefined))
+      .catch(onErrorExit)
     break
+  }
   case 'auth':
     if (args[0] !== 'status') { console.error('Unknown command: auth ' + (args[0] ?? '')); usage(1) }
-    else authStatusCommand(flags.includes('--json')).catch(onError)
+    else authStatusCommand(flags.includes('--json')).catch(onErrorExit)
     break
   case 'logout':
-    logout().catch(onError)
+    logout().catch(onErrorExit)
     break
   case 'start': {
+    // Reading the options never starts, stops or touches anything.
+    if (flags.includes('--help') || flags.includes('-h')) { console.log(START_HELP); process.exit(0) }
     // `--device-dump[=<file>]`: the daemon (this process with -f, else the detached child, which inherits
     // the environment) records every frame to/from a paired Autonomous device — see lib/autonomous-device/dump.ts.
     const dump = flags.find((f) => f === '--device-dump' || f.startsWith('--device-dump='))
-    if (dump) process.env.HARNESS_DEVICE_DUMP = dump === '--device-dump' ? '1' : resolve(dump.slice('--device-dump='.length))
-    startCommand(foreground, repair).catch(onError)
+    // Checked where it resolves: a relative file typed in a folder on another computer is on it too.
+    const dumpFile = dump?.startsWith('--device-dump=') ? resolve(dump.slice('--device-dump='.length)) : null
+    if (dumpFile !== null && refusedPath(dumpFile)) onErrorExit(new LocalPathRefused('--device-dump'))
+    if (dump) process.env.HARNESS_DEVICE_DUMP = dumpFile ?? '1'
+    startCommand(foreground, repair, flags.includes('--if-down'), flags.includes(AT_LOGON_FLAG), flags.includes('--restart'))
+      .catch(foreground ? failForegroundStart : onErrorExit)
     break
   }
   case 'join':
@@ -2657,17 +3071,22 @@ switch (cmd) {
     startCoreProcess(SCRIPT_PATH)
     break
   case 'autonomous-device':
-    runAutonomousDeviceCommand(rest, env.ADAPTER_DATA_DIR, daemonPort()).then(code => { process.exitCode = code }).catch(onError)
+    runAutonomousDeviceCommand(rest, env.ADAPTER_DATA_DIR, daemonPort()).then(code => { process.exitCode = code }).catch(onErrorExit)
     break
-  case 'hardware':
-    runDevicesCommand(rest, {
+  case 'hardware': {
+    const daemon: DevicesClientDeps = {
       port: daemonPort(),
       machineId: async () => (await runningDaemonStatus())?.machineId ?? null,
       connect: (url, headers) => new NewCommandSocket(url, { headers }),
-    }).then(code => { process.exitCode = code }).catch(onError)
+    }
+    const run = rest[0] === 'watch'
+      ? runDialWatch(rest.slice(1), { ...daemon, stdin: process.stdin, print: (line) => console.log(line), printError: (line) => console.error(line) })
+      : runDevicesCommand(rest, daemon)
+    run.then(code => { process.exitCode = code }).catch(onErrorExit)
     break
+  }
   case 'pair':
-    pairCommand(args[0]).catch(onError)
+    pairCommand(args[0]).catch(onErrorExit)
     break
   case 'browser-link':
   case 'e2ee-link':
@@ -2676,65 +3095,88 @@ switch (cmd) {
     console.error(`\n  ✗ harness ${cmd} was removed: the web client is retired. Use the desktop or phone app.\n`)
     process.exit(1)
   case 'pairings':
-    pairingsCommand().catch(onError)
+    pairingsCommand().catch(onErrorExit)
     break
   case 'grid':
-    if (args[0] === 'login') gridLoginCommand(flags.includes('--force'), flags.includes('--json')).catch(onError)
+    if (args[0] === 'login') gridLoginCommand(flags.includes('--force'), flags.includes('--json')).catch(onErrorExit)
     else if (args[0] === 'setup') {
       gridSetupCommand({
         port: daemonPort(),
         localMachineId: wantedDaemonIdentity(),
         daemonRunning: isDaemonRunning, unreachable: () => daemonUnreachableText(),
-        connect: (url) => new NewCommandSocket(url, { headers: localCredentialHeaders(env.ADAPTER_DATA_DIR) }),
+        connect: (url, headers) => new NewCommandSocket(url, { headers }),
         output: (line) => console.log(line),
         error: (line) => console.error(line),
-      }).then((code) => { process.exitCode = code }).catch(onError)
+      }).then((code) => { process.exitCode = code }).catch(onErrorExit)
     }
     // Everything but the verb, in the order it was typed — a passthrough that allow-listed flags
     // would be a second place that has to know what `grid logout` accepts. Only the FIRST `logout`
     // token goes: filtering by value instead would eat an option's *value* the day `grid logout`
     // takes one, forwarding the flag with nothing behind it.
-    else if (args[0] === 'logout') gridLogoutCommand(withoutFirst(rest, 'logout')).catch(onError)
-    else if (args[0] === 'env') gridEnvCommand(args[1]).catch(onError)
+    else if (args[0] === 'logout') gridLogoutCommand(withoutFirst(rest, 'logout')).catch(onErrorExit)
+    else if (args[0] === 'env') gridEnvCommand(args[1]).catch(onErrorExit)
     else { console.error(`Unknown command: grid ${args[0] ?? ''}`); usage(1) }
     break
   case 'dsh':
     dshCommand(args[0], args[0] === undefined ? rest : withoutFirst(rest, args[0]))
       .then((code) => { process.exitCode = code })
-      .catch(onError)
+      .catch(onErrorExit)
     break
   case 'api':
     apiCommand(rest, new ApiConnections(env.ADAPTER_DATA_DIR))
-      .then(code => { process.exitCode = code }).catch(onError)
+      .then(code => { process.exitCode = code }).catch(onErrorExit)
     break
   case 'connections':
-    connectionsCommand(rest).then(code => { process.exitCode = code }).catch(onError)
+    connectionsCommand(rest).then(code => { process.exitCode = code }).catch(onErrorExit)
     break
   case 'new':
     // `rest`, not args/flags: a first message and a folder are words in the order they were typed.
     newCommand({
       argv: rest,
       cwd: process.cwd(),
-      home: homedir(),
+      home: accountHome(),
       port: daemonPort(),
       localMachineId: wantedDaemonIdentity(),
       daemonRunning: isDaemonRunning, unreachable: () => daemonUnreachableText(),
       listMachines: usableMachines,
-      connect: (url) => new NewCommandSocket(url, { headers: localCredentialHeaders(env.ADAPTER_DATA_DIR) }),
+      connect: (url, headers) => new NewCommandSocket(url, { headers }),
       output: (line) => console.log(line),
       error: (line) => console.error(line),
       origin: () => agentOrigin(),
-    }).then((code) => { process.exitCode = code }).catch(onError)
+      desk: newCommandDesk,
+    }).then((code) => { process.exitCode = code }).catch(onErrorExit)
     break
+  case 'ensure': {
+    // A program's own harness, kept across its tasks (#4393): `harness new`'s own launch, behind the program's token,
+    // with the daemon started first when it is down (lib/programDaemon.ts).
+    const tokenAt = rest.indexOf('--program-token-file')
+    const withToken = tokenAt >= 0 && rest[tokenAt + 1] !== undefined
+    ensureCommand(rest, {
+      machines: usableMachines,
+      ...(withToken ? { daemonUp: () => ensureDaemonForProgram(env.ADAPTER_DATA_DIR, env.PORT) } : {}),
+      create: async (argv) => {
+        const lines: string[] = []
+        const code = await newCommand({
+          argv, cwd: process.cwd(), home: accountHome(), port: daemonPort(), localMachineId: wantedDaemonIdentity(),
+          daemonRunning: isDaemonRunning, unreachable: () => daemonUnreachableText(), listMachines: usableMachines,
+          connect: (url, headers) => new NewCommandSocket(url, { headers }),
+          output: (line) => lines.push(line), error: (line) => lines.push(line),
+          desk: newCommandDesk,
+        })
+        return { code, lines }
+      },
+    }).then((code) => { process.exitCode = code }).catch(onErrorExit)
+    break
+  }
   case 'shell-launch':
-    import('./shellLaunch.js').then(({ shellLaunch }) => shellLaunch(rest)).then((code) => { process.exitCode = code }).catch(onError)
+    import('./shellLaunch.js').then(({ shellLaunch }) => shellLaunch(rest)).then((code) => { process.exitCode = code }).catch(onErrorExit)
     break
   case 'tui':
-    tuiCommand(rest, { port: env.PORT, dataDir: env.ADAPTER_DATA_DIR, identity: wantedDaemonIdentity }).then((code) => { process.exitCode = code }).catch(onError)
+    tuiCommand(rest, { port: env.PORT, dataDir: env.ADAPTER_DATA_DIR, identity: wantedDaemonIdentity }).then((code) => { process.exitCode = code }).catch(onErrorExit)
     break
   case 'remote':
     remoteCommand({
-      tmuxPane: process.env.TMUX_PANE,
+      tmuxPane: sendPane(process.env),
       localMachineId: wantedDaemonIdentity(),
       port: daemonPort(),
       daemonRunning: isDaemonRunning, unreachable: () => daemonUnreachableText(),
@@ -2745,7 +3187,7 @@ switch (cmd) {
       input: process.stdin,
       output: process.stdout,
       error: (line) => console.error(line),
-    }).then((code) => { process.exitCode = code }).catch(onError)
+    }).then((code) => { process.exitCode = code }).catch(onErrorExit)
     break
   case 'search':
     process.exitCode = searchCommand({
@@ -2765,16 +3207,22 @@ switch (cmd) {
       import('./e2e/runGridSwitchTrace.js')
         .then(({ runGridSwitch }) => runGridSwitch())
         .then((r) => { process.exitCode = r.error || r.stuck ? 1 : 0 })
-        .catch(onError)
+        .catch(onErrorExit)
     } else if (args[0] === 'plan') {
-      import('./e2e/plan.js').then(({ planCommand }) => planCommand(flags.includes('--json'))).catch(onError)
+      import('./e2e/plan.js').then(({ planCommand }) => planCommand(flags.includes('--json'))).catch(onErrorExit)
     } else { console.error(`Unknown command: e2e ${args[0] ?? ''} (grid-switch | plan)`); usage(1) }
     break
   case 'machines':
-    if (!args[0]) machinesListCommand(flags.includes('--json')).catch(onError)
-    else if (args[0] === 'list') machinesListCommand(flags.includes('--json')).catch(onError)
+    if (!args[0]) machinesListCommand(flags.includes('--json')).catch(onErrorExit)
+    else if (args[0] === 'list') machinesListCommand(flags.includes('--json')).catch(onErrorExit)
     else if (args[0] === 'delete' || args[0] === 'rm') {
-      machinesDeleteCommand(args[1], flags.includes('--yes')).catch(onError)
+      machinesDeleteCommand(args[1], flags.includes('--yes')).catch(onErrorExit)
+    } else if (args[0] === 'engines') {
+      // The raw words after `engines`: `--engine <name>` takes a value the args/flags split would separate.
+      import('./lib/machineEngines.js')
+        .then(({ runMachinesEngines }) => runMachinesEngines(rest.slice(rest.indexOf('engines') + 1), env.ADAPTER_DATA_DIR, daemonPort()))
+        .then((code) => { process.exitCode = code })
+        .catch(onErrorExit)
     } else { console.error(`Unknown command: machines ${args[0]}`); usage(1) }
     break
   case 'link':
@@ -2782,67 +3230,134 @@ switch (cmd) {
     // the positional machine id, and a machine's display name routinely contains spaces.
     if (args[0] === 'connect') {
       const displayName = flags.find((flag) => flag.startsWith('--name='))?.slice('--name='.length)
-      linkConnectCommand(args[1], flags.includes('--stdin'), flags.includes('--json'), displayName).catch(onError)
+      linkConnectCommand(args[1], flags.includes('--stdin'), flags.includes('--json'), displayName).catch(onErrorExit)
     }
-    else if (args[0] === 'list') linkListCommand().catch(onError)
-    else if (args[0] === 'unlink') linkUnlinkCommand(args[1]).catch(onError)
+    else if (args[0] === 'list') linkListCommand().catch(onErrorExit)
+    else if (args[0] === 'unlink') linkUnlinkCommand(args[1]).catch(onErrorExit)
     else { console.error(`Unknown command: link ${args[0] ?? ''}`); usage(1) }
     break
   case 'group':
-    groupCommand(args[0], args[1], flags.includes('--json')).catch(onError)
+    groupCommand(args[0], args[1], flags.includes('--json')).catch(onErrorExit)
     break
   case 'devices':
-    devicesCommand(args[0], args[1], flags).catch(onError)
+    devicesCommand(args[0], args[1], flags).catch(onErrorExit)
+    break
+  case 'device':
+    runDeviceCommand(rest, {
+      dataDir: env.ADAPTER_DATA_DIR,
+      home: accountHome(),
+      port: daemonPort(),
+      platform: process.platform,
+      stdin: process.stdin,
+      claude: claudeRun,
+      orcaHomes: () => readOrcaHomes(orcaHomesDeps()).then((read) => read.homes.claude),
+      claudeIn: claudeRunIn,
+      claudeFiles: carriedClaudePlugin,
+      defaultClaudeHome: dirname(env.CLAUDE_PROJECTS_DIR),
+      codexHome: env.CODEX_HOME,
+      codex: () => codexInstalled() !== null,
+      codexIn: codexRunIn,
+      vscode: vscodeExtensionDeps,
+      orca: orcaPluginRun,
+      env: process.env,
+      cwd: process.cwd(),
+      write: writeStdoutLine,
+      out: (line) => console.log(line),
+      err: (line) => console.error(line),
+    }).then((code) => { process.exitCode = code }).catch(onError)
+    break
+  case 'eye':
+    // An agent in a Harness pane asks the Eye to see or hear the device under test (eye/command.ts).
+    runEye(rest, {
+      dataDir: env.ADAPTER_DATA_DIR,
+      env: process.env,
+      out: (line) => console.log(line),
+      err: (line) => console.error(line),
+    }).then((code) => { process.exitCode = code }).catch(onErrorExit)
     break
   case 'remote-password':
-    if (args[0] === 'set') remotePasswordSetCommand(flags.includes('--json'), flags.includes('--stdin')).catch(onError)
-    else if (args[0] === 'clear') remotePasswordClearCommand(flags.includes('--json')).catch(onError)
-    else if (args[0] === 'status') remotePasswordStatusCommand(flags.includes('--json')).catch(onError)
+    if (args[0] === 'set') remotePasswordSetCommand(flags.includes('--json'), flags.includes('--stdin')).catch(onErrorExit)
+    else if (args[0] === 'clear') remotePasswordClearCommand(flags.includes('--json')).catch(onErrorExit)
+    else if (args[0] === 'status') remotePasswordStatusCommand(flags.includes('--json')).catch(onErrorExit)
     else { console.error(`Unknown command: remote-password ${args[0] ?? ''}`); usage(1) }
     break
   case 'unpair':
-    unpairCommand(args[0], flags.includes('--all') || flags.includes('-a')).catch(onError)
+    unpairCommand(args[0], flags.includes('--all') || flags.includes('-a')).catch(onErrorExit)
     break
   // Hidden deprecated aliases (superseded by pairings / unpair) — kept so early scripts don't break.
   case 'pairs':
   case 'list-pairs':
     console.error(`(note: "${cmd}" is deprecated — use "harness pairings")`)
-    pairingsCommand().catch(onError)
+    pairingsCommand().catch(onErrorExit)
     break
   case 'revoke':
     console.error('(note: "revoke" is deprecated — use "harness unpair <#|fingerprint>")')
-    unpairCommand(args[0], false).catch(onError)
+    unpairCommand(args[0], false).catch(onErrorExit)
     break
   case 'revoke-all':
     console.error('(note: "revoke-all" is deprecated — use "harness unpair --all")')
-    unpairCommand(undefined, true).catch(onError)
+    unpairCommand(undefined, true).catch(onErrorExit)
     break
   case 'stop':
-    stop().catch(onError)
+    stop().catch(onErrorExit)
     break
   case 'service':
     serviceCommand(rest, serviceCommandDeps({ relaunch: () => launch(false), tildify }))
-      .then((code) => { process.exitCode = code }).catch(onError)
+      .then((code) => { process.exitCode = code }).catch(onErrorExit)
+    break
+  case '__remove-team-account': // internal: Desktop asks the person, then runs this hidden (team/remove.ts)
+    import('./team/remove.js')
+      .then(async ({ removeTeamAccount, teamRemovalDeps }) => {
+        const result = await removeTeamAccount(teamRemovalDeps())
+        console.log(JSON.stringify(result))
+        process.exitCode = result.ok ? 0 : 1
+      }).catch(onErrorExit)
     break
   case 'reset':
-    resetCommand().catch(onError)
+    resetCommand().catch(onErrorExit)
+    break
+  case 'uninstall':
+    // Loaded only here: the engines' hook declarations and the Windows helpers are not every command's. Exits as soon
+    // as it is done, because on Windows the last step waits for this process to end before it deletes its node.exe.
+    Promise.all([import('./lib/uninstall/command.js'), import('./lib/uninstall/deps.js')])
+      .then(async ([{ uninstallCommand }, { uninstallDeps }]) => uninstallCommand(rest, await uninstallDeps({ tildify, ask: askLine })))
+      .then((code) => process.exit(code))
+      // Not onError, whose "Failed to start adapter" is another command's. uninstallCommand reports every error once its
+      // steps have begun, so what reaches here came before the first one: loading the command or reading this computer.
+      // Written at once, as the command's own lines are (uninstall/deps.ts): process.exit drops what a pipe has not taken.
+      .catch((error: unknown) => {
+        try { writeSync(2, `✗ harness uninstall could not start (${error instanceof Error ? error.message : String(error)}). Nothing was removed.\n`) } catch { /* no stderr */ }
+        process.exit(1)
+      })
     break
   case 'status':
-    status().catch(onError)
+    status().catch(onErrorExit)
+    break
+  case 'hooks': // loaded only here: the engines' hook declarations are not every command's
+    import('./engines/hooksCommand.js').then(({ hooksCommand }) => { process.exitCode = hooksCommand(args[0], daemonPort()) }).catch(onErrorExit)
     break
   case 'logs':
-    if (args[0] === 'export') logsExportCommand(flags.includes('--json')).catch(onError)
-    else { console.error(`Unknown command: logs ${args[0] ?? ''}`); usage(1) }
+    if (args[0] === 'export') {
+      logsExportCommand({
+        args: rest, logsDir: env.HARNESS_LOGS_DIR, dataDir: env.ADAPTER_DATA_DIR, version: VERSION, home: accountHome(),
+        cwd: process.cwd(), now: new Date(), machineId: readAuthSession()?.machineId,
+        facts: () => collectBundleFacts({
+          self: [process.execPath, ...process.execArgv, process.argv[1]], platform: process.platform, home: accountHome(),
+          env: process.env, nodeVersion: process.version, osRelease: release(), exists: existsSync, run: runCommand,
+        }),
+        out: (line) => console.log(line),
+      }).then(() => process.exit(0)).catch(onErrorExit)
+    } else { console.error(`Unknown command: logs ${args[0] ?? ''}`); usage(1) }
     break
   case 'update':
-    updateCommand(flags.includes('--force')).catch(onError)
+    updateCommand(flags.includes('--force')).catch(onErrorExit)
     break
   case 'flash':
     // Everything after `flash` belongs to the flasher, not to us — see lib/flash.ts on why the flags
     // are not parsed here. Its exit code is ours, so `harness flash --detect-only` works in a script.
     flashCommand(process.argv.slice(3))
       .then((code) => { process.exitCode = code })
-      .catch(onError)
+      .catch(onErrorExit)
     break
   default:
     console.error(`Unknown command: ${cmd}`)

@@ -25,10 +25,9 @@ import { readFile, realpath, stat } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { agentCommandOwnershipSnapshot } from '../../engineBin.js'
 import { builtinSqlite } from '../../sqliteBuiltin.js'
-import { argvTokens, engineProcessMatch, resumeSessionId } from '../../tmux.js'
-import { absoluteFolder, entries, fileStamp, parseLine, readJson, readTail, record, text, UUID } from './support.js'
+import { argvTokens, commandOf, engineProcessMatch, resumeSessionId } from '../../processTable.js'
+import { absoluteFolder, entries, fileStamp, parseLine, readJson, readTail, record, text, UUID, ownershipOf } from './support.js'
 import type { ExternalProvider, ExternalSession, OwnerClaim, ProcessView, RunningProcess, ScanContext } from './types.js'
 
 /** The read-only SQLite a chat store is read with; `node:sqlite`'s `DatabaseSync` in production. */
@@ -251,7 +250,7 @@ function persistent(row: RunningProcess, byPid: ReadonlyMap<number, RunningProce
   let parent = byPid.get(row.ppid)
   for (let depth = 0; parent && depth < 4; depth++) {
     const tokens = argvTokens(parent.args)
-    const tmux = basename(parent.executable) === 'tmux' || basename(tokens[0] ?? '') === 'tmux'
+    const tmux = basename(commandOf(parent)) === 'tmux' || basename(tokens[0] ?? '') === 'tmux'
     if (tmux && tokens.some((token, i) => /^-Lcursor/.test(token) || (token === '-L' && /^cursor/.test(tokens[i + 1] ?? '')))) return true
     parent = byPid.get(parent.ppid)
   }
@@ -315,7 +314,7 @@ export function cursorProvider(options: CursorOptions): ExternalProvider {
     },
     async owners(view: ProcessView): Promise<OwnerClaim[]> {
       const rows = await view.list()
-      const ownership = agentCommandOwnershipSnapshot()
+      const ownership = await ownershipOf(view)
       const cursor = rows.filter((row) => engineProcessMatch(row, 'cursor', ownership).score > 0 && view.alive(row.pid))
       if (!cursor.length) return []
       const byPid = new Map(rows.map((row) => [row.pid, row]))

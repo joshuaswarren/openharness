@@ -212,7 +212,9 @@ class WorkspacePaneContext {
   );
   String get suffix => branch == null ? '' : '  ($branch)';
   String get text => '$location$suffix';
-  StatusLineParts format(PromptPrefs prefs) {
+
+  /// [account]: the one it runs on, first, where the footer shows it.
+  StatusLineParts format(PromptPrefs prefs, {StatusLineAccount? account}) {
     final note =
         prefs.branch &&
             agent?.gitContext != null &&
@@ -226,6 +228,7 @@ class WorkspacePaneContext {
       branch: prefs.branch && note == null ? branch : null,
       style: prefs.statusStyle,
       separateMachine: true,
+      account: account,
     );
     if (note == null) return parts;
     return StatusLineParts(parts.style, [
@@ -255,10 +258,7 @@ class WorkspacePaneContext {
         pane.sharedHarness != null || machine?.machine.isShared == true;
     // Another account's name: plain, one line (the bar ellipsizes it).
     final ownerName = shared
-        ? [
-            pane.sharedOwnerName,
-            machine?.machine.ownerName,
-          ]
+        ? [pane.sharedOwnerName, machine?.machine.ownerName]
               .whereType<String>()
               .map(plainSharedText)
               .where((n) => n.isNotEmpty)

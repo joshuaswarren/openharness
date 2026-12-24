@@ -1,53 +1,97 @@
+import { EventEmitter } from 'node:events'
+import { readdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
+import WebSocket from 'ws'
 import { TAB_KEY_OFF, TAB_RELAY_OFF } from '../core/api.js'
 import type { RegisteredSession } from '../lib/registry.js'
+import { runServiceProcess } from './process.js'
 import { agentsIn, daemonIn, isSession, processCoreApi, UNASKED, type ShownAgent } from './processCoreApi.js'
 import { turnsLink } from './turnsLink.js'
 
-it('grants typed deliveries only in its connected service namespace and refuses a missing or failed core', async () => {
-  const ask = vi.fn(async () => ({ leased: true }))
-  const api = processCoreApi('/data', 'worker', { ask })
-  expect(await api.turns.leaseDeliveries('other', {})).toBe(false)
-  expect(ask).not.toHaveBeenCalled()
-  expect(await api.turns.leaseDeliveries('worker', { delivery: 100 })).toBe(true)
-  expect(ask).toHaveBeenCalledWith('lease_deliveries', { leases: { delivery: 100 } })
+it('asks the core to count a service\'s counters, never waiting on it nor throwing when it cannot', async () => {
+  const ask = vi.fn(async (): Promise<Record<string, unknown>> => ({ ok: true }))
+  const api = processCoreApi('/data', 'messages', { ask })
+  api.count!('agent_keys_sent')
+  expect(ask).toHaveBeenCalledWith('count', { metric: 'agent_keys_sent' })
   ask.mockRejectedValueOnce(new Error('Disconnected'))
-  expect(await api.turns.leaseDeliveries('worker', {})).toBe(false)
-  expect(await processCoreApi('/data', 'worker').turns.leaseDeliveries('worker', {})).toBe(false)
+  expect(() => api.count!('agent_messages_sent_across_tabs')).not.toThrow()
+  await Promise.resolve()
 })
+
+/** The core's end of a service's link: what the service sent, and the core's word that it took the link. */
+class LinkSocket extends EventEmitter {
+  readyState: number = WebSocket.CONNECTING
+  readonly sent: Array<{ type: string; payload: Record<string, unknown> }> = []
+  send(data: string): void { this.sent.push(JSON.parse(data)) }
+  close(): void {}
+  open(): void { this.readyState = WebSocket.OPEN; this.emit('open') }
+  say(frame: unknown): void { this.emit('message', Buffer.from(JSON.stringify(frame))) }
+  drop(): void { this.readyState = WebSocket.CLOSED; this.emit('close', 1006) }
+  counts(): unknown[] { return this.sent.filter((frame) => frame.type === 'service_query' && frame.payload.query === 'count').map((frame) => frame.payload.metric) }
+}
+
+it('counts over the service\'s own link while the core holds it, from any copy of its API, and drops a count before and after (#5944)', async () => {
+  const socket = new LinkSocket()
+  const service = runServiceProcess({
+    name: 'accounts', socketPath: '/s', machineId: 'm', token: 't', requests: {}, env: {}, log: () => {},
+    connect: () => socket as unknown as WebSocket,
+  })
+  // A copy, as a service's handlers get it (framePublisher.ts `scope`): counts are looked up as they are made.
+  const api = { ...processCoreApi('/data', 'accounts') }
+  expect(() => api.count!('account_add_claude_ok')).not.toThrow()
+  socket.open()
+  api.count!('account_add_codex_ok')
+  socket.say({ type: 'connected' })
+  api.count!('account_switch_claude_tap_done')
+  expect(socket.counts()).toEqual(['account_switch_claude_tap_done'])
+  socket.drop()
+  expect(() => api.count!('account_remove_codex_in_use')).not.toThrow()
+  expect(socket.counts()).toEqual(['account_switch_claude_tap_done'])
+  service.stop()
+  await Promise.resolve()
+})
+
+it('counts over the new link once the core takes the service back, and an older link closing leaves a newer one (#5944)', async () => {
+  const link = { name: 'accounts', socketPath: '/s', machineId: 'm', token: 't', requests: {}, env: {}, log: () => {}, initialBackoffMs: 0 }
+  const first = new LinkSocket(), back = new LinkSocket(), other = new LinkSocket()
+  let redialled!: () => void
+  const dialledAgain = new Promise<void>((resolve) => { redialled = resolve })
+  const sockets = [first, back]
+  const service = runServiceProcess({ ...link, connect: () => { const socket = sockets.shift()!; if (socket === back) redialled(); return socket as unknown as WebSocket } })
+  const api = processCoreApi('/data', 'accounts')
+  first.open(); first.say({ type: 'connected' })
+  first.drop()
+  await dialledAgain
+  back.open(); back.say({ type: 'connected' })
+  api.count!('account_add_claude_ok')
+  expect(back.counts()).toEqual(['account_add_claude_ok'])
+  // A second link under the same name (a test's, or a host's mistake): whichever closes, the one still open counts.
+  const second = runServiceProcess({ ...link, connect: () => other as unknown as WebSocket })
+  other.open(); other.say({ type: 'connected' })
+  service.stop(); back.drop()
+  api.count!('account_remove_codex_in_use')
+  expect(other.counts()).toEqual(['account_remove_codex_in_use'])
+  expect(back.counts()).toEqual(['account_add_claude_ok'])
+  second.stop(); other.drop()
+})
+
+it('builds each service\'s core API under the name it runs as, so its counts go over its own link', () => {
+  const dir = dirname(fileURLToPath(import.meta.url))
+  const built = readdirSync(dir).filter((file) => file.endsWith('Process.ts')).map((file) => {
+    const source = readFileSync(join(dir, file), 'utf8')
+    return { file, api: [...new Set([...source.matchAll(/processCoreApi\([^,]+,\s*'(\w+)'/g)].map((m) => m[1]))], runs: [...source.matchAll(/\bname: '(\w+)'/g)].map((m) => m[1]) }
+  }).filter((service) => service.api.length > 0)
+  expect(built.length).toBeGreaterThan(20)
+  for (const service of built) expect(service.api, service.file).toEqual(service.runs)
+})
+
 import { usageTarget } from '../lib/agentUsageWire.js'
 
 const agent = (agentId: string, over: Partial<RegisteredSession> = {}) => ({ agentId, sessionId: `s-${agentId}`, engine: 'claude', cwd: `/work/${agentId}`, ...over }) as RegisteredSession
 
 describe('the core API a light service runs on in its own process', () => {
-  it('validates native observation pages and never advances a cursor on an unavailable core', async () => {
-    const cursor = { epoch: 'fixture-observation-epoch', sequence: 0 }, page = { cursor, observations: [], gap: false }
-    const ask = vi.fn(async (): Promise<Record<string, unknown>> => ({ page }))
-    const api = processCoreApi('/data', 'worker', { ask })
-    expect(await api.transcripts.nativeTurns!('native')).toEqual(page)
-    expect(ask).toHaveBeenLastCalledWith('native_turns', { agentId: 'native' })
-    expect(await api.transcripts.nativeTurns!('native', cursor)).toEqual(page)
-    expect(ask).toHaveBeenLastCalledWith('native_turns', { agentId: 'native', cursor })
-    ask.mockResolvedValueOnce({ page: { ...page, observations: [{}] } })
-    expect(await api.transcripts.nativeTurns!('native', cursor)).toBeNull()
-    ask.mockRejectedValueOnce(new Error('Disconnected'))
-    expect(await api.transcripts.nativeTurns!('native', cursor)).toBeNull()
-    expect(await processCoreApi('/data', 'worker').transcripts.nativeTurns!('native')).toBeNull()
-  })
-  it('accepts only the requested native creation receipt from the core', async () => {
-    const id = 'creation-fixture-1234', observation = { creationId: id, state: 'cancelled' }
-    const ask = vi.fn(async (): Promise<Record<string, unknown>> => ({ observation }))
-    const api = processCoreApi('/data', 'worker', { ask })
-    expect(await api.agents.creationStatus!(id)).toEqual(observation)
-    expect(ask).toHaveBeenCalledWith('creation_status', { creationId: id })
-    ask.mockResolvedValueOnce({ observation: { ...observation, creationId: 'other' } })
-    expect(await api.agents.creationStatus!(id)).toBeNull()
-    ask.mockResolvedValueOnce({})
-    expect(await api.agents.creationStatus!(id)).toBeNull()
-    ask.mockRejectedValueOnce(new Error('Core unavailable'))
-    expect(await api.agents.creationStatus!(id)).toBeNull()
-    expect(await processCoreApi('/data', 'worker').agents.creationStatus!(id)).toBeNull()
-  })
   it('retains the observed runtime profile and treats absent or malformed older projections as unknown', () => {
     const api = processCoreApi('/data', 'worker')
     const selectedModel = 'runtime-v1:a1:claude:opus@high'
@@ -101,6 +145,7 @@ describe('the core API a light service runs on in its own process', () => {
     expect(await api.turns.asks('a1')).toEqual([])
     api.questions.answer('a1', 'q', {})
     await expect(api.questions.answerReviewed({} as never)).resolves.toBe(false)
+    await expect(api.questions.open('a1')).resolves.toBeNull()
     expect(api.transcripts.databaseHistory(agent('a1'))).toBeUndefined()
     expect(await api.transcripts.lastTurn('s1')).toBeNull()
     await expect(api.account.mintGridName()).resolves.toBeNull()
@@ -111,7 +156,6 @@ describe('the core API a light service runs on in its own process', () => {
     api.clients.viewerChanged('a1')
     expect(api.clients.viewerFrame('c1', 'viewer_data', {})).toBe(false)
     api.clients.gridNamed('grid')
-    api.clients.gridModelsChanged()
     api.clients.dshInstallStatus({ phase: 'clone' })
     // What only the devices ask (services/devices.ts): nothing, from every other service.
     expect([api.machine.id(), api.machine.computerId(), api.machine.name()]).toEqual(['', '', ''])
@@ -123,12 +167,16 @@ describe('the core API a light service runs on in its own process', () => {
     const linked = processCoreApi('/data', 'messages', { ask })
     await expect(linked.agents.activity(['a1', 'a2'])).resolves.toEqual({ a1: 'working', a2: 'idle', a3: 'unknown' })
     expect(ask).toHaveBeenCalledWith('activity', { agentIds: ['a1', 'a2'] })
+    // A core that could not say is a failure, never an answer that names no agent (which is one not live): Agent Messages
+    // logs it (messages/mailbox.ts `turnClosed`, #5747). By the core's code, or NO_ACTIVITY.
     for (const answer of [{}, { activity: 'x' }, { activity: null }]) {
       ask.mockResolvedValueOnce(answer)
-      await expect(linked.agents.activity(['a1'])).resolves.toEqual({})
+      await expect(linked.agents.activity(['a1'])).rejects.toMatchObject({ code: 'NO_ACTIVITY' })
     }
+    ask.mockResolvedValueOnce({ error: 'SERVICE_UNAVAILABLE' })
+    await expect(linked.agents.activity(['a1'])).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
     ask.mockRejectedValueOnce(new Error('offline'))
-    await expect(linked.agents.activity(['a1'])).resolves.toEqual({})
+    await expect(linked.agents.activity(['a1'])).rejects.toThrow('offline')
     // The one-line summaries: none without a link; with one, the core's strings under the agents asked about. An older core
     // answers `activity` without `summaries`, and that reads as none.
     await expect(UNASKED.summaries()).resolves.toEqual({})
@@ -145,8 +193,8 @@ describe('the core API a light service runs on in its own process', () => {
     await expect(withSummaries.agents.summaries(['a1'])).resolves.toEqual({})
     expect(api.account.signedIn()).toBe(false)
     expect(api.account.environment()).toBe('')
-    await expect(api.account.machines()).resolves.toEqual({ status: 503, body: { error: 'SERVICE_UNAVAILABLE' } })
-    // What the devices' process starts from before it asks the core for the list.
+    // What the devices' process starts from before it asks the core for the list, and all any other process has.
+    await expect(api.account.machines()).resolves.toEqual({ status: 503, body: {} })
     await expect(UNASKED.account.machines()).resolves.toEqual({ status: 503, body: {} })
     api.clients.sendLocal({ type: 'dial_focus', payload: {} })
     expect(api.clients.sendToWindow('w1', { type: 'dial_form', payload: {} })).toBe(false)
@@ -191,15 +239,17 @@ describe('the core API a light service runs on in its own process', () => {
     expect(listeners).toHaveLength(1)
   })
 
-  it('lists the account\'s machines the way it reads the backend, and no more than that read may ask', async () => {
-    const ask = vi.fn(async (_query: string, _payload: Record<string, unknown>): Promise<Record<string, unknown>> => ({ status: 200, body: { data: { machines: [{ machineId: 'm1', name: 'remote-1' }] } } }))
-    const api = processCoreApi('/data', 'superTabs', { ask })
-    expect(await api.account.machines()).toEqual({ status: 200, body: { data: { machines: [{ machineId: 'm1', name: 'remote-1' }] } } })
+  it('reads the backend through the core, and says a refusal as the core said it', async () => {
+    const ask = vi.fn(async (_query: string, _payload: Record<string, unknown>): Promise<Record<string, unknown>> => ({ status: 200, body: { data: { tabs: [] } } }))
+    const api = processCoreApi('/data', 'sharing', { ask })
+    expect(await api.account.backend('GET', '/api/harness-shares')).toEqual({ status: 200, body: { data: { tabs: [] } } })
     expect(ask).toHaveBeenCalledOnce()
-    expect(ask).toHaveBeenCalledWith('backend', { method: 'GET', path: '/api/machines' })
-    // A service the core does not answer for (it is not an experiment) gets the core's refusal, not a list.
+    expect(ask).toHaveBeenCalledWith('backend', { method: 'GET', path: '/api/harness-shares' })
+    // A route its service has not declared, and a service the core does not answer for (it is not an experiment).
+    ask.mockResolvedValueOnce({ error: 'ROUTE_NOT_DECLARED' })
+    expect(await api.account.backend('GET', '/api/machines')).toEqual({ status: 502, body: { error: 'ROUTE_NOT_DECLARED' } })
     ask.mockResolvedValueOnce({ error: 'NOT_AN_EXPERIMENT' })
-    expect(await processCoreApi('/data', 'store', { ask }).account.machines()).toEqual({ status: 502, body: { error: 'NOT_AN_EXPERIMENT' } })
+    expect(await processCoreApi('/data', 'store', { ask }).account.backend('GET', '/api/harness-shares')).toEqual({ status: 502, body: { error: 'NOT_AN_EXPERIMENT' } })
   })
 
   it('gives the cloud agents their doors only with a core to ask, and never waits on or throws from them', async () => {
@@ -321,16 +371,4 @@ describe('the core API a light service runs on in its own process', () => {
     expect(isSession(agent('a1'))).toBe(true)
     expect(isSession({ sessionId: 's' })).toBe(false)
   })
-})
-
-it('asks for native stop evidence and treats an absent or failed link as unknown', async () => {
-  const ask = vi.fn(async (): Promise<Record<string, unknown>> => ({ stopped: true }))
-  const api = processCoreApi('/data', 'superTabs', { ask })
-  expect(await api.agents.stopped!('a')).toBe(true)
-  expect(ask).toHaveBeenLastCalledWith('stopped', { agentId: 'a' })
-  ask.mockResolvedValueOnce({ stopped: false })
-  expect(await api.agents.stopped!('a')).toBe(false)
-  ask.mockRejectedValueOnce(new Error('offline'))
-  expect(await api.agents.stopped!('a')).toBe(false)
-  expect(await processCoreApi('/data', 'superTabs').agents.stopped!('a')).toBe(false)
 })

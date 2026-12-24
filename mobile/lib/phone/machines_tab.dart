@@ -10,6 +10,7 @@ import 'package:harness_mobile/shared/theme/app_theme.dart';
 import 'package:harness_mobile/shared/widgets/empty_state.dart';
 import 'package:harness_mobile/state/app_state.dart';
 
+import 'add_device/add_device_page.dart';
 import 'welcome/connect_computer.dart';
 import 'welcome/set_up_computer.dart' show ComputerSteps;
 import 'welcome/your_computer.dart';
@@ -189,7 +190,7 @@ class _Body extends StatelessWidget {
         icon: LucideIcons.laptopMinimal300,
         title: 'No computers yet',
         message:
-            'Set up Harness on your computer, signed in to this account, and it '
+            'Set up Tim on your computer, signed in to this account, and it '
             'appears here.',
         action: FilledButton(
           key: const ValueKey('machines-set-up'),
@@ -316,7 +317,10 @@ class _Body extends StatelessWidget {
             ? 'nothing running'
             : '$count harness${count == 1 ? '' : 'es'}',
       ),
-      PhoneMachineStatus.connecting => (tty.faint, 'one moment…'),
+      PhoneMachineStatus.connecting => (
+        tty.faint,
+        state.awaitingKey ? 'setting up its secure link…' : 'one moment…',
+      ),
       PhoneMachineStatus.needsPassword => (
         tty.yellow,
         'tap to unlock: scan its code',
@@ -334,7 +338,7 @@ class _Body extends StatelessWidget {
       (word, color) = ('trying…', tty.faint);
     } else if (notifier.isNewMachine(machineId) &&
         status == PhoneMachineStatus.ready) {
-      // Just set up from this phone (Set up a device): which one it is, among the rest. Not green:
+      // Just set up from this phone (Set up Intern 3): which one it is, among the rest. Not green:
       // beside the green Start it read as a second button. Gone once Start is pressed: its spinner
       // says enough.
       (word, color) = (
@@ -535,6 +539,23 @@ class _ConnectBarState extends State<_ConnectBar> {
                     label: 'Add computer',
                     onPressed: widget.onSetUp,
                   ),
+                  // A Harness with no screen, or one locked as it starts: Settings' Set up Intern 3,
+                  // here too, where the computers are.
+                  const SizedBox(height: 4),
+                  Center(
+                    child: TtyTextButton(
+                      key: const ValueKey('machines-set-up-device'),
+                      label: 'Set up Intern 3',
+                      onPressed: () => Navigator.of(context).push(
+                        phoneRoute(
+                          (_) => AddDevicePage(
+                            notifier: widget.notifier,
+                            overComputers: true,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                   // A desktop from before shows its Add Phone QR code rather than an address: the
                   // camera pairs with it. "QR code", not "Add Phone code" — a desktop menu's name
                   // read as a noun stack under a button named for the other side.
@@ -669,6 +690,16 @@ class _RefreshButtonState extends State<_RefreshButton>
   }
 }
 
+/// The harness Start opens among a computer's [agents]: OpenCode first, else any but a plain terminal, else none (and
+/// Start makes an OpenCode). Never a terminal: Harness OS's own screen starts one as it signs in, and Start opened that
+/// shell instead of the OpenCode it says it starts (MSI, 2026-11-26).
+Agent? startOpens(List<Agent> agents) {
+  bool opencode(Agent agent) =>
+      '${agent.name} ${agent.title ?? ''}'.toLowerCase().contains('opencode');
+  return agents.where(opencode).firstOrNull ??
+      agents.where((agent) => agent.engine != 'terminal').firstOrNull;
+}
+
 /// Start, on a computer just set up from this phone: its harness — OpenCode first — or, with none
 /// there yet, a new OpenCode in a fresh project of its own, opened as soon as it is up.
 class _StartButton extends StatefulWidget {
@@ -689,12 +720,8 @@ class _StartButtonState extends State<_StartButton> {
 
   AppNotifier get _app => widget.notifier;
 
-  Agent? _harness() {
-    final agents = _app.machineStates[widget.machineId]?.agents ?? const [];
-    bool opencode(Agent agent) =>
-        '${agent.name} ${agent.title ?? ''}'.toLowerCase().contains('opencode');
-    return agents.where(opencode).firstOrNull ?? agents.firstOrNull;
-  }
+  Agent? _harness() =>
+      startOpens(_app.machineStates[widget.machineId]?.agents ?? const []);
 
   Future<void> _start() async {
     final messenger = ScaffoldMessenger.maybeOf(context);
@@ -738,20 +765,16 @@ class _StartButtonState extends State<_StartButton> {
       }
     } else {
       _app.setMachineStarting(widget.machineId, false);
-      // There already, in a tab (the screen's own) or in none: one of none gets its "code" tab.
+      // There already, in a tab or in none: one of none gets its "code" tab. One in a tab opens as
+      // any harness does, and the pick follows it by Home's rule (`AppNotifier.noteDeskTab`) — on
+      // All it stays All.
       final ref = (machineId: widget.machineId, agentId: harness.id);
-      final tab = _app.deskTabs
-          .where(
-            (t) => t.panes.any(
-              (p) => p.machineId == ref.machineId && p.agentId == ref.agentId,
-            ),
-          )
-          .firstOrNull;
-      if (tab != null) {
-        _app.selectDeskTab(tab.id);
-      } else {
-        _app.createDeskTabFor(ref, name: 'code');
-      }
+      final inTab = _app.deskTabs.any(
+        (t) => t.panes.any(
+          (p) => p.machineId == ref.machineId && p.agentId == ref.agentId,
+        ),
+      );
+      if (!inTab) _app.createDeskTabFor(ref, name: 'code');
     }
     _app.sawMachine(widget.machineId);
     if (mounted) openAgent(context, _app, widget.machineId, harness.id);

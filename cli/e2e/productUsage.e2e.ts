@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { afterEach, expect, it, onTestFailed } from 'vitest'
 import { LocalClient } from './harness/client.js'
 import { IsolatedDaemon, until } from './harness/daemon.js'
+import { acrossDays } from './harness/dialUsageDays.js'
 import { FakeBackend } from './harness/fakeBackend.js'
 
 let daemon: IsolatedDaemon | undefined, backend: FakeBackend | undefined, client: LocalClient | undefined
@@ -22,7 +23,7 @@ it('reports only local counters from a real turn, and the account switch stops t
   await d.start()
   await until('sharing preference read', () => backend!.seen.includes('GET /api/product-usage/settings') || null, 45000)
   const settings = `http://127.0.0.1:${d.port}/api/product-usage/settings`
-  expect((await (await fetch(settings)).json())).toMatchObject({ data: { enabled: true } })
+  expect((await (await fetch(settings, { headers: d.localHeaders() })).json())).toMatchObject({ data: { enabled: true } })
   client = await LocalClient.connect(d, { machineId: machine.machineId })
   const cwd = join(d.projectsDir, 'PRIVATE_PROJECT_CANARY'); mkdirSync(cwd, { recursive: true })
   const creationId = 'private-creation-canary'
@@ -51,12 +52,19 @@ it('reports only local counters from a real turn, and the account switch stops t
   expect(missing.error).toBe('AGENT_NOT_FOUND')
   // The same Desktop-format fixture must pass both the local proxy and the backend route tests.
   const appReport = { ...JSON.parse(readFileSync(new URL('../../tests/fixtures/desktop-product-usage-report.json', import.meta.url), 'utf8')), day: new Date().toISOString().slice(0, 10) }
-  const forwarded = await fetch(`http://127.0.0.1:${d.port}/api/product-usage/report`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-adapter-local': '1' }, body: JSON.stringify(appReport) })
+  const forwarded = await fetch(`http://127.0.0.1:${d.port}/api/product-usage/report`, { method: 'POST', headers: d.localHeaders({ 'content-type': 'application/json', 'x-adapter-local': '1' }), body: JSON.stringify(appReport) })
   expect(forwarded.status).toBe(200)
   expect(backend.productUsage.reports).toContainEqual(appReport)
   await turn()
   await until('a reduced completed turn report', () => backend!.productUsage!.reports.some(r => ((r.counters as Record<string, number>).turns_ended ?? 0) > 0) || null, 75000)
-  const sum = (metric: string) => backend!.productUsage!.reports.reduce((n, r) => n + ((r.counters as Record<string, number>)[metric] ?? 0), 0)
+  const byDay: Record<string, Record<string, number>> = {}
+  for (const r of backend.productUsage.reports) for (const [metric, value] of Object.entries(r.counters as Record<string, number>)) {
+    const day = byDay[r.day as string] ??= {}
+    day[metric] = (day[metric] ?? 0) + value
+  }
+  // Set once a day (gateway/productUsage.ts add, gateway/productHealth.ts work): a run across midnight has each twice.
+  const counts = acrossDays(byDay, new Set(['measurement_v2_installation_days', 'health_cli_interactive_work_days']))
+  const sum = (metric: string) => counts[metric] ?? 0
   expect(sum('search_requests')).toBe(1)
   expect(sum('search_first_installations')).toBe(1)
   expect(sum('measurement_v2_installation_days')).toBe(1)
@@ -71,11 +79,12 @@ it('reports only local counters from a real turn, and the account switch stops t
   expect(sum('request_app_resume_reason_saved_state_missing')).toBe(1)
   const wire = JSON.stringify(backend.productUsage.reports)
   for (const privateValue of ['PRIVATE_', creationId, machine.machineId, machine.computerId, machine.token, agentId, cwd, 'userMessage', 'payload']) expect(wire).not.toContain(privateValue)
-  expect((await fetch(settings, { method: 'POST', headers: { 'content-type': 'application/json', 'x-adapter-local': '1' }, body: '{"enabled":false}' })).status).toBe(200)
-  const reportsBefore = backend.productUsage.reports.length
+  // Counted before the choice: the collector reads it as soon as it is made, which may be before this request answers.
   const checksBefore = backend.seen.filter(x => x === 'GET /api/product-usage/settings').length
+  expect((await fetch(settings, { method: 'POST', headers: d.localHeaders({ 'content-type': 'application/json', 'x-adapter-local': '1' }), body: '{"enabled":false}' })).status).toBe(200)
+  const reportsBefore = backend.productUsage.reports.length
   await turn()
-  await until('collector observes the off choice', () => backend!.seen.filter(x => x === 'GET /api/product-usage/settings').length > checksBefore || null, 75000)
+  await until('collector observes the off choice', () => backend!.seen.filter(x => x === 'GET /api/product-usage/settings').length > checksBefore || null, 15000)
   expect(backend.productUsage.reports).toHaveLength(reportsBefore)
   expect(d.coresStarted()).toBe(1)
 }, 240000)

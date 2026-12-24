@@ -1,4 +1,5 @@
 """Candidate identity, artifact promotion and bounded discovery contracts."""
+import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -15,6 +16,10 @@ from unittest.mock import patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location('desktop_publication_fixture',
+                                              ROOT / 'scripts/desktop_publication_fixture.py')
+fixture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
 spec = importlib.util.spec_from_file_location('candidate', ROOT / 'scripts/desktop-release-candidate.py')
 candidate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(candidate)
@@ -26,18 +31,37 @@ TREE = 'b' * 40
 PREFIX = 'harness/desktop-candidates/123-1-' + 'c' * 32
 VERSION = '1.2.55'
 NOW = datetime.now(timezone.utc)
+LINUX = ('tim-linux-x64', 'tim-linux-arm64')
+
+
+def setUpModule():
+    # One throwaway key for the module: make_receipt runs in most tests, and signing is two OpenSSL calls.
+    global SIGNER, SIGNATURES
+    folder = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(folder.cleanup)
+    SIGNER = fixture.FixtureSigner(folder.name)
+    SIGNATURES = {key: SIGNER.sign(key.encode(), fixture.desktop_comment(candidate.FILES[key], VERSION)) for key in LINUX}
 
 
 def tree_entry(path, number, kind='tree'):
-    return dict(path=path, sha=str(number) * 40, type=kind, mode='040000' if kind == 'tree' else '100644')
+    # number's digits, repeated into the 40-character object id.
+    return dict(path=path, sha=(str(number) * 40)[:40], type=kind, mode='040000' if kind == 'tree' else '100644')
 
 
 TREES = {
     TREE: dict(sha=TREE, truncated=False, tree=[tree_entry('desktop', 1), tree_entry('scripts', 2),
-        tree_entry('.github', 3), tree_entry('mobile', 4)]),
+        tree_entry('.github', 3), tree_entry('mobile', 4), tree_entry('installer', 9), tree_entry('pty', 'd'),
+        tree_entry('term', 'e'), tree_entry('tui', 'f'), tree_entry('device-app', 10), tree_entry('cli', 15)]),
+    '15' * 20: dict(sha='15' * 20, truncated=False, tree=[tree_entry('scripts', 16)]),
+    '16' * 20: dict(sha='16' * 20, truncated=False, tree=[tree_entry('lib', 17)]),
+    '17' * 20: dict(sha='17' * 20, truncated=False, tree=[tree_entry('gcs.sh', 18, 'blob')]),
+    'f' * 40: dict(sha='f' * 40, truncated=False, tree=[tree_entry('vendor', 0), tree_entry('src', 'c')]),
     '3' * 40: dict(sha='3' * 40, truncated=False, tree=[tree_entry('actions', 5), tree_entry('workflows', 6)]),
     '6' * 40: dict(sha='6' * 40, truncated=False, tree=[tree_entry('release-desktop.yml', 7, 'blob')]),
     '4' * 40: dict(sha='4' * 40, truncated=False, tree=[tree_entry('pubspec.lock', 8, 'blob')]),
+    '10' * 20: dict(sha='10' * 20, truncated=False, tree=[tree_entry('scripts', 11), tree_entry('src-tauri', 12)]),
+    '11' * 20: dict(sha='11' * 20, truncated=False, tree=[tree_entry('release-setup.sh', 13, 'blob')]),
+    '12' * 20: dict(sha='12' * 20, truncated=False, tree=[tree_entry('tauri.conf.json', 14, 'blob')]),
 }
 INPUTS = candidate.build_inputs(TREE, lambda sha: TREES[sha])
 
@@ -48,6 +72,8 @@ def make_receipt():
         payload = key.encode()
         entries[key] = dict(version=VERSION, size=len(payload), sha256=hashlib.sha256(payload).hexdigest(),
                             generation=str(index), url=f'https://storage.googleapis.com/{BUCKET}/{PREFIX}/{filename}?generation={index}')
+        if key in SIGNATURES:
+            entries[key]['signature'] = SIGNATURES[key]
     return dict(schema=2, status='passed', version=VERSION, bucket=BUCKET, prefix=PREFIX, repository=REPOSITORY,
                 run_id=123, run_attempt=1, source_sha=SHA, source_tree=TREE, build_inputs=copy.deepcopy(INPUTS),
                 created_at=(NOW - timedelta(seconds=10)).isoformat(), artifacts=entries)
@@ -73,7 +99,9 @@ def make_jobs():
     return [dict(name=name, id=index, run_id=123, run_attempt=1, head_sha=SHA, status='completed', conclusion='success',
                  steps=[dict(conclusion='success')]) for index, name in enumerate(
                      ['version', 'preflight', 'build-macos', 'build-linux (ubuntu-22.04, x64)',
-                      'build-linux (ubuntu-22.04-arm, arm64)', 'candidate', 'cleanup'])]
+                      'build-linux (ubuntu-22.04-arm, arm64)', 'sign-linux', 'upload-linux',
+                      'build-windows (windows-latest, x64)',
+                      'build-windows (windows-11-arm, arm64)', 'upload-windows', 'candidate', 'cleanup'])]
 
 
 class FakeGithub:
@@ -134,7 +162,7 @@ class CandidateIdentityTests(unittest.TestCase):
         release_tree = 'd' * 40
         client.trees[release_tree] = copy.deepcopy(client.trees[TREE])
         client.trees[release_tree]['sha'] = release_tree
-        client.trees[release_tree]['tree'].append(tree_entry('cli', 9))
+        client.trees[release_tree]['tree'].append(tree_entry('website', 9))
         release_inputs = candidate.build_inputs(release_tree, lambda sha: client.trees[sha])
         receipt = candidate.find_candidate(client, VERSION, release_inputs, BUCKET, 456)
         self.assertEqual(receipt['source_tree'], TREE)
@@ -148,20 +176,22 @@ class CandidateIdentityTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.read(**{field: value})
 
-    def test_receipt_requires_all_six_verified_objects_with_exact_paths(self):
+    def test_receipt_requires_every_verified_object_with_exact_paths(self):
         mutations = [
             lambda r: r.update(status='failed'), lambda r: r.update(schema=1),
             lambda r: r.update(run_attempt=2), lambda r: r.update(source_sha='e' * 40),
             lambda r: r.pop('build_inputs'), lambda r: r['build_inputs'].pop('desktop'),
             lambda r: r['build_inputs']['desktop'].update(sha='e' * 40),
             lambda r: r.update(prefix=PREFIX.replace('/123-', '/124-')),
-            lambda r: r['artifacts'].pop('desktop-linux-arm64'),
-            lambda r: r['artifacts'].update(extra=r['artifacts']['desktop-macos']),
-            lambda r: r['artifacts']['desktop-macos'].update(size=True),
-            lambda r: r['artifacts']['desktop-macos'].update(sha256='bad'),
-            lambda r: r['artifacts']['desktop-macos'].update(generation='0'),
-            lambda r: r['artifacts']['desktop-macos'].update(url='https://example.com/other.zip'),
-            lambda r: r['artifacts']['desktop-macos'].update(url=r['artifacts']['desktop-macos']['url'].split('?')[0]),
+            lambda r: r['artifacts'].pop('tim-linux-arm64'),
+            lambda r: r['artifacts'].update(extra=r['artifacts']['tim-macos']),
+            # An old key, as a candidate for the bridge release held: the frozen keys never move again.
+            lambda r: r['artifacts'].update({'desktop-macos': dict(r['artifacts']['tim-macos'])}),
+            lambda r: r['artifacts']['tim-macos'].update(size=True),
+            lambda r: r['artifacts']['tim-macos'].update(sha256='bad'),
+            lambda r: r['artifacts']['tim-macos'].update(generation='0'),
+            lambda r: r['artifacts']['tim-macos'].update(url='https://example.com/other.zip'),
+            lambda r: r['artifacts']['tim-macos'].update(url=r['artifacts']['tim-macos']['url'].split('?')[0]),
             lambda r: r.update(created_at=(NOW + timedelta(seconds=1)).isoformat()),
             lambda r: r.update(created_at=(NOW - timedelta(days=8)).isoformat()),
         ]
@@ -170,6 +200,21 @@ class CandidateIdentityTests(unittest.TestCase):
                 receipt = make_receipt()
                 change(receipt)
                 self.read(receipt)
+
+    def test_files_are_tims_nine_packages_alone(self):
+        self.assertEqual(candidate.FILES, {
+            'tim-macos': 'Tim-macos.zip', 'tim-macos-dmg': 'Tim-macos.dmg', 'tim-macos-arm64': 'Tim-macos-arm64.zip',
+            'tim-macos-arm64-dmg': 'Tim-macos-arm64.dmg', 'tim-linux-x64': 'Tim-linux-x64.AppImage',
+            'tim-linux-arm64': 'Tim-linux-arm64.AppImage', 'tim-windows-x64': 'Tim-windows-x64.zip',
+            'tim-windows-arm64': 'Tim-windows-arm64.zip', 'tim-windows-installer': 'Tim-install.exe',
+        })
+        self.assertEqual({key: name for key, name in candidate.FILES.items() if key in candidate.verification.SIGNED},
+                         candidate.verification.SIGNED)
+
+    def test_the_bridge_flag_is_gone(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+            candidate.main(['reuse', '--version', VERSION, '--bucket', BUCKET, '--bridge'])
+        self.assertEqual(raised.exception.code, 2)
 
     def test_incomplete_or_forged_input_tree_response_cannot_reuse(self):
         for change in ['truncated', 'missing-root', 'wrong-sha', 'duplicate', 'symlink', 'bad-child-sha']:
@@ -188,7 +233,8 @@ class CandidateIdentityTests(unittest.TestCase):
         client = FakeGithub()
         candidate.find_candidate(client, VERSION, INPUTS, BUCKET, 456)
         paths = [path for path in client.calls if path.startswith('git/trees/')]
-        self.assertEqual(len(paths), 4)
+        # The root, then each folder on a build input's path once: cli/scripts/lib holds the macOS upload's gcs.sh.
+        self.assertEqual(len(paths), 11)
         self.assertEqual(len(paths), len(set(paths)))
         self.assertTrue(all('?' not in path for path in paths))
 
@@ -219,6 +265,34 @@ class CandidateIdentityTests(unittest.TestCase):
                 if change == 'failed-step': client.jobs[2]['steps'][0]['conclusion'] = 'failure'
                 if change == 'wrong-source': client.jobs[2]['head_sha'] = 'f' * 40
                 candidate.find_candidate(client, VERSION, INPUTS, BUCKET, 456)
+
+    # A candidate prepared while signing was off would otherwise publish unsigned Windows files once it is on.
+    def test_unsigned_windows_candidate_cannot_reuse_once_signing_is_required(self):
+        jobs = make_jobs()
+        candidate.check_jobs(make_run(), jobs)
+        for skipped in [False, True]:
+            with self.subTest(skipped=skipped):
+                signed = jobs + [dict(jobs[0], name='sign-windows', conclusion='skipped' if skipped else 'success')]
+                if skipped:
+                    with self.assertRaises(ValueError):
+                        candidate.check_jobs(make_run(), signed, windows_signing=True)
+                else:
+                    candidate.check_jobs(make_run(), signed, windows_signing=True)
+        with self.assertRaises(ValueError):
+            candidate.check_jobs(make_run(), jobs, windows_signing=True)
+
+    # sign-linux signs the AppImages and upload-linux publishes them: a candidate without either has no signed Linux build.
+    def test_unsigned_linux_candidate_cannot_reuse(self):
+        jobs = make_jobs()
+        candidate.check_jobs(make_run(), jobs)
+        for name in ['sign-linux', 'upload-linux']:
+            for change in ['missing', 'skipped']:
+                with self.subTest(job=name, change=change), self.assertRaises(ValueError):
+                    if change == 'missing':
+                        changed = [job for job in jobs if job['name'] != name]
+                    else:
+                        changed = [dict(job, conclusion='skipped') if job['name'] == name else job for job in jobs]
+                    candidate.check_jobs(make_run(), changed)
 
     def test_wait_follows_one_live_run_without_starting_another(self):
         client = FakeGithub()
@@ -331,6 +405,12 @@ class BuildInputTests(unittest.TestCase):
             'mobile/pubspec.lock': 'shared cache identity', '.gitattributes': '*.png binary\n',
             '.gitignore': 'build/\n', 'cli/main.ts': 'CLI', 'devices/firmware.c': 'firmware',
             'docs/guide.md': 'documentation',
+            'installer/src/main.rs': 'Windows installer', 'pty/src/bin/desktop-launcher.rs': 'Windows launcher',
+            'term/src/lib.rs': 'launcher dependency', 'tui/vendor/vte/src/lib.rs': 'patched dependency',
+            'tui/src/main.rs': 'terminal interface',
+            'device-app/scripts/release-setup.sh': 'pinned Linux signer',
+            'device-app/src-tauri/tauri.conf.json': 'pinned update key',
+            'cli/scripts/lib/gcs.sh': "the macOS upload's hash",
         }
         for path, content in self.files.items():
             file = self.root / path
@@ -354,7 +434,7 @@ class BuildInputTests(unittest.TestCase):
                                       lambda sha: candidate.local_tree(sha, cwd=self.root))
 
     def test_unrelated_components_change_the_tree_without_invalidating_inputs(self):
-        for path in ['cli/main.ts', 'devices/firmware.c', 'docs/guide.md']:
+        for path in ['cli/main.ts', 'devices/firmware.c', 'docs/guide.md', 'tui/src/main.rs']:
             (self.root / path).write_text('unrelated new behavior')
         self.commit()
         self.assertNotEqual(self.git('rev-parse', 'HEAD^{tree}'), self.original_tree)
@@ -362,7 +442,7 @@ class BuildInputTests(unittest.TestCase):
 
     def test_every_source_dependency_toolchain_and_packaging_scope_invalidates(self):
         for path in self.files:
-            if path.startswith(('cli/', 'devices/', 'docs/')):
+            if path.startswith(('cli/main.ts', 'devices/', 'docs/', 'tui/src/')):
                 continue
             with self.subTest(path=path):
                 before = self.inputs()
@@ -392,14 +472,35 @@ class BuildInputTests(unittest.TestCase):
         self.assertEqual(self.inputs(), self.original)
         self.assertEqual(self.git('status', '--porcelain'), '')
 
+    # GitHub names a matrix job "<job> (<every matrix value, in order>)" unless the job sets `name:`. A restated
+    # name that GitHub never gives makes check_jobs refuse every candidate, so this reads the names from the workflow.
+    def test_required_matrix_jobs_are_named_as_github_names_them(self):
+        workflow = (ROOT / '.github/workflows/release-desktop.yml').read_text()
+        names = ['version', 'preflight', 'build-macos', 'sign-linux', 'upload-linux', 'upload-windows', 'candidate', 'cleanup']
+        for job in ['build-linux', 'build-windows']:
+            body = re.search(rf'^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)', workflow, re.M | re.S)[1]
+            template = re.search(r'^    name: (.+)$', body, re.M)
+            for row in re.findall(r'^\s+- \{ (.+) \}$', body, re.M):
+                matrix = dict(pair.split(': ', 1) for pair in row.split(', '))
+                if template:
+                    names.append(re.sub(r'\$\{\{ matrix\.(\w+) \}\}', lambda m: matrix[m[1]], template[1]))
+                else:
+                    names.append(f'{job} ({", ".join(matrix.values())})')
+        self.assertEqual(sum(name.startswith('build-windows (') for name in names), 2)
+        jobs = [dict(name=name, run_id=123, run_attempt=1, head_sha=SHA, status='completed', conclusion='success', steps=[])
+                for name in names]
+        candidate.check_jobs(make_run(), jobs)
+
     def test_native_checkout_inputs_are_all_covered_by_the_reuse_contract(self):
-        for filename, jobs in [('release-desktop.yml', ['build-macos', 'build-linux']),
+        for filename, jobs in [('release-desktop.yml', ['build-macos', 'build-linux', 'build-windows', 'sign-linux',
+                                                        'upload-linux']),
                                ('desktop-internal-build.yml', ['build-macos'])]:
             workflow = (ROOT / '.github/workflows' / filename).read_text()
             for job in jobs:
                 with self.subTest(workflow=filename, job=job):
-                    body = re.search(rf'^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)', workflow, re.M | re.S)[1]
-                    checkout = re.search(r'^          sparse-checkout: \|\n((?:            .+\n)+)', body, re.M)
+                    body = re.search(rf'^  {job}:\n(.*?)(?=^  [\w-]+:|\Z)', workflow, re.M | re.S)
+                    self.assertIsNotNone(body, f'{filename} has no {job} job')
+                    checkout = re.search(r'^          sparse-checkout: \|\n((?:            .+\n)+)', body[1], re.M)
                     self.assertIsNotNone(checkout, 'native checkout must declare its complete inputs')
                     for pattern in checkout[1].splitlines():
                         path = pattern.strip().strip('/')
@@ -412,25 +513,42 @@ class BuildInputTests(unittest.TestCase):
 class CandidatePromotionTests(unittest.TestCase):
     def test_copies_pinned_bytes_and_preserves_canonical_manifest_contract(self):
         receipt = make_receipt()
-        objects = {candidate.source_uri(receipt, key): key.encode() for key in candidate.FILES}
+        objects = {candidate.source_uri(receipt, key): key.encode() for key in receipt['artifacts']}
         # A different current object cannot change which generation is copied.
         objects.update({uri.split('#')[0]: b'changed after verification' for uri in list(objects)})
         calls = []
         def gcloud(*args):
+            if args[:3] == ('storage', 'objects', 'describe'):
+                if args[3] not in objects:
+                    raise RuntimeError(f'ERROR: (gcloud.storage.objects.describe) {args[3]} not found: 404.')
+                return json.dumps(dict(generation='1', size=len(objects[args[3]])))
             self.assertEqual(args[:2], ('storage', 'cp'))
             source, destination = args[2:4]
             self.assertIn('--if-generation-match=0', args)
             if destination in objects:
-                raise RuntimeError('412: destination exists')
+                raise RuntimeError('HTTPError 412: At least one of the pre-conditions you specified did not hold.')
             objects[destination] = objects[source] if source.startswith('gs://') else Path(source).read_bytes()
             calls.append(args)
             return ''
-        with patch.object(candidate.publisher, 'gcloud', side_effect=gcloud):
+        def read_sha256(uri):
+            self.assertTrue(uri.endswith('#1'), uri)
+            return hashlib.sha256(objects[uri[:-2]]).hexdigest()
+        with patch.object(candidate, 'gcloud', side_effect=gcloud), \
+                patch.object(candidate.put, 'read_sha256', side_effect=read_sha256):
             candidate.promote(receipt, f'harness/desktop/{VERSION}', 'harness/desktop/.ci/456-1')
-            before = copy.deepcopy(objects)
-            with self.assertRaisesRegex(RuntimeError, 'destination exists'):
+            before, copied = copy.deepcopy(objects), len(calls)
+            # A rerun finds every file and part already there with the same bytes: it copies nothing and succeeds.
+            candidate.promote(receipt, f'harness/desktop/{VERSION}', 'harness/desktop/.ci/456-1')
+            self.assertEqual((before, copied), (objects, len(calls)))
+            # Different bytes at a release path fail loudly and stay.
+            zip_path = f'gs://{BUCKET}/harness/desktop/{VERSION}/{candidate.FILES["tim-macos"]}'
+            objects[zip_path] = b'other bytes'
+            with self.assertRaisesRegex(RuntimeError, f'{re.escape(zip_path)} already holds different bytes'):
                 candidate.promote(receipt, f'harness/desktop/{VERSION}', 'harness/desktop/.ci/456-1')
-            self.assertEqual(before, objects)
+            self.assertEqual(objects[zip_path], b'other bytes')
+            objects[zip_path] = before[zip_path]
+        released = {name for name in objects if name.startswith(f'gs://{BUCKET}/harness/desktop/{VERSION}/')}
+        self.assertEqual(released, {f'gs://{BUCKET}/harness/desktop/{VERSION}/{filename}' for filename in candidate.FILES.values()})
         for key, filename in candidate.FILES.items():
             self.assertEqual(objects[f'gs://{BUCKET}/harness/desktop/{VERSION}/{filename}'], key.encode())
         with tempfile.TemporaryDirectory() as folder:
@@ -438,11 +556,28 @@ class CandidatePromotionTests(unittest.TestCase):
                 (Path(folder) / name).write_bytes(objects[f'gs://{BUCKET}/harness/desktop/.ci/456-1/{name}'])
             entries = candidate.publisher.read_parts(Path(folder), VERSION)
         self.assertTrue(all(entry['url'].startswith(f'https://cdn.autonomous.ai/harness/desktop/{VERSION}/') for entry in entries.values()))
+        self.assertEqual({key: entries[key].get('signature') for key in LINUX}, SIGNATURES)
         self.assertFalse(any('metadata.json' in call[3] for call in calls))
+
+    def test_promotion_refuses_a_receipt_holding_an_old_key_before_any_write(self):
+        receipt = make_receipt()
+        receipt['artifacts']['desktop-macos'] = dict(receipt['artifacts']['tim-macos'])
+        with patch.object(candidate, 'gcloud') as gcloud:
+            with self.assertRaisesRegex(ValueError, 'does not contain exactly 9 artifacts'):
+                candidate.promote(receipt, f'harness/desktop/{VERSION}', 'harness/desktop/.ci/456-1')
+            gcloud.assert_not_called()
+
+    def test_promotion_refuses_a_receipt_whose_linux_entry_has_no_signature_before_any_write(self):
+        receipt = make_receipt()
+        del receipt['artifacts']['tim-linux-arm64']['signature']
+        with patch.object(candidate, 'gcloud') as gcloud:
+            with self.assertRaisesRegex(ValueError, r'tim-linux-arm64: signature refused \(missing\)'):
+                candidate.promote(receipt, f'harness/desktop/{VERSION}', 'harness/desktop/.ci/456-1')
+            gcloud.assert_not_called()
 
     def test_destinations_and_source_generations_are_checked_before_writes(self):
         receipt = make_receipt()
-        with patch.object(candidate.publisher, 'gcloud') as gcloud:
+        with patch.object(candidate, 'gcloud') as gcloud:
             for destination in ['harness/desktop/1.2.54', 'harness/desktop', '../anything', PREFIX]:
                 with self.subTest(destination=destination), self.assertRaises(ValueError):
                     candidate.promote(receipt, destination, 'harness/desktop/.ci/456-1')
@@ -470,22 +605,46 @@ class CandidatePromotionTests(unittest.TestCase):
             for name, keys in candidate.publisher.PARTS.items():
                 part = {key: dict(receipt['artifacts'][key], url='https://example.com/unverified') for key in keys}
                 (path / name).write_text(json.dumps(part))
-            with patch.object(candidate.publisher, 'gcloud') as gcloud:
+            with patch.object(candidate, 'gcloud') as gcloud:
                 with self.assertRaisesRegex(ValueError, 'owned object'):
                     candidate.seal(VERSION, BUCKET, PREFIX, path, identity)
                 gcloud.assert_not_called()
                 (path / 'linux-arm64.json').unlink()
-                with self.assertRaisesRegex(ValueError, 'four platform manifests'):
+                with self.assertRaisesRegex(ValueError, 'expected 6 platform manifests'):
                     candidate.seal(VERSION, BUCKET, PREFIX, path, identity)
+
+    def test_sealing_checks_linux_signatures_with_the_key_it_is_given(self):
+        receipt = make_receipt()
+        identity = {key: receipt[key] for key in ['repository', 'run_id', 'run_attempt', 'source_sha', 'source_tree', 'build_inputs']}
+        def key_of(uri):
+            return next(key for key, filename in candidate.FILES.items() if uri.split('?')[0].endswith('/' + filename))
+        def describe(uri):
+            return dict(generation='7', size=receipt['artifacts'][key_of(uri)]['size'])
+        def download(entry, timeout):
+            # Only the network is replaced: these are the bytes the receipt's sums and signatures were made over.
+            data = key_of(entry['url']).encode()
+            return len(data), hashlib.sha256(data), hashlib.blake2b(data)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            for name, keys in candidate.publisher.PARTS.items():
+                part = {key: dict(receipt['artifacts'][key], url=f'https://storage.googleapis.com/{BUCKET}/{PREFIX}/{candidate.FILES[key]}')
+                        for key in keys}
+                (path / name).write_text(json.dumps(part))
+            with patch.object(candidate, 'gcloud'), patch.object(candidate, 'describe', side_effect=describe), \
+                    patch.object(candidate.verification, 'download', side_effect=download), contextlib.redirect_stdout(io.StringIO()):
+                sealed = candidate.seal(VERSION, BUCKET, PREFIX, path, identity, public_key=SIGNER.public_key)
+                with self.assertRaisesRegex(ValueError, 'failed verification'):
+                    candidate.seal(VERSION, BUCKET, PREFIX, path, identity)
+        self.assertEqual({key: sealed['artifacts'][key]['signature'] for key in LINUX}, SIGNATURES)
 
     def test_cleanup_never_selects_production_recent_unknown_or_unpinned_objects(self):
         def object_at(prefix, name, days=8, generation='17'):
             return dict(name=f'{prefix}/{name}', generation=generation, creation_time=(NOW - timedelta(days=days)).isoformat())
-        filename = candidate.FILES['desktop-macos']
+        filename = candidate.FILES['tim-macos']
         old = object_at(PREFIX, filename)
         self.assertEqual(candidate.expired_objects([old], NOW), [f'{PREFIX}/{filename}#17'])
         self.assertEqual(candidate.expired_objects([object_at('harness/desktop/1.2.54', filename)], NOW), [])
-        self.assertEqual(candidate.expired_objects([old, object_at(PREFIX, candidate.FILES['desktop-linux-x64'], days=1)], NOW), [])
+        self.assertEqual(candidate.expired_objects([old, object_at(PREFIX, candidate.FILES['tim-linux-x64'], days=1)], NOW), [])
         self.assertEqual(candidate.expired_objects([old, object_at(PREFIX, 'unrecognized.txt')], NOW), [])
         self.assertEqual(candidate.expired_objects([object_at(PREFIX, filename, generation='')], NOW), [])
         for prefix in ['harness/desktop', '', PREFIX + '/../1.2.54', PREFIX + '/nested']:

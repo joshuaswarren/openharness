@@ -25,7 +25,7 @@ export function dailyProductPeople(rows: Row[], days: number, now: Date) {
     definitions: {
       population: 'People whose account shares product usage, staff excluded. A lower bound for all users.',
       active: 'Any signed-in client reached Harness that UTC day; an app left open across midnight counts on both days.',
-      working: 'At least one agent turn started that day. Prefer working retention: it is not inflated by open apps.',
+      working: 'At least one agent turn their own session started that day. Prefer working retention: it is not inflated by open apps.',
       returns: 'Dn: in the cohort on day C and back on C+n (same surface for a surface cohort). null until C+n has ended.',
     },
     daily: dayList.filter(day => get(day, 'people_active') !== null).map(day => ({

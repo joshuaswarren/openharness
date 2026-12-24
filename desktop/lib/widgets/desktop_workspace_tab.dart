@@ -1,4 +1,3 @@
-import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
@@ -9,7 +8,9 @@ import 'package:flutter/services.dart';
 import '../shared/theme/app_icons.dart';
 import '../shared/theme/app_theme.dart' as grid;
 import '../shared/widgets/app_menu.dart';
+import '../state/workspace_chrome.dart';
 import 'box_chrome.dart';
+import 'browser_menu_guard.dart';
 import 'desktop_chrome.dart';
 
 /// The Flutter counterpart of the AppKit tab: a centered name/status group
@@ -27,7 +28,8 @@ import 'desktop_chrome.dart';
 /// Right-click (or the context-menu key, or the "Tab options" accessibility
 /// action) opens the menu the native tab has: Invite People…, Show Agent
 /// Messages, Stop Sharing Tab, Move Here, Leave Tab — each row only where its
-/// callback is given.
+/// callback is given. A host whose [WorkspaceChrome.menuOnEveryTab] is on (the
+/// web) gives every tab that menu, with Rename Tab… first and Close Tab last.
 class DesktopWorkspaceTab extends StatefulWidget {
   const DesktopWorkspaceTab({
     super.key,
@@ -49,8 +51,6 @@ class DesktopWorkspaceTab extends StatefulWidget {
     this.onStopSharing,
     this.onMoveHere,
     this.onLeave,
-    this.onPauseNewWork,
-    this.newWorkPaused = false,
   });
 
   final String id, label;
@@ -58,8 +58,6 @@ class DesktopWorkspaceTab extends StatefulWidget {
   final ValueListenable<bool> showShortcuts;
   final VoidCallback? onSelect, onClose;
   final VoidCallback? onRename;
-  final VoidCallback? onPauseNewWork;
-  final bool newWorkPaused;
   final String? shortcutHint, tooltip, activityLabel;
 
   /// The status cell: an [ActivityMark].
@@ -199,8 +197,19 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
   bool _hovered = false, _focused = false;
   final _menu = MenuController();
 
+  /// The host's [WorkspaceChrome.menuOnEveryTab]: Desktop leaves it off, so
+  /// only a tab with sharing rows has a menu there.
+  bool _everyTab = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _everyTab = WorkspaceChrome.of(context).menuOnEveryTab;
+    _syncBrowserMenu();
+  }
+
   bool get _hasMenu =>
-      widget.onPauseNewWork != null ||
+      (_everyTab && (widget.onRename != null || widget.onClose != null)) ||
       widget.onInvitePeople != null ||
       widget.onShowAgentMessages != null ||
       widget.onStopSharing != null ||
@@ -211,17 +220,12 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
   /// right-click. It is off only while the pointer is over a tab that has a
   /// menu, so a right-click anywhere else (a terminal, a text field) keeps the
   /// browser's Copy and Paste.
-  bool _browserMenuOff = false;
-
   void _syncBrowserMenu() {
-    final off = kIsWeb && _hovered && _hasMenu && mounted;
-    if (off == _browserMenuOff) return;
-    _browserMenuOff = off;
-    unawaited(
-      off
-          ? BrowserContextMenu.disableContextMenu()
-          : BrowserContextMenu.enableContextMenu(),
-    );
+    if (_hovered && _hasMenu && mounted) {
+      BrowserMenuGuard.hold(this);
+    } else {
+      BrowserMenuGuard.release(this);
+    }
   }
 
   @override
@@ -232,10 +236,7 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
 
   @override
   void dispose() {
-    if (_browserMenuOff) {
-      _browserMenuOff = false;
-      unawaited(BrowserContextMenu.enableContextMenu());
-    }
+    BrowserMenuGuard.release(this);
     super.dispose();
   }
 
@@ -255,15 +256,8 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
           },
         );
     return [
-      if (widget.onPauseNewWork != null) ...[
-        if (widget.onRename != null)
-          row('rename', 'Rename Tab…', widget.onRename),
-        row(
-          'pause',
-          widget.newWorkPaused ? 'Resume new work' : 'Pause new work',
-          widget.onPauseNewWork,
-        ),
-      ],
+      if (widget.onRename != null && _everyTab)
+        row('rename', 'Rename Tab…', widget.onRename),
       if (widget.onInvitePeople != null)
         row('invite', 'Invite People…', widget.onInvitePeople),
       if (widget.onShowAgentMessages != null)
@@ -273,6 +267,8 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
       if (widget.onMoveHere != null)
         row('move', 'Move Here', widget.onMoveHere),
       if (widget.onLeave != null) row('leave', 'Leave Tab', widget.onLeave),
+      if (_everyTab && widget.onClose != null)
+        row('close', 'Close Tab', widget.onClose),
     ];
   }
 
@@ -461,6 +457,7 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
                                         textAlign: TextAlign.center,
                                         maxLines: 1,
                                         overflow: TextOverflow.ellipsis,
+                                        strutStyle: grid.AppType.controlStrut(),
                                         style: DesktopChrome.control(
                                           color: ink,
                                         ),
@@ -592,7 +589,13 @@ class _DesktopWorkspaceTabState extends State<DesktopWorkspaceTab> {
     );
     // Always the anchor, menu or not: a tab whose share arrives keeps its
     // subtree (and keyboard focus); [_openMenu] opens nothing without rows.
-    return MenuAnchor(controller: _menu, menuChildren: _menuRows(), child: tab);
+    return AppDropdown(
+      controller: _menu,
+      consumeOutsideTap: false,
+      alignmentOffset: Offset.zero,
+      children: _menuRows(),
+      child: tab,
+    );
   }
 }
 

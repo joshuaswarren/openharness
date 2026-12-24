@@ -8,15 +8,18 @@
  * `osascript … with administrator privileges` (the system's own password or Touch ID sheet), on Linux
  * through `pkexec`, else `sudo` in the terminal. It is idempotent: running it again replaces each piece.
  */
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir, userInfo } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 
 import { env } from '../config/env.js'
-import { HOOK_SCRIPT } from '../engines/kit/notifyHooks.js'
-import { GUEST_HELPER_PATH, runGuestCommand, type GuestRunner } from './guestAccounts.js'
+import { HOOK_SCRIPT, missingHookScript } from '../engines/kit/notifyHooks.js'
+import { GUEST_HELPER_PATH } from './guestAccounts.js'
+import { runGuestCommand, type GuestRunner } from './guestRunner.js'
 import { guestHelperScript, guestSudoersTemplate, helperScriptVersion } from './guestHelperAssets.js'
 import { managedNodePath } from './nodeRuntime.js'
+import { removeQuietly } from './removePath.js'
+import type { RunAdmin } from './windows/elevated.js'
 
 export const GUEST_SUDOERS_PATH = '/etc/sudoers.d/harness-guests'
 export const GUEST_NODE_DIR = '/usr/local/lib/harness/node'
@@ -123,10 +126,22 @@ export interface GuestHelperInstallOptions {
   hookScript?: string | null
   /** Whether `pkexec` and a desktop session are there (Linux). */
   graphical?: boolean
+  /** A test's stand-in for the Windows UAC runner. */
+  admin?: RunAdmin
+  /** Windows: the owner's profile, `%USERPROFILE%`. */
+  ownerHome?: string
+  /** Windows: a test's stand-in for reading the installed version file, to check an install Windows did not confirm. */
+  read?: (path: string) => string | null
 }
 
 export async function installGuestHelper(options: GuestHelperInstallOptions = {}): Promise<GuestHelperInstallResult> {
   const platform = options.platform ?? process.platform
+  // Windows's script builders are loaded only there: every other platform, and
+  // every service sharing the edge host's process, must not carry them (src/leanEntry.spec.ts).
+  if (platform === 'win32') {
+    const { installWindowsGuestHelper } = await import('./windows/guestHelperInstallWin.js')
+    return installWindowsGuestHelper(options)
+  }
   if (platform !== 'darwin' && platform !== 'linux') {
     return { ok: false, code: 'UNSUPPORTED', message: 'Sharing this computer needs macOS or Linux.' }
   }
@@ -139,7 +154,7 @@ export async function installGuestHelper(options: GuestHelperInstallOptions = {}
     return { ok: false, code: 'FAILED', message: (error as Error).message }
   }
   const nodeRuntimeDir = options.nodeRuntimeDir === undefined ? managedNodeRuntimeDir() : options.nodeRuntimeDir
-  const hookScript = options.hookScript === undefined ? (existsSync(HOOK_SCRIPT) ? HOOK_SCRIPT : null) : options.hookScript
+  const hookScript = options.hookScript === undefined ? (missingHookScript() ? null : HOOK_SCRIPT) : options.hookScript
 
   // Private to this account until root copies it (mkdtemp is 0700): nobody else can swap a file in between.
   const stageDir = mkdtempSync(join(tmpdir(), 'harness-guest-'))
@@ -169,12 +184,14 @@ export async function installGuestHelper(options: GuestHelperInstallOptions = {}
       }
     }
     if (result.code !== 0) {
-      const said = result.stderr.trim().split('\n').pop()?.replace(/^.*harness: /, '') ?? ''
+      // osascript's `do shell script` ends the script's stderr lines with CR, not LF: split on both, or a reason after an
+      // earlier line is never found, and the CR left in it makes a terminal print the line over itself.
+      const said = result.stderr.trim().split(/[\r\n]+/).pop()?.replace(/^.*harness: /, '') ?? ''
       return { ok: false, code: 'FAILED', message: said || 'Sharing could not be set up on this computer.' }
     }
     return { ok: true }
   } finally {
-    rmSync(stageDir, { recursive: true, force: true })
+    removeQuietly(stageDir)
   }
 }
 
@@ -188,6 +205,7 @@ export interface GuestHelperStatus { state: GuestHelperState; version: number | 
 
 export interface GuestHelperStatusDeps {
   runner?: GuestRunner
+  platform?: NodeJS.Platform
   helperPath?: string
   /** The installed helper's text, or null when there is none (no sudo needed: it is 0755). */
   read?: (path: string) => string | null
@@ -202,6 +220,11 @@ export async function guestHelperStatus(deps: GuestHelperStatusDeps = {}): Promi
       return null
     }
   })
+  const platform = deps.platform ?? process.platform
+  if (platform === 'win32') {
+    const { windowsGuestHelperStatus } = await import('./windows/guestHelperInstallWin.js')
+    return windowsGuestHelperStatus(deps, read)
+  }
   const text = read(helperPath)
   if (text === null) return { state: 'missing', version: null }
   const version = helperScriptVersion(text)

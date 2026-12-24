@@ -2,8 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { MISSING_HELPER, REPLACED_PROGRAM, TRANSCRIPT_REPLACED } from '../engines/kit/identityScan.js'
+import { OPENCLAW_STATES } from '../engines/openclaw/contract.js'
+import { OTHER_ENGINE_STATES } from '../engines/otherEngines.js'
 import { Ledger, ledgerPath } from './ledger.js'
-import { asSaid, callerOf, clip, forAgent, lastTurn, matching, outsideCaller, rowsOf, stateOf, STOPPED_WITHIN_MS, type Frame, type Row } from './model.js'
+import { asSaid, callerOf, clip, forAgent, lastTurn, listedStateOf, matching, namedStateOf, outsideCaller, rowsOf, shownName, stateOf, STOPPED_WITHIN_MS, type Frame, type Row } from './model.js'
 
 describe('forAgent', () => {
   const row = (name: string, over: Partial<Row> = {}): Row => ({ name, id: name, agent: 'Codex', machine: 'm', state: 'idle', folder: null, branch: null,
@@ -43,6 +46,56 @@ describe('a harness as the agent verbs show it', () => {
     expect(stateOf(frame('a', { activity: null }))).toBe('unknown')
   })
 
+  it('knows a held named state by the list, and any other sentence as recovering', () => {
+    for (const sentence of [MISSING_HELPER, REPLACED_PROGRAM, TRANSCRIPT_REPLACED, OPENCLAW_STATES.noGateway, "OpenClaw's local run stopped: boom"]) {
+      expect(namedStateOf(frame('a', { namedState: sentence }))).toEqual({ sentence, held: true })
+    }
+    // A sentence this client does not know, as from a newer daemon, is never one only the person can fix.
+    for (const sentence of [OTHER_ENGINE_STATES.lost, 'A state from a newer Harness.']) {
+      expect(namedStateOf(frame('a', { namedState: sentence }))).toEqual({ sentence, held: false })
+    }
+    expect(namedStateOf(frame('a', { namedState: '' }))).toBeNull()
+    expect(namedStateOf(frame('a', { namedState: 42 as unknown as string }))).toBeNull()
+    expect(namedStateOf(frame('a'))).toBeNull()
+    expect(namedStateOf(frame('a', { namedState: MISSING_HELPER, status: 'stopped' }))).toBeNull()
+    expect(namedStateOf(frame('a', { namedState: MISSING_HELPER, status: 'offline' }))).toBeNull()
+    expect(namedStateOf(frame('a', { namedState: MISSING_HELPER, location: 'cloud', cloud: { state: 'working' } }))).toBeNull()
+  })
+
+  it('lists a held harness as held, with the ones needing the person', () => {
+    const held = frame('held', { namedState: MISSING_HELPER, activity: { state: 'working' }, updatedAt: '2026-10-11T09:00:00Z' })
+    const rows = rowsOf([frame('calm'), held, frame('mending', { namedState: OTHER_ENGINE_STATES.lost })],
+      { machineId: 'm', machine: 'mac', caller: null, ledger: ledger(), now: NOW, all: false })
+    expect(rows.map((r) => [r.name, r.state])).toEqual([['held', 'held'], ['calm', 'idle'], ['mending', 'idle']])
+    const many = [...Array.from({ length: 20 }, (_, i) => ({ ...rows[1], name: `idle${i}` })), rows[0]]
+    expect(forAgent(many).shown[0].name).toBe('held')
+  })
+
+  it('lists a starting harness with the working ones, before the idle', () => {
+    const rows = rowsOf([frame('calm'), frame('new', { starting: true, updatedAt: '2026-10-11T09:00:00Z' })],
+      { machineId: 'm', machine: 'mac', caller: null, ledger: ledger(), now: NOW, all: false })
+    expect(rows.map((r) => [r.name, r.state])).toEqual([['new', 'starting'], ['calm', 'idle']])
+    const many = [...Array.from({ length: 20 }, (_, i) => ({ ...rows[1], name: `idle${i}` })), rows[0]]
+    expect(forAgent(many).shown[0].name).toBe('new')
+  })
+
+  it('lists a failed launch, then a hold, then a start, over what it shows; a stopped or cloud harness by its own state', () => {
+    const failed = { state: 'failed', error: 'FIRST_TASK_NOT_TAKEN', detail: 'OpenClaw did not take the first task. Close it and start it again.' } as const
+    // A failed launch leaves its row inactive: the frame says offline.
+    expect(listedStateOf(frame('a', { status: 'offline', launch: failed }))).toBe('failed')
+    expect(listedStateOf(frame('a', { launch: failed, namedState: OPENCLAW_STATES.noGateway, starting: true }))).toBe('failed')
+    expect(listedStateOf(frame('a', { namedState: OPENCLAW_STATES.noGateway, starting: true }))).toBe('held')
+    expect(listedStateOf(frame('a', { starting: true }))).toBe('starting')
+    expect(listedStateOf(frame('a', { status: 'stopped', launch: failed, starting: true }))).toBe('stopped')
+    expect(listedStateOf(frame('a', { location: 'cloud', cloud: { state: 'working' }, launch: failed, starting: true }))).toBe('working')
+    // Not confirmed is not failed, and a recovering sentence holds nothing.
+    expect(listedStateOf(frame('a', { launch: { state: 'failed', error: 'RESUME_UNCONFIRMED' } }))).toBe('idle')
+    expect(listedStateOf(frame('a', { namedState: OTHER_ENGINE_STATES.lost, starting: false, activity: { state: 'working' } }))).toBe('working')
+    const rows = rowsOf([frame('new', { starting: true }), frame('lost', { status: 'offline', launch: failed })],
+      { machineId: 'm', machine: 'mac', caller: null, ledger: ledger(), now: NOW, all: false })
+    expect(rows.map((r) => [r.name, r.state])).toEqual([['new', 'starting'], ['lost', 'failed']])
+  })
+
   it('knows the caller by its pane in any state, and a terminal is not one', () => {
     const frames = [frame('lead', { tmuxPane: '%4' }), frame('sh', { tmuxPane: '%5', engine: 'terminal' }), frame('old', { tmuxPane: '%6', status: 'stopped' }),
       frame('away', { tmuxPane: '%8', status: 'offline' }), frame('older', { tmuxPane: '%6', status: 'stopped', updatedAt: '2026-10-01T00:00:00Z' }),
@@ -50,6 +103,10 @@ describe('a harness as the agent verbs show it', () => {
       frame('ghost', { tmuxPane: '%5', status: 'stopped' })]
     expect(callerOf(frames, '%4', 'm')).toEqual({ machineId: 'm', agentId: 'lead', name: 'lead', engine: 'claude' })
     expect(callerOf(frames, '%5', 'm')).toBeNull()
+    // Windows: HARNESS_PANE names the host and the pane, and tmuxPane holds only the pane, whose number restarts in every host.
+    const windows = [frame('win', { tmuxPane: '%3', terminal: { runtimes: [{ backend: 'ptyhost', instance: 'p2', paneId: '%3' }] } })]
+    expect(callerOf(windows, 'p2:%3', 'm')).toMatchObject({ agentId: 'win' })
+    expect(callerOf(windows, 'p9:%3', 'm')).toBeNull()
     // Stopped or offline, an agent is still that agent, never the person.
     expect(callerOf(frames, '%6', 'm')?.agentId).toBe('old')
     expect(callerOf(frames, '%8', 'm')?.agentId).toBe('away')
@@ -99,6 +156,18 @@ describe('a harness as the agent verbs show it', () => {
     expect(all.map((r) => r.name)).toContain('recent')
     expect(all.map((r) => r.name)).not.toContain('ancient')
     expect(all.find((r) => r.name === 'kid')).toMatchObject({ startedBy: 'lead', yours: false })
+  })
+
+  it('keeps a cloud maker\'s status beside the row, and leaves every other harness as it was', () => {
+    const asleep = frame('asleep', { engine: 'devin-cloud', location: 'cloud', status: 'stopped', activity: { state: 'idle' },
+      cloud: { state: 'stopped', activity: 'Devin went to sleep after inactivity.', providerStatus: { status: 'suspended', detail: 'inactivity' } },
+      updatedAt: new Date(NOW - 1_000).toISOString() })
+    const fo = frame('fo', { engine: 'fo', location: 'cloud', cloud: { state: 'idle', activity: 'Calling Hair Lab' } })
+    const rows = rowsOf([frame('lead'), asleep, fo], { machineId: 'm', machine: 'mac', caller: null, ledger: ledger(), now: NOW, all: true })
+    expect(rows.find((r) => r.name === 'asleep')).toMatchObject({ state: 'stopped', cloud: { state: 'stopped', activity: 'Devin went to sleep after inactivity.', providerStatus: { status: 'suspended', detail: 'inactivity' } } })
+    expect(rows.find((r) => r.name === 'fo')!.cloud).toEqual({ state: 'idle', activity: 'Calling Hair Lab' })
+    expect(rows.find((r) => r.name === 'lead')).not.toHaveProperty('cloud')
+    expect(rowsOf([asleep], { machineId: 'm', machine: 'mac', caller: null, ledger: ledger(), now: NOW, all: false })).toEqual([])
   })
 
   it('names every agent as the app does, never by its id', () => {
@@ -158,5 +227,16 @@ describe('a harness as the agent verbs show it', () => {
   it('clips long text with an ellipsis', () => {
     expect(clip('abcdef', 4)).toBe('abc…')
     expect(clip('abc', 4)).toBe('abc')
+    expect(clip('ab\u{1F600}cd', 4)).toBe('ab…')
+  })
+
+  it('a name of white space and hidden marks alone is said by its id\'s start (#6008)', () => {
+    expect(shownName(' \u200B\u202E ', 'abcdef1234')).toBe('abcdef12')
+    expect(shownName('  sp\u202Eare  ', 'abcdef1234')).toBe('spare')
+  })
+
+  it('never cuts an emoji in half: the half left goes with the cut (#6008)', () => {
+    expect(clip('ab😀cd', 4)).toBe('ab…')
+    expect(clip('ab😀cd', 5)).toBe('ab😀…')
   })
 })

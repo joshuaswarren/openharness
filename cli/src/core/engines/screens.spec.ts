@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { screenFor } from '../../engines/screens.js'
+import { CLAUDE_ACCOUNT_PROMPT } from '../../lib/__fixtures__/takeoverScreens.js'
 import type { RegisteredSession } from '../../lib/registry.js'
 import { createScreens } from './screens.js'
 
@@ -17,7 +18,7 @@ describe('core screen evidence', () => {
   it('reads a bound worker without retaining or reusing its screen', async () => {
     const t = setup()
     expect(await t.screen.read(t.row, capture)).toEqual(t.answer)
-    expect(await t.screen.question(t.row, capture)).toBeNull()
+    expect(await t.screen.question(t.row, capture)).toEqual({ question: null, dialog: null })
     expect(t.remote).toHaveBeenCalledTimes(2)
     expect(t.inline).not.toHaveBeenCalled()
     t.handles.mockReturnValue(false)
@@ -31,6 +32,42 @@ describe('core screen evidence', () => {
     expect(await t.screen.read(t.row, capture)).toEqual(t.answer)
     t.inline.mockReturnValueOnce(Promise.resolve(undefined) as never)
     expect(await t.screen.read(t.row, capture)).toBeNull()
+  })
+  // The question watcher reads the dialog with the question, in one read (#5479).
+  it('gives the question watcher the question and the dialog the person waits on', async () => {
+    const t = setup()
+    const account = screenFor('claude').inspect(CLAUDE_ACCOUNT_PROMPT)
+    t.remote.mockResolvedValueOnce(account)
+    expect(await t.screen.question(t.row, CLAUDE_ACCOUNT_PROMPT)).toEqual({ question: null, dialog: 'account' })
+  })
+  // A question queued while the turn goes on comes to the watcher in the same read, generic to any engine (#5520).
+  it('gives the question watcher a queued question the reading holds, and nothing when it holds none', async () => {
+    const t = setup()
+    const queued = { line: null, message: false, view: null, submitted: ['Ship it today?'], sent: [] }
+    t.remote.mockResolvedValueOnce({ ...t.answer, queued })
+    expect(await t.screen.question(t.row, capture)).toEqual({ question: null, dialog: null, queued })
+    const plain = await t.screen.question(t.row, capture)
+    expect(plain).toEqual({ question: null, dialog: null })
+    expect('queued' in plain).toBe(false)
+  })
+  // A command on a screen is one source: the engine's own record of what waits is the other (#6072).
+  it('asks which commands wait only for a command not known whole, and has the reader read again with them', async () => {
+    const t = setup(), waiting = vi.fn(async (): Promise<string[] | null> => ['git status'])
+    const permission = (whole: boolean) => ({ ...t.answer, question: { kind: 'question', permission: true, question: 'git status', command: 'git status', whole, rows: [], multi: false, typeRow: null } })
+    const inline = vi.fn((_engine: unknown, _capture: string | null, waits?: readonly string[] | null) => permission(!!waits)) as never
+    const screen = createScreens({ resolve: () => t.row, transport: { read: t.remote }, inline, handles: () => false, waiting })
+    expect((await screen.question(t.row, capture)).question).toMatchObject({ whole: true })
+    expect(waiting).toHaveBeenCalledExactlyOnceWith(t.row)
+    expect(vi.mocked(inline as () => void).mock.calls).toEqual([['claude', capture], ['claude', capture, ['git status']]])
+    for (const nothing of [async () => null, async () => { throw new Error('away') }]) {
+      waiting.mockImplementationOnce(nothing)
+      expect((await screen.question(t.row, capture)).question).toMatchObject({ whole: false })
+    }
+    waiting.mockClear()
+    vi.mocked(inline as () => unknown).mockReturnValueOnce(permission(true)).mockReturnValueOnce(t.answer)
+    await screen.question(t.row, capture)
+    await screen.question(t.row, capture)
+    expect(waiting).not.toHaveBeenCalled()
   })
   it('refuses missing, oversized or foreign captures before consulting an adapter', async () => {
     const t = setup()

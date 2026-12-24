@@ -9,11 +9,11 @@ hn                                                                 # or: harness
 ```
 
 The installed CLI keeps hn up to date automatically: it checks at daemon startup and on the
-same schedule as CLI updates, including when only hn has a new release. Reopen hn to use the
-new version; running clients and panes keep working. `harness update` also checks hn when
-the CLI is already current. `ADAPTER_UPDATE_DISABLE=true` disables automatic updates for both;
-local CLI builds and `HARNESS_TUI_BIN` overrides stay untouched. The first hn launch downloads
-it if missing; `harness tui --install` explicitly reinstalls the latest published build.
+same schedule as CLI updates. Reopen hn to use the new version; running clients and panes keep
+working. `harness update` also checks hn when the CLI is already current.
+`ADAPTER_UPDATE_DISABLE=true` disables automatic updates for both; local CLI builds and
+`HARNESS_TUI_BIN` overrides stay untouched. The first hn launch downloads it if missing;
+`harness tui --install` explicitly reinstalls the latest published build.
 
 If `hn --version` stays old after an update, run `harness update` to check the launcher too.
 Old manual or development installs can bypass automatic updates. `harness tui --install` or
@@ -307,7 +307,7 @@ sends a plain Enter).
 | `C-b z` `C-b space` `C-b M-1…7` `C-b { }` `C-b C-o` | zoom, next layout, a layout, swap, rotate |
 | `C-b C-←↑→↓` `C-b M-←↑→↓` | resize (repeatable, like tmux's `-r`) |
 | `C-b n` `C-b p` `C-b l` `C-b 0…9` `C-b w` `C-b ,` | windows |
-| `C-b x` / `C-b &` | Stop Harness / Close Tab. Owned harnesses are saved and stopped; idle ones stop directly, while working, unknown or draft sessions ask first with Cancel selected. A failed save keeps the pane. Plain terminals ask before closing; shared or already-stopped harnesses only close their view. |
+| `C-b x` / `C-b &` | Close pane / Close Tab, as in Desktop. Owned harnesses are saved and stopped; idle ones stop directly, while working, unknown or draft ones ask first with Cancel selected. A failed stop keeps the pane and says why, with Keep open selected; Close pane then closes only the view (the harness may still be running). Plain terminals ask before closing; shared, already-stopped or unlisted harnesses, and ones without a terminal, only close their view. |
 | `C-b [` `C-b ]` | copy mode (tmux's, vi or emacs keys as `mode-keys` says), paste |
 | `C-b <` `C-b >` | the window and pane menus |
 | `C-b /` | what a key does |
@@ -454,7 +454,11 @@ pane counts as done and unread (`✓`) until you go to that pane.
   (`'waiting`, `'failed`, `'done`, `'working`, `'idle`). From the list, without opening it: `M-m`
   marks it read (`M-M` every row shown), `M-s` sends it a message, `M-r` restarts it, `M-1…9` /
   `M-a` answer it; Enter adds marked rows as panes, while `C-t` opens a window each. The list stays
-  ranked while it is open. The preview adds its final message whole, what it was last asked, its plan (its to-do list,
+  ranked while it is open. The list reads newest first, each machine with its folders under it.
+  A harness untouched for over 7 days, with nothing going on and not on screen, folds away behind
+  the `▸ N older` on its folder's heading (Enter or a click shows or hides them; a search always
+  finds them). The keys line shows the main
+  keys; `?` lists them all. The preview adds its final message whole, what it was last asked, its plan (its to-do list,
   `✓` done, `▸` doing), the sub-agents it has running, and what it has used (`1.2M tokens · +340
   −52 · 1 PR`).
 - **A session per project**: in `C-b s` then `#` (the projects, each with its counts), `C-t` makes
@@ -689,9 +693,8 @@ cargo test
 `harness tui` finds a dev build in `tui/target/` on its own. hn contains code translated from tmux and
 fzf and links the crates in `Cargo.lock`; their notices are in `THIRD_PARTY_NOTICES.md`, which the binary
 carries (`hn --licenses`). After changing dependencies, run `python3 scripts/notices.py` (`cargo test`
-fails until you do). Releases are built by
-`.github/workflows/release-tui.yml` — static binaries for macOS (arm64, x64) and Linux (x64,
-arm64, musl) with a checksummed manifest that `harness tui --install` verifies.
+fails until you do). hn is no longer released; `harness tui --install` verifies and installs the
+last published build.
 
 ## Layout of the code
 

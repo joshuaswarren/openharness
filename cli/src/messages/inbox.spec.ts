@@ -1,15 +1,20 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { messagesCommand, writeMessagesHook } from '../engines/kit/messagesHook.js'
+import { STUCK_EXIT } from '../lib/windows/__fixtures__/stuckExit.js'
 import { PaneInbox } from './inbox.js'
+
+// Spy-able, for a removal that fails.
+vi.mock('node:fs', async (original) => ({ ...await original<object>() }))
 
 let root: string
 let inbox: PaneInbox
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'inbox-')); inbox = new PaneInbox(join(root, 'agent-messages')) })
-afterEach(() => rmSync(root, { recursive: true, force: true }))
+afterEach(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }) })
 
 const paneDir = (n: string) => join(root, 'agent-messages', 'inbox', n)
 
@@ -25,8 +30,46 @@ describe('a pane inbox', () => {
     expect(inbox.waiting('x', 'm0000001-aaaa')).toBe(false)
   })
 
+  it('keys a pane by its backend: tmux\'s in the folder the hook reads, a pty host\'s in one of its own', () => {
+    const tmux = 'tmux\u0000%3', pty = 'ptyhost\u0000p1\u0000%3'
+    // The legacy bare `%3`, as state written before other backends names it, is the same tmux pane.
+    expect(inbox.paneDir(tmux)).toBe(paneDir('3'))
+    expect(inbox.paneDir('%3')).toBe(paneDir('3'))
+    expect(inbox.paneDir(pty)).toBe(paneDir('ptyhost.p1.3'))
+    for (const bad of ['ptyhost\u0000%3', 'ptyhost\u0000P1\u0000%3', 'tmux\u00003', 'herdr\u0000%3']) expect(inbox.paneDir(bad)).toBeNull()
+    inbox.put(tmux, 'k', { session: '', text: 'tmux' })
+    inbox.put(pty, 'k', { session: '', text: 'pty' })
+    expect(inbox.waiting(tmux, 'k')).toBe(true)
+    expect(inbox.waiting(pty, 'k')).toBe(true)
+    expect(JSON.parse(readFileSync(join(paneDir('ptyhost.p1.3'), 'k.json'), 'utf8')).text).toBe('pty')
+    expect(inbox.claimName(tmux, 'k')).toBe('3-k')
+    expect(inbox.claimName('%3', 'k')).toBe('3-k')
+    expect(inbox.claimName(pty, 'k')).toBe('ptyhost.p1.3-k')
+    expect(inbox.claimName('x', 'k')).toBeNull()
+    expect(inbox.claimName(tmux, '../k')).toBeNull()
+    expect(inbox.entries().map((e) => [e.pane, e.key]).sort()).toEqual([[pty, 'k'], [tmux, 'k']].sort())
+    expect(inbox.reclaim(pty, 'k')).toBe(true)
+    expect(inbox.reclaim('%3', 'k')).toBe(true)
+    expect(inbox.reclaimed().sort()).toEqual([[pty, 'k'], [tmux, 'k']].sort())
+    inbox.restore(pty, 'k')
+    expect(inbox.waiting(pty, 'k')).toBe(true)
+    expect(inbox.waiting(tmux, 'k')).toBe(false)
+  })
+
+  it('keys a versioned pty host\'s pane by its instance: p2-0.4.21-dev.win1:%7 and p2-h0123456789ab:%7', () => {
+    const dev = 'ptyhost\u0000p2-0.4.21-dev.win1\u0000%7', hashed = 'ptyhost\u0000p2-h0123456789ab\u0000%7', legacy = 'ptyhost\u0000p2\u0000%7'
+    expect(inbox.paneDir(dev)).toBe(paneDir('ptyhost.p2-0.4.21-dev.win1.7'))
+    expect(inbox.paneDir(hashed)).toBe(paneDir('ptyhost.p2-h0123456789ab.7'))
+    for (const bad of ['ptyhost\u0000p2-\u0000%7', 'ptyhost\u0000p2-a/b\u0000%7', 'ptyhost\u0000p2-0.4.21\u00007']) expect(inbox.paneDir(bad), bad).toBeNull()
+    // A delivery key has a `-` in it, as a versioned instance does: the folder still reads back as its pane.
+    for (const pane of [dev, hashed, legacy]) inbox.put(pane, 'm0000001-aaaa', { session: '', text: pane })
+    expect(inbox.entries().map((e) => [e.pane, e.key]).sort()).toEqual([dev, hashed, legacy].map((pane) => [pane, 'm0000001-aaaa']).sort())
+    for (const pane of [dev, hashed, legacy]) expect(inbox.reclaim(pane, 'm0000001-aaaa')).toBe(true)
+    expect(inbox.reclaimed().sort()).toEqual([dev, hashed, legacy].map((pane) => [pane, 'm0000001-aaaa']).sort())
+  })
+
   it('refuses what is not a pane or a key', () => {
-    expect(() => inbox.put('x', 'k', { session: '', text: 't' })).toThrow(/not a tmux pane/)
+    expect(() => inbox.put('x', 'k', { session: '', text: 't' })).toThrow(/not a terminal pane/)
     expect(() => inbox.put('%1', '../escape', { session: '', text: 't' })).toThrow(/invalid inbox key/)
     expect(inbox.reclaim('x', 'k')).toBe(false)
     expect(inbox.claimed('x', 'k')).toBe(false)
@@ -40,7 +83,7 @@ describe('a pane inbox', () => {
     expect(inbox.reclaim('%3', 'k1')).toBe(true)
     expect(existsSync(paneDir('3'))).toBe(false)
     expect(inbox.reclaim('%3', 'k1')).toBe(false)
-    expect(inbox.reclaimed()).toEqual([['%3', 'k1']])
+    expect(inbox.reclaimed()).toEqual([['tmux\u0000%3', 'k1']])
     inbox.restore('%3', 'k1')
     expect(inbox.waiting('%3', 'k1')).toBe(true)
     expect(inbox.reclaim('%3', 'k1')).toBe(true)
@@ -66,6 +109,20 @@ describe('a pane inbox', () => {
     mkdirSync(join(root, 'agent-messages', 'typing'), { recursive: true })
     writeFileSync(join(root, 'agent-messages', 'typing', 'stray.txt'), '')
     expect(inbox.reclaimed()).toEqual([])
+  })
+
+  it('throws the error that stopped a put, not the one of its temporary\'s removal, and the temporary left is no item', () => {
+    const denied = Object.assign(new Error('EACCES: fixture'), { code: 'EACCES' })
+    vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw denied })
+    // What Windows answers to the removal of a file another program still holds.
+    const busy = () => { throw Object.assign(new Error('EBUSY: fixture'), { code: 'EBUSY' }) }
+    vi.spyOn(fs, 'rmSync').mockImplementation(busy)
+    vi.spyOn(fs, 'unlinkSync').mockImplementation(busy)
+    expect(() => inbox.put('%5', 'a', { session: '', text: 'x' })).toThrow(denied)
+    vi.restoreAllMocks()
+    expect(readdirSync(join(root, 'agent-messages', 'typing'))).toEqual([`.5-a.${process.pid}.tmp`])
+    expect(inbox.reclaimed()).toEqual([])
+    expect(inbox.entries()).toEqual([])
   })
 
   it('puts again when the hook removed the emptied folder in between', () => {
@@ -149,4 +206,58 @@ describe('the messages hook, as an engine runs it', () => {
     writeMessagesHook(agentMessages())
     expect(readFileSync(file, 'utf8')).not.toBe('stale')
   })
+})
+
+describe('the messages hook ends by itself (#5784)', () => {
+  // Under STUCK_EXIT, process.exit never returns, as Node's can (nodejs/node#54918, #5775): a hook that calls it hangs.
+  const BOUND_MS = 20_000
+  const message = { hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: 'hello' } }
+  const hook = (input: string, opts: { stdinLeftOpen?: boolean, stdoutClosed?: boolean } = {}) => {
+    const dir = join(root, 'agent-messages')
+    writeMessagesHook(dir)
+    const child = spawn(process.execPath, ['--import', STUCK_EXIT, join(dir, 'hook.mjs'), '--root', dir], {
+      env: { PATH: process.env.PATH, TMUX_PANE: '%3' },
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk })
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk })
+    if (opts.stdoutClosed) child.stdout.destroy()
+    // The hook may let go of its input before all of it is written.
+    child.stdin.on('error', () => {})
+    child.stdin.write(input)
+    if (!opts.stdinLeftOpen) child.stdin.end()
+    return new Promise<{ status: number | null, stdout: string, stderr: string }>((resolve, reject) => {
+      const bound = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`hook.mjs did not end: ${stderr}`)) }, BOUND_MS)
+      child.on('close', (status) => { clearTimeout(bound); child.stdin.destroy(); resolve({ status, stdout, stderr }) })
+    })
+  }
+  const waiting = () => inbox.put('%3', 'm0000001-aaaa', { session: '', text: 'hello' })
+
+  it('gives what waits, whole, and ends with 0', async () => {
+    waiting()
+    const result = await hook(JSON.stringify({ session_id: 's1', hook_event_name: 'PostToolUse' }))
+    expect({ ...result, stdout: JSON.parse(result.stdout) }).toEqual({ status: 0, stdout: message, stderr: '' })
+  }, 30_000)
+
+  it('ends with 0 when nothing waits', async () => {
+    expect(await hook('{}')).toEqual({ status: 0, stdout: '', stderr: '' })
+  }, 30_000)
+
+  it('ends after its wait on input that never closes', async () => {
+    waiting()
+    const result = await hook('{"session_id":"s1"', { stdinLeftOpen: true })
+    expect({ ...result, stdout: JSON.parse(result.stdout) }).toEqual({ status: 0, stdout: message, stderr: '' })
+  }, 30_000)
+
+  it('ends past its cap on input that never closes', async () => {
+    waiting()
+    const result = await hook('x'.repeat(1024 * 1024 + 1), { stdinLeftOpen: true })
+    expect({ ...result, stdout: JSON.parse(result.stdout) }).toEqual({ status: 0, stdout: message, stderr: '' })
+  }, 30_000)
+
+  it('ends with 0, saying nothing, when the engine closed its output', async () => {
+    waiting()
+    expect(await hook('{}', { stdoutClosed: true })).toMatchObject({ status: 0, stderr: '' })
+  }, 30_000)
 })

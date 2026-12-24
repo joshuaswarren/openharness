@@ -17,14 +17,16 @@ import { isDeviceInputBoundary } from '../deviceInput.js'
 import type { SubmissionReader } from '../../lib/submissionReader.js'
 import type { WifiFeed } from '../wifi.js'
 import type { TurnRecaps } from './recaps.js'
+import type { QuietTitles } from '../agents/quietTitles.js'
+import type { ShortTurnGuard } from './shortTurnGuard.js'
 import { deviceErrorText } from '../cardText.js'
-import { preview, sid } from '../../lib/log.js'
+import { codeOrLength, errorKind, sid } from '../../lib/log.js'
 import type { CursorNormalizer } from '../../engines/cursor/normalizer.js'
 import type { QuestionWatcher } from '../../lib/questionController.js'
 import type { RegisteredSession } from '../../lib/registry.js'
 import type { SessionInputController } from '../../lib/sessionInput.js'
 import { promptLine } from '../../lib/activitySummary.js'
-import type { TurnActivity } from '../../lib/turnActivity.js'
+import { isProgressEvent, type TurnActivity } from '../../lib/turnActivity.js'
 
 type Events = ReturnType<CursorNormalizer['ingest']>
 type EmitOptions = { resumed?: boolean; replay?: boolean }
@@ -44,6 +46,9 @@ export interface FunnelDeps {
   agentIdFor: (sessionId: string) => string
   turnActivity: Pick<TurnActivity, 'observe' | 'snapshot'>
   isSubagentSession: (sessionId: string) => boolean
+  /** Whether the turn open in a session was started by a quiet delivery (core/turns/recaps.ts `quietTurnOpen`): a line
+   *  the daemon typed for the agent alone, as the agent browser's ready and stopped lines are. Absent, none is. */
+  quietTurnOpen?: (sessionId: string) => boolean
   clients: Pick<FunnelClients, 'send'>
   search: { touch(sessionId: string): void } | null | undefined
   turnStartedAt: Map<string, number>
@@ -56,12 +61,19 @@ export interface FunnelDeps {
   submission: Pick<SubmissionReader, 'policy'>
   device: () => Pick<WifiFeed, 'turnStarted' | 'turnEnded' | 'stream'> | undefined
   startHeartbeat: (sessionId: string) => void
-  questionWatcher: Pick<QuestionWatcher, 'start' | 'noteTurnStart' | 'stop'>
+  questionWatcher: Pick<QuestionWatcher, 'start' | 'noteTurnStart' | 'linger'>
   mirror: Pick<TurnRecaps, 'ingest'>
-  /** On-demand, bounded native prompt/answer observers. No consumer is awaited. */
-  nativeTurns?: { ingest(agentId: string, events: readonly Events[number][], replay: boolean): void }
   /** How a consumer outside the core is called ([outsideConsumers]). */
   outside?: OutsideConsumers
+  /** The agent's engine is working now: a live turn start or its progress, never a re-read (the mover's quiet clock,
+   *  lib/hostMove/quiet.ts). */
+  working?: (agentId: string) => void
+  /** Each live turn's start and end, never a re-read: the short-turn guard holds automatic input to an agent that
+   *  loops (shortTurnGuard.ts). */
+  shortTurns?: Pick<ShortTurnGuard, 'started' | 'ended'>
+  /** Each live turn's start, told before the input can say a quiet delivery started it: an agent's quiet stretch ends there, and a
+   *  title its engine gives after it may name it again (core/agents/quietTitles.ts). */
+  quietTitles?: Pick<QuietTitles, 'turnStarted'>
 }
 
 type OutsideConsumers = (consumer: string, call: () => void) => void
@@ -93,7 +105,7 @@ export function outsideConsumers(options: {
       const at = now()
       const last = said.get(consumer)
       if (last && at - last.at < 60_000) { last.quiet++; return }
-      log(`[${prefix}] ${consumer} failed · ${error instanceof Error ? error.message : String(error)}${last?.quiet ? ` · ${last.quiet} more since` : ''}`)
+      log(`[${prefix}] ${consumer} failed · ${errorKind(error)}${last?.quiet ? ` · ${last.quiet} more since` : ''}`)
       said.set(consumer, { at, quiet: 0 })
     }
   }
@@ -102,7 +114,8 @@ export function outsideConsumers(options: {
 /** The funnel itself, over what it feeds. */
 export function funnelFor({
   bySession, tokenUsage, agentIdFor, turnActivity, isSubagentSession, clients, search, turnStartedAt, prompts, input,
-  deviceInput, submission, device, startHeartbeat, questionWatcher, mirror, nativeTurns, outside = outsideConsumers(),
+  deviceInput, submission, device, startHeartbeat, questionWatcher, mirror, outside = outsideConsumers(), working, shortTurns,
+  quietTitles, quietTurnOpen,
 }: FunnelDeps) {
   return (sessionId: string, events: Events, opts?: EmitOptions): void => {
     if (!events.length || !bySession(sessionId)?.active) return
@@ -112,6 +125,11 @@ export function funnelFor({
       const agentId = agentIdFor(sessionId)
       const replay = !!(opts?.resumed || opts?.replay)
       turnActivity.observe(sessionId, event.type, replay)
+      if (!replay && isProgressEvent(event.type)) working?.(agentId)
+      if (!replay && event.type === 'turn_started') {
+        shortTurns?.started(sessionId, agentId)
+        quietTitles?.turnStarted(agentId)
+      } else if (!replay && event.type === 'turn_ended') shortTurns?.ended(sessionId)
       const frame = correlateAgentEvent({ ...event, payload: { ...event.payload, activity: turnActivity.snapshot(sessionId) } }, sessionId, agentId)
       // A `turn_started` that is not a turn starting NOW — a turn picked back up at attach, or a prompt
       // re-read from a transcript that was already on disk — says so in the clear, beside `agentId`
@@ -132,6 +150,10 @@ export function funnelFor({
       if (event.type === 'turn_ended') {
         if (opts?.resumed || opts?.replay) frame.replay = true
         if (isSubagentSession(sessionId)) frame.subagent = true
+        // A turn the daemon started with a line of its own (a quiet delivery, as the agent browser's ready and stopped
+        // lines are) is no one's news either: the person did not ask for it, so the window makes no unread mark or done
+        // notice of it. Read before the recaps hear this batch, which ends the mark.
+        else if (!replay && quietTurnOpen?.(sessionId)) frame.subagent = true
       }
       clients.send(withoutOutputTail(frame))
       if (event.type === 'turn_started' || event.type === 'turn_ended') search?.touch(sessionId)
@@ -165,17 +187,18 @@ export function funnelFor({
           deviceInput.onTurnEnded(agentId)
         }
         input.onTurnEnded(agentIdFor(sessionId))
+        // The turn's question closes with it, and the pane is read on for a while, not stopped at once: an engine
+        // can draw a dialog as its turn ends, after this end is read (#5326).
         // Command Code asks AFTER the turn: `ask_user_question` ends the turn (its Stop hook fires), the
         // dialog goes up, and the answer opens a NEW turn. Stopping the watcher here is what left the
-        // terminal sitting on a question the device never showed. Its watcher runs off the session, not
-        // the turn — see the attach path — so leave it alone.
-        if (bySession(sessionId)?.engine !== 'commandcode') questionWatcher.stop(sessionId)
+        // terminal sitting on a question the device never showed. Its watcher, started with its turn, runs
+        // on past it, so leave it alone.
+        if (bySession(sessionId)?.engine !== 'commandcode') questionWatcher.linger(sessionId, 'turn')
         // Do NOT stop the heartbeat here: the turn is closed but its recap is just being cut (the recaps
         // hear the batch below and say its card is busy). The timer keeps beating for the device's card and
         // stops once mirror.heartbeat() reads it idle, which is at once while the recaps are off.
       }
     }
-    if (nativeTurns) outside('native-turns', () => nativeTurns.ingest(agentIdFor(sessionId), events, !!(opts?.resumed || opts?.replay)))
     mirror.ingest(events, sessionId, { replay: !!(opts?.resumed || opts?.replay) })
     // Subscribed devices only (lib/autonomous-device/stream.ts). A transcript re-read is history, not live.
     if (!opts?.replay) outside('devices', () => device()?.stream(agentIdFor(sessionId), events))
@@ -206,7 +229,7 @@ export function createEventFunnel({ clients, agentIdFor }: { clients: FunnelClie
     message: string,
     deviceMessage = message,
   ): void => {
-    console.log(`[turn] ${sid(sessionId)} aborted by ${engine} error · ${preview(message)}`)
+    console.log(`[turn] ${sid(sessionId)} aborted by ${engine} error · ${codeOrLength(message)}`)
     clients.send({ type: 'error', agentId: agentIdFor(sessionId), dbSessionId: sessionId, payload: { message } })
     clients.sendCommander({
       type: 'commander_event',

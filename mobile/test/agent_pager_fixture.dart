@@ -5,6 +5,7 @@ import 'package:harness_mobile/auth/auth_session.dart';
 import 'package:harness_mobile/core/config.dart';
 import 'package:harness_mobile/core/local_key_value_store.dart';
 import 'package:harness_mobile/core/models.dart';
+import 'package:harness_mobile/notify/system_notices.dart';
 import 'package:harness_mobile/phone/agent_index.dart';
 import 'package:harness_mobile/phone/agent_swipe_list.dart';
 import 'package:harness_mobile/state/app_state.dart';
@@ -19,7 +20,7 @@ import 'voice_fakes.dart';
 
 /// A machine that accepts every terminal frame and remembers what it was sent.
 class PagerConn extends WsConn {
-  PagerConn()
+  PagerConn({this.clock = DateTime.now})
     : super(
         wsBaseUrl: 'ws://fixture.invalid',
         autonomousEnv: 'test',
@@ -29,6 +30,17 @@ class PagerConn extends WsConn {
         onEvent: (_) {},
         onStatus: (_) {},
       );
+
+  /// The clock a frame heard is stamped by: the app's own under a fake clock, so the silence watch
+  /// compares like with like.
+  final DateTime Function() clock;
+
+  /// When the relay last carried a sealed frame from the machine ([WsConn.lastHeardOverRelayAt]).
+  /// A test sets it for a push; null until something is heard.
+  DateTime? heardOverRelay;
+
+  @override
+  DateTime? get lastHeardOverRelayAt => heardOverRelay;
 
   final List<(String, Map<String, dynamic>)> frames = [];
 
@@ -51,8 +63,14 @@ class PagerConn extends WsConn {
     String type, {
     Map<String, dynamic> payload = const {},
     Duration timeout = const Duration(seconds: 20),
-  }) async => {};
+  }) async => type == 'accounts_list' ? throw noAccounts : {};
 }
+
+/// What a computer says whose Harness is from before accounts: an agent starts on it as it always did.
+const noAccounts = WsRequestFailure(
+  responseType: 'accounts_list_result',
+  code: 'UNSUPPORTED',
+);
 
 const pagerAgentIds = ['a', 'b', 'c', 'd'];
 
@@ -61,10 +79,13 @@ const pagerAgentIds = ['a', 'b', 'c', 'd'];
 /// [storage] gives the app the preferences a real one keeps across launches —
 /// the agent to reopen among them. Left out, nothing is remembered anywhere,
 /// which is what a test that is not about a relaunch wants.
+/// [systemNotices] is where its notices go: a test that reads them passes a
+/// recording; left out, nothing reaches the OS.
 AppNotifier pagerApp(
   PagerConn conn, {
   bool online = true,
   LocalKeyValueStore? storage,
+  SystemNotices? systemNotices,
 }) {
   final session = AuthSession();
   final app = AppNotifier(
@@ -72,9 +93,8 @@ AppNotifier pagerApp(
     authSession: session,
     configStore: null,
     connectionForTest: (_) => conn,
-    paneLayoutStore: storage == null
-        ? null
-        : PaneLayoutStore(storage: storage),
+    paneLayoutStore: storage == null ? null : PaneLayoutStore(storage: storage),
+    systemNotices: systemNotices,
     viewer: ViewerServices(
       config: AppConfig.dev,
       session: session,

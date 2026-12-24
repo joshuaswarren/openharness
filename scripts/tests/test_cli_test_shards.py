@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify-cli-test-shards.py"
 spec = importlib.util.spec_from_file_location("cli_shards", SCRIPT)
@@ -96,7 +97,7 @@ class ShardTests(unittest.TestCase):
 
     def test_command_writes_a_verified_summary_and_fails_on_incomplete_artifacts(self):
         output = self.directory / "summary.json"
-        command = [sys.executable, str(SCRIPT), str(self.directory), "--root", str(self.root),
+        command = [sys.executable, "-I", str(SCRIPT), str(self.directory), "--root", str(self.root),
                    "--shards", "4", "--tests-result", "success", "--contracts-result", "success", "--output", str(output)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -117,6 +118,11 @@ class ShardTests(unittest.TestCase):
     def test_the_unit_suite_still_requires_its_contract_job(self):
         with self.assertRaisesRegex(ValueError, "upstream jobs"):
             self.verify(contracts=None)
+
+    def test_paths_are_checked_by_name_and_never_looked_up(self):
+        # merge-pr reads a run's shards on the PM's machine: a named path (/net/<host>/...) must not touch the disk.
+        with mock.patch.object(verifier.Path, "resolve", side_effect=AssertionError("looked up on disk")):
+            self.assertEqual(self.verify()["files"], 4)
 
 
 class EndToEndShardTests(ShardTests):
@@ -160,9 +166,17 @@ class EndToEndShardTests(ShardTests):
         with self.assertRaisesRegex(ValueError, "unexpected test path"):
             verifier.verify(self.directory, self.root, 4, "success", "success")
 
+    def test_a_path_with_a_parent_part_is_refused(self):
+        # Checked by name, so a ".." part is refused rather than followed, even when it would land in the suite.
+        for name in (str(self.root / "e2e" / ".." / ".." / "x.e2e.ts"), str(self.root / "e2e" / ".." / "x.e2e.ts"),
+                     str(self.root / "e2e" / ".." / "e2e" / "case-0.e2e.ts")):
+            self.edit("result-1.json", lambda r: r["testResults"][0].update(name=name))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "unexpected test path"):
+                self.verify()
+
     def test_command_writes_a_verified_summary_and_fails_on_incomplete_artifacts(self):
         output = self.directory / "summary.json"
-        command = [sys.executable, str(SCRIPT), str(self.directory), "--root", str(self.root),
+        command = [sys.executable, "-I", str(SCRIPT), str(self.directory), "--root", str(self.root),
                    "--shards", "4", "--tests-result", "success", "--suite", "e2e", "--output", str(output)]
         result = subprocess.run(command, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -174,6 +188,188 @@ class EndToEndShardTests(ShardTests):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--contracts-result", result.stderr)
         self.assertFalse(output.exists())
+
+    def test_more_than_half_of_the_files_without_a_timing_hint_warns(self):
+        # Files without a hint cost the default: with most of them so, the shards are planned blind (2026-12: 195 of 218).
+        files = [f"e2e/case-{i}.e2e.ts" for i in range(4)]
+        hints = lambda *names: {"schema": 1, "defaultDurationMs": 60000, "durationMs": {name: 1000 for name in names}}
+        self.assertIsNone(verifier.hints_warning(files, hints(*files[:2])))
+        warning = verifier.hints_warning(files, hints(files[0], "e2e/removed.e2e.ts"))
+        self.assertTrue(warning.startswith("::warning title=e2e timing hints::3 of 4 end-to-end files have no timing hint"))
+        self.assertIn("scripts/cli-e2e-durations.py", warning)
+
+    def test_the_command_warns_on_missing_hints_and_still_passes(self):
+        hints_file = self.directory / "ci-e2e-durations.json"
+        command = [sys.executable, "-I", str(SCRIPT), str(self.directory), "--root", str(self.root), "--shards", "4",
+                   "--tests-result", "success", "--suite", "e2e", "--output", str(self.directory / "summary.json"),
+                   "--hints", str(hints_file)]
+        for hinted, warns in ((1, True), (2, False)):
+            hints_file.write_text(json.dumps({"schema": 1, "defaultDurationMs": 60000,
+                                              "durationMs": {f"e2e/case-{i}.e2e.ts": 1000 for i in range(hinted)}}))
+            with self.subTest(hinted=hinted):
+                result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("::warning title=e2e timing hints::" in result.stdout, warns, result.stdout)
+
+    def test_unreadable_hints_warn_and_the_summary_still_passes(self):
+        # The hints only steer the split: a hints file the summary cannot read (moved, malformed) is a warning, never a
+        # failed check.
+        hints_file = self.directory / "ci-e2e-durations.json"
+        command = [sys.executable, "-I", str(SCRIPT), str(self.directory), "--root", str(self.root), "--shards", "4",
+                   "--tests-result", "success", "--suite", "e2e", "--output", str(self.directory / "summary.json"),
+                   "--hints", str(hints_file)]
+        for content in (None, "{", json.dumps({"schema": 1}), json.dumps({"durationMs": 5})):
+            if content is not None:
+                hints_file.write_text(content)
+            with self.subTest(content=content):
+                result = subprocess.run(command, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("::warning title=e2e timing hints::", result.stdout)
+                self.assertIn("could not be read", result.stdout)
+
+
+class SelectedFilesTests(unittest.TestCase):
+    """A pull request's own e2e files: exactly the selected set ran, each collecting at least one case."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name).resolve()
+        self.root = self.directory / "cli"
+        self.files = {"e2e/a.e2e.ts": [("passed", "a works")],
+                      "e2e/b.e2e.ts": [("passed", "b works"), ("skipped", "b skips on macOS")]}
+
+    def write(self, shards=2):
+        # Every shard discovers the same files; each file's results land on one shard.
+        names = sorted(self.files)
+        for shard in range(1, shards + 1):
+            mine = names[shard - 1::shards]
+            cases = [case for name in mine for case in self.files[name]]
+            count = lambda status: sum(1 for state, _ in cases if state == status)
+            (self.directory / f"inventory-{shard}.json").write_text(
+                json.dumps([{"file": str(self.root / name)} for name in names]))
+            (self.directory / f"result-{shard}.json").write_text(json.dumps({
+                "success": True, "numFailedTests": 0, "numFailedTestSuites": 0, "numPendingTestSuites": 0,
+                "numPassedTests": count("passed"), "numPendingTests": count("skipped"), "numTodoTests": 0,
+                "numTotalTests": len(cases),
+                "testResults": [{"name": str(self.root / name), "status": "passed", "message": "",
+                                 "assertionResults": [{"status": state, "fullName": title, "failureMessages": []}
+                                                      for state, title in self.files[name]]} for name in mine],
+            }))
+
+    def verify(self, selected=("e2e/a.e2e.ts", "e2e/b.e2e.ts"), shards=2, must_pass=None):
+        self.write(shards)
+        return verifier.verify(self.directory, self.root, shards, "success", None, suite="e2e",
+                               selected=None if selected is None else list(selected), must_pass=must_pass)
+
+    def command(self, *extra, suite="e2e"):
+        self.write()
+        command = [sys.executable, "-I", str(SCRIPT), str(self.directory), "--root", str(self.root), "--shards", "2",
+                   "--tests-result", "success", "--contracts-result", "success", "--suite", suite,
+                   "--output", str(self.directory / "summary.json"), *extra]
+        return subprocess.run(command, capture_output=True, text=True, timeout=5)
+
+    def test_selected_files_pass_with_each_files_skipped_cases_listed(self):
+        summary = self.verify()
+        self.assertEqual(summary["status"], "passed")
+        self.assertEqual(summary["skipped_by_file"], {"e2e/b.e2e.ts": ["b skips on macOS"]})
+        self.assertEqual(summary["all_skipped"], [])
+
+    def test_a_selected_file_whose_every_case_skipped_passes_listed(self):
+        self.files["e2e/b.e2e.ts"] = [("skipped", "b skips on macOS"), ("skipped", "b also skips")]
+        summary = self.verify()
+        self.assertEqual(summary["status"], "passed")
+        self.assertEqual(summary["all_skipped"], ["e2e/b.e2e.ts"])
+
+    def test_the_canary_whose_every_case_skipped_fails_naming_it(self):
+        # The canary skips itself without the real backend: skipped there means the setup it checks broke.
+        self.files["e2e/b.e2e.ts"] = [("skipped", "b without the real backend")]
+        for selected in (("e2e/a.e2e.ts", "e2e/b.e2e.ts"), None):
+            with self.subTest(selected=selected), self.assertRaisesRegex(
+                    ValueError, r"e2e/b\.e2e\.ts must pass a case and skip none: 0 passed, 1 skipped"):
+                self.verify(selected=selected, must_pass="e2e/b.e2e.ts")
+
+    def test_the_canary_with_a_skipped_case_beside_a_passed_one_fails(self):
+        with self.assertRaisesRegex(ValueError, r"e2e/b\.e2e\.ts must pass a case and skip none: 1 passed, 1 skipped"):
+            self.verify(must_pass="e2e/b.e2e.ts")
+
+    def test_the_canary_with_a_passed_case_and_no_skipped_one_passes(self):
+        for selected in (("e2e/a.e2e.ts", "e2e/b.e2e.ts"), None):
+            with self.subTest(selected=selected):
+                self.assertEqual(self.verify(selected=selected, must_pass="e2e/a.e2e.ts")["status"], "passed")
+
+    def test_a_canary_missing_from_the_run_fails_naming_it(self):
+        for selected in (("e2e/a.e2e.ts", "e2e/b.e2e.ts"), None):
+            with self.subTest(selected=selected), self.assertRaisesRegex(
+                    ValueError, r"e2e/c\.e2e\.ts must pass a case, but the run has no such file"):
+                self.verify(selected=selected, must_pass="e2e/c.e2e.ts")
+
+    def test_the_command_fails_on_a_skipped_canary_and_takes_must_pass_for_the_end_to_end_suite_only(self):
+        self.files["e2e/b.e2e.ts"] = [("skipped", "b without the real backend")]
+        result = self.command("--selected", "e2e/a.e2e.ts e2e/b.e2e.ts", "--must-pass", "e2e/b.e2e.ts")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("e2e/b.e2e.ts must pass a case and skip none", result.stderr)
+        self.assertEqual(self.command("--must-pass", "e2e/a.e2e.ts").returncode, 0)
+        result = self.command("--must-pass", "e2e/a.e2e.ts", suite="unit")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("end-to-end suite", result.stderr)
+
+    def test_a_selected_file_that_collected_no_test_fails_naming_it(self):
+        self.files["e2e/b.e2e.ts"] = []
+        with self.assertRaisesRegex(ValueError, r"collected no test: e2e/b\.e2e\.ts"):
+            self.verify()
+
+    def test_a_file_the_plan_did_not_select_fails(self):
+        # Vitest's positional filters match substrings: e2e/a.e2e.ts also picks e2e/sub/a.e2e.ts.
+        self.files["e2e/sub/a.e2e.ts"] = [("passed", "sub a works")]
+        with self.assertRaisesRegex(ValueError, r"unexpected=\['e2e/sub/a\.e2e\.ts'\]"):
+            self.verify()
+
+    def test_a_selected_file_missing_from_the_run_fails(self):
+        with self.assertRaisesRegex(ValueError, r"missing=\['e2e/c\.e2e\.ts'\]"):
+            self.verify(selected=("e2e/a.e2e.ts", "e2e/b.e2e.ts", "e2e/c.e2e.ts"))
+
+    def test_a_selected_file_that_failed_to_load_fails(self):
+        self.write()
+        result = self.directory / "result-1.json"
+        report = json.loads(result.read_text())
+        report["testResults"][0] = {"name": str(self.root / "e2e/a.e2e.ts"), "status": "failed",
+                                    "message": "Failed to load url ./missing"}
+        report.update(success=False, numFailedTestSuites=1, numPassedTests=0, numTotalTests=0)
+        result.write_text(json.dumps(report))
+        # Named, not only the shard's failed flag.
+        with self.assertRaisesRegex(ValueError, r"file failed: e2e/a\.e2e\.ts"):
+            verifier.verify(self.directory, self.root, 2, "success", None, suite="e2e",
+                            selected=["e2e/a.e2e.ts", "e2e/b.e2e.ts"])
+
+    def test_selected_is_for_the_end_to_end_suite_only(self):
+        for extra in (("--selected", "e2e/a.e2e.ts"), ("--step-summary", str(self.directory / "step.md"))):
+            with self.subTest(extra=extra[0]):
+                result = self.command(*extra, suite="unit")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("usage:", result.stderr)
+                self.assertIn("end-to-end suite", result.stderr)
+
+    def test_the_step_summary_lists_the_skipped_cases_per_file(self):
+        step = self.directory / "step.md"
+        result = self.command("--selected", "e2e/a.e2e.ts e2e/b.e2e.ts", "--step-summary", str(step))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = step.read_text()
+        self.assertIn("| e2e/b.e2e.ts | 1 | 1 |", text)
+        self.assertIn("b skips on macOS", text)
+        self.assertNotIn("Every case skipped", text)
+
+    def test_the_step_summary_says_macos_only_files_are_not_verified(self):
+        self.files["e2e/c.e2e.ts"] = [("skipped", "c runs on macOS only")]
+        for selected in (("--selected", "e2e/a.e2e.ts e2e/b.e2e.ts e2e/c.e2e.ts"), ()):
+            with self.subTest(selected=bool(selected)):
+                step = self.directory / f"step-{bool(selected)}.md"
+                result = self.command(*selected, "--step-summary", str(step))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = step.read_text()
+                self.assertIn("Every case skipped", text)
+                self.assertIn("e2e/c.e2e.ts", text)
+                self.assertIn("macOS-only files are not verified by PR CI.", text)
 
 
 if __name__ == "__main__":

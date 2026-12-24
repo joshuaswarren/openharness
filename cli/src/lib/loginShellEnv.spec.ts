@@ -1,4 +1,4 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,11 +8,13 @@ const account = vi.hoisted(() => ({ shell: null as string | null }))
 vi.mock('node:os', async (original) => ({ ...await original<typeof import('node:os')>(), userInfo: () => ({ shell: account.shell }) }))
 
 import {
+  loginShellCaptureLine,
   loginShellEnvironment,
   oneShotParentEnv,
   resetLoginShellEnvironmentCache,
   warmLoginShellEnvironment,
 } from './loginShellEnv.js'
+import { writeExecutable } from '../testing/executableFixture.js'
 
 const realShell = process.env.SHELL
 
@@ -66,14 +68,19 @@ describe('loginShellEnvironment', () => {
     try {
       const shell = join(dir, 'fake-shell')
       // Takes `-lic <script>` as a shell does, with one variable only a profile would have exported.
-      writeFileSync(shell, '#!/bin/sh\nexport HARNESS_LOGIN_SHELL_PROBE=from-the-profile\nexec /bin/sh -c "$2"\n')
-      chmodSync(shell, 0o755)
+      writeExecutable(shell, '#!/bin/sh\nexport HARNESS_LOGIN_SHELL_PROBE=from-the-profile\nexec /bin/sh -c "$2"\n')
       account.shell = shell
       delete process.env.SHELL
       resetLoginShellEnvironmentCache()
       expect((await warmLoginShellEnvironment()).HARNESS_LOGIN_SHELL_PROBE).toBe('from-the-profile')
       expect(oneShotParentEnv().HARNESS_LOGIN_SHELL_PROBE).toBe('from-the-profile')
     } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('says nothing about the empty capture on Windows, where there is no login shell', () => {
+    expect(loginShellCaptureLine(0, 12, 'win32')).toBeNull()
+    expect(loginShellCaptureLine(0, 12, 'darwin')).toContain('could not read a login shell')
+    expect(loginShellCaptureLine(3, 12, 'win32')).toContain('read 3 variables')
   })
 
   it('caches, so a recap never pays for the probe twice', async () => {

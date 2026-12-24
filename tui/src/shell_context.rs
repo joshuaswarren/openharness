@@ -109,7 +109,6 @@ impl State {
     }
     pub fn save(&mut self) {
         if cfg!(test) { return }
-        use std::os::unix::fs::OpenOptionsExt;
         use std::io::Write;
         let file = path();
         let Some(parent) = file.parent() else { return };
@@ -118,7 +117,7 @@ impl State {
         let mut merged: HashMap<String, Context> = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         for token in &self.dirty { if let Some(context) = self.contexts.get(token) { merged.insert(token.clone(), context.clone()); } }
         let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-        if let Ok(mut out) = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&tmp) {
+        if let Ok(mut out) = crate::sys::private_file(std::fs::OpenOptions::new().create(true).truncate(true).write(true)).open(&tmp) {
             if serde_json::to_writer(&mut out, &merged).is_ok() && out.flush().is_ok() { if std::fs::rename(&tmp, &file).is_ok() { self.dirty.clear(); } }
             else { let _ = std::fs::remove_file(&tmp); }
         }
@@ -235,7 +234,6 @@ fn init_script(token: &str, picker: &str, cli: &str, look: Option<&str>) -> Stri
 }
 
 pub fn initialize(args: &[String]) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
     let Some(token) = args.first().filter(|v| uuid::Uuid::parse_str(v).is_ok()) else {
         return Err(std::io::Error::other("Invalid shell context."))
     };
@@ -247,10 +245,20 @@ pub fn initialize(args: &[String]) -> std::io::Result<()> {
     let picker = std::env::current_exe()?;
     let script = init_script(token, &picker.to_string_lossy(), args.get(1).map(String::as_str).unwrap_or("harness"), look.as_deref());
     let folder = start_folder(cwd.as_deref());
-    let mut command = std::process::Command::new("/bin/sh");
-    command.args(["-c", &script]).current_dir(&folder).env("PWD", &folder);
-    if pick_agent { command.env("_HN_START_PICKER", "1"); }
-    Err(command.exec())
+    // Windows: the person's shell as it is. The integration is written for sh, bash and zsh; there the pane is still a shell.
+    #[cfg(windows)]
+    {
+        let _ = (script, pick_agent);
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| crate::sys::sh());
+        Err(crate::sys::exec(std::process::Command::new(&shell).args(crate::sys::shell_args(&shell, None)).current_dir(&folder)))
+    }
+    #[cfg(unix)]
+    {
+        let mut command = std::process::Command::new(crate::sys::sh());
+        command.args(["-c", &script]).current_dir(&folder).env("PWD", &folder);
+        if pick_agent { command.env("_HN_START_PICKER", "1"); }
+        Err(crate::sys::exec(&mut command))
+    }
 }
 
 /// A split copies only the semantic route, never a conversation or parked shells.
@@ -324,6 +332,17 @@ fn surviving_source(app: &App, visit: &Visit) -> Option<String> {
 pub fn is_session_visit(app: &App, pane: u64) -> bool {
     app.panes.get(&pane).is_some_and(|p| app.shell_context.contexts.values().any(|context|
         context.visit.as_ref().is_some_and(|v| v.pane == pane && v.machine == p.machine_id && v.agent == p.agent_id)))
+}
+
+/// Close pane on a picked session whose stop did not happen (session_close `dismiss`): the pane goes back to its parked
+/// shell, as after the session's exit, and the session keeps running.
+pub fn leave(app: &mut App, pane: u64) {
+    let Some((token, visit)) = app.shell_context.contexts.iter_mut()
+        .find_map(|(t, c)| c.visit.as_mut().filter(|v| v.pane == pane).map(|v| (t.clone(), v))) else { return };
+    visit.exited = true;
+    visit.resuming = false;
+    app.shell_context.dirty.insert(token);
+    return_from_sessions(app);
 }
 
 pub fn resuming(app: &mut App, pane: u64) -> Option<String> {
@@ -476,13 +495,16 @@ fn send_reply(app: &App, request: &Request, code: u8, text: &str, data: Option<&
 
 /// Local fallback implements the same FIFO contract as the daemon. Open only an
 /// existing private FIFO; a stale request cannot create files or block the server.
+#[cfg(windows)]
+pub fn local_reply(_: &serde_json::Value) -> bool { false }
+#[cfg(unix)]
 pub fn local_reply(value: &serde_json::Value) -> bool {
     use std::os::unix::fs::{OpenOptionsExt, MetadataExt, FileTypeExt};
     use std::io::Write;
     let (Some(token), Some(id), Some(code), Some(text)) = (value["context"].as_str(), value["id"].as_str(), value["code"].as_u64(), value["text"].as_str()) else { return false };
     if uuid::Uuid::parse_str(token).is_err() || token.len() != 36 || id.is_empty() || id.len() > 80 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') || code > 1 || text.len() > 2048 { return false }
     let uid = unsafe { libc::geteuid() };
-    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".harness/shell-requests");
+    let base = crate::harness_home::harness_path(std::env::var("HOME").unwrap_or_default(), crate::harness_home::Entry::ShellRequests);
     for path in [&base, &base.join(token)] {
         if !std::fs::symlink_metadata(path).ok().is_some_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0) { return false }
     }
@@ -870,7 +892,7 @@ fn switch_host(app: &mut App, machine: &str) {
         app.shell_context.connecting = false;
         match result {
             Ok(result) => if let Some(agent) = result.pointer("/agent/id").and_then(|a| a.as_str()) {
-                app.fleet.agents.insert((machine.clone(), agent.into()), crate::fleet::agent_from(&machine, &result["agent"], None));
+                app.fleet.merge_row(&machine, &result["agent"]);
                 app.shells.insert((machine.clone(), agent.into()));
                 bind(app, &request.token, &machine, agent);
                 if app.shell_context.pending.as_ref().is_some_and(|r| r.id == request.id && r.token == request.token) {
@@ -1029,6 +1051,8 @@ mod tests {
             let chosen = app.fleet.agents.get_mut(&("local".into(), "chosen".into())).unwrap();
             chosen.close_supported = true;
             chosen.created_at_wire = "2026-10-05T00:00:00.123Z".into();
+            // A running harness's row always says its terminal is there (cli agentFrame `terminal.available`).
+            chosen.terminal_available = true;
             app.session_close.replies.extend([
                 Ok(json!({"activity":"idle"})), Ok(json!({"closed":true,"activity":"idle"}))
             ]);
@@ -1043,6 +1067,25 @@ mod tests {
                 assert!(app.shell_context.contexts[&token].visit.is_none());
             }
         }
+    }
+    #[tokio::test]
+    async fn close_pane_after_a_refused_stop_returns_a_picked_session_to_its_shell() {
+        // A guest's harness, say, whose stop its owner's daemon refused: the view goes, the harness keeps running.
+        let (mut app, token, pane) = visit_fixture(false);
+        let chosen = app.fleet.agents.get_mut(&("local".into(), "chosen".into())).unwrap();
+        chosen.close_supported = true;
+        chosen.created_at_wire = "2026-10-05T00:00:00.123Z".into();
+        chosen.terminal_available = true;
+        app.session_close.replies.extend([Ok(json!({"activity":"idle"})), Ok(json!({"error":"IDENTITY_UNAVAILABLE"}))]);
+        crate::session_close::pane(&mut app, pane);
+        for code in [crossterm::event::KeyCode::Right, crossterm::event::KeyCode::Enter] {
+            crate::input::modal_key(&mut app, crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE));
+        }
+        assert_eq!(app.session_close.sent.len(), 2, "Close pane sends no stop");
+        assert!(app.modal.is_none());
+        assert_eq!(app.panes[&app.focused().unwrap()].agent_id, "shell");
+        assert!(app.shell_context.contexts[&token].visit.is_none());
+        assert_eq!(app.fleet.agent("local", "chosen").unwrap().status, "active");
     }
     #[tokio::test]
     async fn retired_source_returns_to_its_surviving_shell_even_after_archive_is_removed() {

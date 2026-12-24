@@ -1,4 +1,3 @@
-import type { ProductUsageLaunchSignal } from '../lib/productUsageSignals.js'
 import type { ProductUsageMetric } from '../lib/productUsageContract.js'
 import type { PreparedHandoff, HandoffPermit, HandoffOutcome } from '../lib/handoffAuthority.js'
 import type { AgentTokenUsage, AgentUsageTarget } from '../lib/agentUsageWire.js'
@@ -18,15 +17,16 @@ import type { GridAssignmentProcess, GridAssignmentAnswer } from '../lib/gridAss
  * returns. The core routes them to it; a port is only for what the core itself must ask.
  */
 import type { RecentTurn } from '../cable/cableHost.js'
-import type { NativeTurnRead } from '../lib/nativeTurnObservations.js'
 import type { ReviewedAnswer } from '../cable/questionInbox.js'
 import type { AgentEngine } from '../engines/types.js'
+import type { ObservedEvent } from './observedHook.js'
 import type { AppSwarms } from '../cable/cableSession.js'
 import type { UnreadNotification } from '../lib/notificationRead.js'
-import type { AutonomousDeviceAgent, AutonomousDeviceDelivery, AutonomousDeviceReceipt } from '../lib/autonomous-device/service.js'
+import type { AutonomousDeviceAgent, AutonomousDeviceDelivery } from '../lib/autonomous-device/service.js'
 import type { StoreAgent } from '../lib/autonomous-device/store.js'
 import type { DshLaunchAnswer, DshLaunchRequest, DshMaterializeAnswer, DshMaterializeRequest } from '../dsh/launchWire.js'
 import type { AgentDshContext } from '../lib/agentFrame.js'
+import type { TranscriptHome } from '../lib/sessionRepair.js'
 import type { GridAccess } from '../lib/gridAttach.js'
 import type { createHarnessResourcesReader } from '../lib/harnessResources.js'
 import type { createHarnessStorageReader } from '../lib/harnessTelemetry.js'
@@ -35,22 +35,26 @@ import { GRID_FLEET_MAX_TIMEOUT_MS } from '../lib/gridFleetProtocol.js'
 import type { GridLaunchAnswer, GridLaunchOverride, GridLaunchRequest } from '../lib/gridLaunchWire.js'
 import type { NewAgentModel } from '../lib/newAgentModel.js'
 import type { LastTurnText, LiveEvent } from '../engines/kit/events.js'
-import type { CreationObservation } from '../lib/creationObservation.js'
 import type { SessionRecaps } from '../lib/recapReads.js'
 import type { SessionInputDelivery } from '../lib/sessionInput.js'
 import type { AgentCloseRequest, AgentCloseResult } from '../lib/closeAgentService.js'
+import type { GitProjectFolder } from '../lib/projectFolder.js'
+import type { WorkspaceInspection, WorkspaceTarget, WorktreeReview } from '../lib/worktreeDeletion.js'
+import type { ScmLaunchRecord } from '../scm/types.js'
 import { projectDisplayName, type registry, type RegisteredSession } from '../lib/registry.js'
+import { sessionForPaneId } from '../lib/terminalRuntime.js'
 import type { RuntimeModelOption } from '../lib/runtimeProfile.js'
 import { externalUnavailable, type ExternalSessionAnswer, type ExternalSessionRequest } from '../lib/externalSessionWire.js'
 import type { SessionSearchIndex } from '../lib/sessionSearch/indexer.js'
 import type { StoppedAgentStore } from '../lib/stoppedAgents.js'
 import type { TerminalBinaryClear } from '../lib/terminalBinary.js'
 import { VIEWER_UP_TYPES } from '../lib/viewerFrames.js'
-import type { RouteAnswer } from '../localWsServer.js'
 import type { DeviceInputStatus } from './deviceInput.js'
+import type { DeviceHookPort } from './deviceHookCalls.js'
 import { FAIL, later, readFallback, ServiceUnavailableError, type PortFallbacks } from './serviceHost.js'
 
-export type { RouteAnswer }
+/** The mod's poll, as the core hands it to the devices: a service reads these types here alone. */
+export type { DeviceHookPort, InboxAnswer, InboxPoll } from './deviceHookCalls.js'
 /** What a service guards its own parts with, as the core guards a service (core/serviceHost.ts): the
  *  devices keep a dial failing from costing ⌘K its routing (services/devices.ts). */
 export { FAIL, later, readFallback, ServiceUnavailableError, type PortFallbacks }
@@ -90,18 +94,28 @@ export const TERMINALS_OFF: TerminalsPort = {
   watch: { frame: async () => {}, close: async () => {}, onOutput: () => () => {} },
 }
 
+/** Agent metadata a service may read; the saved credential belongs to launch/restore authority, and the creation
+ *  receipt's id to the core's recovery of a held first launch. */
+export type AgentView = Omit<RegisteredSession, 'gridLaunch' | 'creationId'> & { /** Ephemeral authority for this run, only for a frame publisher. */ readonly frameEpoch?: string }
+
+/** Always copy: a row without a key now may acquire one after an inline service retains its view. */
+export function agentView(session: RegisteredSession): AgentView {
+  const { gridLaunch: _gridLaunch, creationId: _creationId, ...view } = session
+  return view
+}
+
 /** Read-only conversation facts for the handoff in the edge host. Each lookup asks the core now;
  * a stopped record is never replaced by a stale live-agent list in another process. */
 export interface ConversationReads {
   publish(prepared: PreparedHandoff, permit: HandoffPermit): Promise<HandoffOutcome>
   /** A live agent by agent/session id, otherwise the stopped record by agent id. */
-  resolve(id: string): Promise<RegisteredSession | null>
+  resolve(id: string): Promise<AgentView | null>
   recentAsks(sessionId: string, n: number): Promise<string[]>
   lastFullText(sessionId: string): Promise<string | null>
   recaps(sessionId: string, n: number): Promise<string[]>
   /** The core verifies process birth, ownership and deletion; discovery never binds the agent. */
   discover(agentId: string): Promise<{ engine: AgentEngine; sessionId: string; transcriptPath: string | null } | null>
-  findTranscript(engine: AgentEngine, sessionId: string, options: { codexHome?: string }): Promise<string | null>
+  findTranscript(engine: AgentEngine, sessionId: string, options: TranscriptHome): Promise<string | null>
   transcriptOk(engine: AgentEngine, path: string, codexHome: string | null): Promise<boolean>
 }
 
@@ -144,31 +158,27 @@ export interface CoreApi {
   conversations: ConversationReads
   agents: {
     /** Every agent on this machine: the live ones, then the stopped ones. */
-    all(): RegisteredSession[]
+    all(): AgentView[]
     /** The live agents. */
-    live(): RegisteredSession[]
+    live(): AgentView[]
     /** The name the apps show for an agent. */
     displayName(session: RegisteredSession): string
     /** A live agent, by its agent id. */
-    byAgent(agentId: string): RegisteredSession | undefined
+    byAgent(agentId: string): AgentView | undefined
     /** A live agent, by its agent id or its engine session id: whichever the apps asked by. */
-    resolve(id: string): RegisteredSession | undefined
+    resolve(id: string): AgentView | undefined
     /** The live agents the apps are shown. */
-    advertised(): RegisteredSession[]
+    advertised(): AgentView[]
     /** The running cloud harnesses (core/agents/cloud.ts) as rows an agent list reads: an id, a start, an
      *  engine and a name, with no pane, transcript or process. Only the lists that show them ask (the dial,
      *  the fleet); absent where a core or process offers none. */
-    cloud?(): RegisteredSession[]
+    cloud?(): AgentView[]
     /** Whether the agent's terminal is attached: a frame without one reads to the apps as "agent gone". */
     terminalAvailable(agentId: string): boolean
-    /** Fresh native lifecycle evidence. Absence from a live snapshot alone is
-     * not a stop: a saved stopped record must also exist in the core. */
-    stopped?(agentId: string): Promise<boolean>
-    /** The exact durable native creation receipt. Null means unavailable, never
-     * proof that a launch was missing, cancelled or failed. */
-    creationStatus?(creationId: string): Promise<CreationObservation | null>
     /** Send the agent's frame to the apps again. */
     sync(session: RegisteredSession): void
+    /** Replace this service's declared display fields for the exact followed run. */
+    publishFrame?(session: AgentView, fields: Readonly<Record<string, unknown>>): void
     /** The Model/Effort choices an agent's engine offers (opaque `runtime-v1` ids): one agent's, or
      *  every live agent's when none is named. */
     runtimeModels(agentId?: string): Promise<RuntimeModelOption[]>
@@ -197,15 +207,32 @@ export interface CoreApi {
     summaries(agentIds: string[]): Promise<Record<string, string>>
     /** Close a harness another agent started (`startedBy: agent`) as `agent_close` closes one: its screen saved, its
      *  process stopped, its conversation kept. `idle` refuses one that works, waits for the person or holds a draft
-     *  (`SESSION_NOT_IDLE`); `now` does not. Any other harness is refused (`NOT_AGENT_STARTED`): the agent cleanup
-     *  (services/agentCleanup.ts) closes those, and nothing else. Absent where the core does not let a service close. */
-    closeStarted?(agentId: string, mode: 'idle' | 'now'): Promise<AgentCloseResult>
+     *  (`SESSION_NOT_IDLE`), and one that still runs background commands (with `backgroundCommands`) until
+     *  [pastCeiling], when it is closed whatever runs and the count comes with it; `now` does not. Any other harness is
+     *  refused (`NOT_AGENT_STARTED`): the agent cleanup (services/agentCleanup.ts) closes those, and nothing else. Only
+     *  the cleanup reaches this (from its own process through core/agentCleanupLink.ts), so no client can name the
+     *  ceiling. Absent where the core does not let a service close. */
+    closeStarted?(agentId: string, mode: 'idle' | 'now', pastCeiling?: boolean): Promise<AgentCloseResult>
     /** When a live agent's conversation last moved, epoch ms: the latest dated work in its transcript
      *  (lib/transcriptActivity.ts), what the apps' `updatedAt` is when there is one. Null for none live, and for an
      *  engine that keeps no dated transcript: a hook's time or the bind's is not when it last answered. Absent where
      *  the core is not asked it. */
     lastActivity?(agentId: string): Promise<number | null>
+    /** Hear what happens to agents (core/agentLife.ts): told at once every live agent it follows, then each change as it
+     *  happens. Returns how to stop hearing. Absent where the core or a process offers it none. */
+    follow?(listener: (event: AgentLife) => void, options?: FollowOptions): () => void
+    /** The live agent whose terminal is the pane [pane] (`$TMUX_PANE`, `$HARNESS_PANE`), and whether it is a guest's,
+     *  or null: `harness browser` in an agent's pane names it so. With [ancestors] (the command's parents' pids), null
+     *  unless the pane's own process, read from the daemon's terminal backend, is among them: pane ids restart in every
+     *  tmux server, so a private server's pane of the same id is another agent's (re-check 2 of #2093). Without them,
+     *  the pane's agent as before, for the `browser-mcp` relays still running (`agent_browser_state`). Delete that on or
+     *  after 2026-12-18: 30 days after the CLI release that took the relay away (assumed by 2026-11-18; whoever
+     *  releases later moves the date). Absent where the core is not asked it. */
+    ofPane?(pane: string, ancestors?: number[]): Promise<{ agentId: string; guest: boolean } | null>
   }
+  /** A fixed-name product counter (`GatewayPort.usageCounter`): no id, URL, host, reason or content. Absent where the
+   *  core offers a service none. */
+  count?(metric: ProductUsageMetric): void
   /** A device's or another machine's turns for an agent on this one: the doors the web and the hooks use. */
   turns: {
     /** Deliver text into a live agent. */
@@ -220,7 +247,7 @@ export interface CoreApi {
     /** Deliver text into a live agent under a delivery id of the caller's own, as the Wi-Fi device, Agent
      *  Messages and the orchestrator deliver their turns: one path for the three. What becomes of it is heard through
      *  `onDelivery`, under the same id. */
-    deliver(agentId: string, text: string, deliveryId: string): void
+    deliver(agentId: string, text: string, deliveryId: string, options?: DeliveryOptions): void
     /** Take back a delivery not yet being written: true when it was, and it never will be; false for one
      *  the agent's pane is already taking. Answered at once, as the orchestrator reads it in
      *  line: in a service's own process the core is asked and the answer cannot wait, so it is false there,
@@ -229,16 +256,15 @@ export interface CoreApi {
     /** Hear what becomes of each delivery: queued, written, its turn started, refused and why, or past
      *  knowing. Returns how to stop hearing. */
     onDelivery(listener: (event: TurnDelivery) => void): () => void
-    /** Replace a service's short-lived permission to write queued typed deliveries.
-     * IDs use `team:service:<service>:`; expired or absent permission means wait.
-     * This guards the final terminal write even when its authorizing service stops. */
-    leaseDeliveries(service: string, leases: Record<string, number>): Promise<boolean>
   }
   questions: {
     /** Answer a live agent's question, keyed by the question keys it asked with. */
     answer(agentId: string, requestId: string, answers: Record<string, string>): void
     /** Answer it with the selections a device reviewed; resolves whether the terminal confirmed it. */
     answerReviewed(answer: ReviewedAnswer): Promise<boolean>
+    /** The id of the question this agent has open now, or null: what the core already holds, with no read of
+     *  the pane. */
+    open(agentId: string): Promise<string | null>
   }
   transcripts: {
     /** How to read a conversation its engine keeps in a database instead of a transcript file;
@@ -247,9 +273,6 @@ export interface CoreApi {
     /** A session's last turn as its engine recorded it: what was asked and the final answer; null when
      *  there is none yet. Read from the end of its transcript, bounded (core/transcripts/lastTurn.ts). */
     lastTurn(sessionId: string): Promise<LastTurnText | null>
-    /** Bounded live prompt/answer observations, starting at a requested cursor.
-     * An omitted cursor establishes the current boundary, without past history. */
-    nativeTurns?: NativeTurnRead
   }
   /** The sign-in the core holds for every service: a service never holds a credential itself. */
   account: {
@@ -303,11 +326,18 @@ export interface CoreApi {
      *  `viewer_ack`, `viewer_end`, `viewer_close`): false when it cannot reach that connection. Only those
      *  types; the core drops any other. */
     viewerFrame(connId: string, type: string, payload: Record<string, unknown>): boolean
+    /** A frame of a browser's stream for the connection that opened it (`agent_browser_open_result`,
+     *  `agent_browser_close`): only those types, and only to the connection the core holds that open or that stream
+     *  for (core/browserStreams.ts). False otherwise, or when it could not reach it. Absent, with `browserBytes`, where
+     *  the core offers a service none: only the agent browser streams. */
+    browserFrame?(connId: string, type: string, payload: Record<string, unknown>): boolean
+    /** A browser stream's screen bytes as the agent browser frames them: a terminal's plain frame of kind browser
+     *  (lib/terminalBinary.ts `encodeTerminalLocal`), which names its stream. The core sends it as it came to the
+     *  connection it holds the stream for: false when it holds it for none, when it is no such frame, or when that
+     *  connection's transport refused it, which ends the stream. */
+    browserBytes?(frame: Uint8Array): boolean
     /** The account's grid has a name: the models picker answers with it at once. */
     gridNamed(name: string): void
-    /** What the models picker lists may have changed (a local model started or stopped, grid set up):
-     *  the windows on this computer are pushed the list again (`grid_models_changed`). */
-    gridModelsChanged(): void
     /** A harness being installed or updated moved on (`dsh_install_status`): the apps show it in the
      *  create dialog. */
     dshInstallStatus(status: Record<string, unknown>): void
@@ -498,7 +528,7 @@ export const TAB_RELAY_OFF: TabRelay = { open: async () => {}, send: async () =>
  */
 export interface ConnectorVault {
   seal(plaintext: string): Promise<Record<string, unknown>>
-  open(envelope: unknown): Promise<{ plaintext: string, complete: boolean } | null>
+  open(envelope: unknown): Promise<{ plaintext: string, complete: boolean } | { stranded: true } | null>
 }
 /** A process with no key of the core's: it seals and opens nothing. */
 export const CONNECTOR_VAULT_OFF: ConnectorVault = {
@@ -547,18 +577,21 @@ export const ACCOUNT_BACKEND_OFF: Pick<CoreApi['account'], 'backend' | 'identity
 /** Where a service that was never told runs this daemon from: the installed CLI, on no port it knows. */
 export const DAEMON_UNKNOWN: DaemonAddress = { command: 'harness', port: 0, machineId: () => '', autonomousEnv: 'prod' }
 
+/** How a delivery is told apart: `quiet` marks a line a service types for the agent alone: the turn it starts is nobody's
+ *  news, and ends with no recap and no notification (core/deliveries.ts, core/turns/recaps.ts). */
+export interface DeliveryOptions { quiet?: true }
+
 /** What became of a delivered turn (`turns.deliver`), as the core's input says it: `queued`, written
  *  (`delivered`), its turn `started`, `rejected` with why, or `unknown`. `sessionId` is the agent it was
  *  delivered to, as the delivery named it. */
 export type TurnDelivery = SessionInputDelivery
 
-/** The delivery members of a core that delivers nothing for this service: nothing is written, nothing is
- *  taken back, and nothing is heard. */
-export const DELIVERIES_OFF: Pick<CoreApi['turns'], 'deliver' | 'cancelDelivery' | 'onDelivery' | 'leaseDeliveries'> = {
+/** The delivery members of a core that delivers nothing for this service: nothing is written, nothing is taken back, and
+ *  nothing is heard. */
+export const DELIVERIES_OFF: Pick<CoreApi['turns'], 'deliver' | 'cancelDelivery' | 'onDelivery'> = {
   deliver: () => {},
   cancelDelivery: () => false,
   onDelivery: () => () => {},
-  leaseDeliveries: async () => false,
 }
 
 /** A turn's card for the devices: the dial's and the Wi-Fi device's tiles and their notifications. */
@@ -577,7 +610,7 @@ export const TURN_SUMMARY_TYPES: ReadonlySet<string> = new Set(['turn_summary', 
 
 /** `agents.resolve` over a service process's own copy of the agents, as the registry answers it: by agent
  *  id, then by engine session id (an agent with none yet is never found by an empty one). */
-export function resolveAgent(agents: readonly RegisteredSession[], id: string): RegisteredSession | undefined {
+export function resolveAgent(agents: readonly AgentView[], id: string): AgentView | undefined {
   return agents.find((agent) => agent.agentId === id) ?? (id ? agents.find((agent) => agent.sessionId === id) : undefined)
 }
 
@@ -595,6 +628,9 @@ export interface Asker {
   accountOwner?: boolean
   /** A guest's session (RemoteClient.guest): the account it is shared with. Never `owner`. */
   guest?: string
+  /** Another of the owner's machines, when the request came over that machine's own link: its id as its pairing
+   *  record holds it, and the label it was paired under. Set by the core from the gateway's record, never the payload. */
+  machine?: { machineId: string; label: string | null }
   /** The connection it came over (a window's, a remote client's), as the core names it, and the id it
    *  asked under: what a service keys work by that belongs to one connection (the Model Manager's grid
    *  commands, which a cancel on the same connection stops; a limit on how many at once per connection).
@@ -602,6 +638,20 @@ export interface Asker {
    *  a core from before it was given: then the request is its own connection. */
   connection?: string
   requestId?: string
+  /** It came through the local door over the daemon's own socket (on Windows its pipe, with the token's proof), where
+   *  the filesystem said it is this computer's owner: set by the door (core/serviceRoutes.ts), never by a payload, and
+   *  never for a client of the local WebSocket. A route only that socket may ask (`ServiceHttpRoute.door`) is refused
+   *  without it. */
+  door?: 'socket'
+}
+
+/**
+ * Whether [asker] may open, retry or change an agent's browser, which holds its person's logins: a process on this
+ * computer, or another of the owner's own apps and computers. Never `owner` alone, which a verified machine share also
+ * is, and never a guest.
+ */
+export function mayOpenBrowser(asker: Asker): boolean {
+  return (asker.local || asker.accountOwner === true) && !asker.guest
 }
 
 /**
@@ -639,20 +689,35 @@ export const MEMORY_REQUESTS = ['memory_snapshot', 'memory_about_put', 'memory_d
 /** The router (services/router.ts), an experiment: where a task a person typed or said should go, decided for
  *  the client that asks, which acts on it. */
 export const ROUTER_REQUESTS = ['route_decide'] as const
-export const SUPER_TAB_REQUESTS = ['super_tabs'] as const
-export interface SuperTabsPort { connected(): void; disconnected(): void; stop(): void }
-export const SUPER_TAB_FALLBACKS: PortFallbacks<SuperTabsPort> = { connected: undefined, disconnected: undefined, stop: undefined }
+/**
+ * The agent browser (services/agentBrowser.ts): whether Browser can run here, setting it up (this computer only), a
+ * browser's state for the MCP relay of an agent launched before the browser moved to its chat (this computer only),
+ * its person's Start and Stop, Retry, the settings and the size of Chrome's window (the machine's own person only,
+ * `mayOpenBrowser`), and the agent's own commands, from `harness browser` in its pane (this computer only).
+ */
+export const AGENT_BROWSER_REQUESTS = ['agent_browser_available', 'agent_browser_setup', 'agent_browser_retry',
+  'agent_browser_state', 'agent_browser_settings', 'agent_browser_settings_save', 'agent_browser_proxy_test',
+  'agent_browser_start', 'agent_browser_stop', 'agent_browser_run', 'agent_browser_window'] as const
 /** The project and folder readers (services/projects.ts). */
-export const PROJECTS_REQUESTS = ['git_pull_request', 'git_project_info', 'scm_project_info', 'project_preview', 'fs_list_dir', 'agent_read_file'] as const
+export const PROJECTS_REQUESTS = ['git_pull_request', 'git_pull_requests_status', 'git_project_info', 'scm_project_info', 'project_preview', 'fs_list_dir', 'agent_read_file'] as const
 /** A window's name for its repo and its work, by a small model in the background (services/windowNames.ts). */
 export const WINDOW_NAMES_REQUESTS = ['window_name'] as const
-/** Change agent's handoff file, prepared in the edge host (services/handoff.ts). */
-export const HANDOFF_REQUESTS = ['agent_handoff_prepare'] as const
+/** Which engines this machine has, asked before a create (services/engineProbe.ts). */
+export const ENGINE_PROBE_REQUESTS = ['engines_probe', 'engine_sign_in'] as const
+/** Change agent's handoff file, prepared in the edge host (services/handoff.ts), and the conversation itself moved
+ *  between Claude Code and Codex there (services/sessionMigrate.ts). */
+export const HANDOFF_REQUESTS = ['agent_handoff_prepare', 'agent_handoff_complete', 'agent_session_migrate'] as const
+/** The person's Claude Code and Codex accounts, in the edge host (services/accounts.ts), and the lists of the folders
+ *  linked by hand, which it alone writes (accounts/profileLists.ts): the models service answered the lists until #5896. */
+export const ACCOUNTS_REQUESTS = ['accounts_list', 'accounts_update', 'accounts_add', 'accounts_remove', 'accounts_sync', 'accounts_choices', 'accounts_switch',
+  'claude_profiles_list', 'claude_profile_link', 'claude_profile_unlink', 'codex_profiles_list', 'codex_profile_link', 'codex_profile_unlink'] as const
 /** Connected services for every local agent, and their MCP bridge, in the edge host (services/connectors.ts). */
 export const CONNECTORS_REQUESTS = ['connectors'] as const
 /** Sharing this machine with other accounts, and adding machines shared with this one, in the edge host
  *  (services/sharedMachines.ts). */
 export const SHARED_MACHINES_REQUESTS = ['shared_machines', 'guest_folders'] as const
+/** Workspaces (services/workspaces.ts): a repository's clone followed and cancelled from the pane it starts in. */
+export const WORKSPACES_REQUESTS = ['project_clone_watch', 'project_clone_cancel'] as const
 
 /** What the core asks to start a guest's harness: whose (the email the gateway named the session by), which
  *  engine, and whether it works without asking for each command. */
@@ -663,17 +728,21 @@ export interface GuestLaunchInput { email: string; engine: string; bypassPermiss
   /** A folder the owner shares to start in; the guest's workspace when absent or not shared. */
   cwd?: string }
 /** A guest's harness as shared machines builds it (services/guestLaunches.ts): the pane's command, which runs
- *  the engine as the guest's own OS user on the owner's subscription, the variables to set on the pane, and
+ *  the engine as the guest's own OS user on the guest's own sign-in, the variables to set on the pane, and
  *  `workspace`, where it starts (the guest's workspace or a folder the owner shares). The core opens it and
- *  records whose it is (core/agents/guestCreate.ts). */
+ *  records whose it is (core/agents/guestCreate.ts).
+ *
+ *  `guestHostUser` is set where the pane must be made by the guest's own host rather than this account (Windows:
+ *  lib/windows/guestHostBackend.ts), whose panes already run as that user; its absence means the owner's backend
+ *  starts the pane and a helper hands it to the guest (macOS, Linux). */
 export type GuestLaunch =
-  | { ok: true; workspace: string; argv: string[]; env: Record<string, string> }
+  | { ok: true; workspace: string; argv: string[]; env: Record<string, string>; guestHostUser?: string }
   | { ok: false; error: string; detail?: string }
 
 /** The core's call into shared machines: a guest's launch (docs/plans/2026-10-19-guest-machine-sharing-plan.md). */
 export interface SharedMachinesCorePort {
   guestLaunch(input: GuestLaunchInput): Promise<GuestLaunch>
-  /** The service stopping: its subscription relay closes. */
+  /** The service stopping: its reads stop. */
   stop(): Promise<void> | void
 }
 
@@ -687,6 +756,10 @@ export const SHARED_MACHINES_OFF: SharedMachinesCorePort = { guestLaunch: async 
 /** A Harness OS computer managed from the owner's phone: whether it runs Harness OS, its update, and its Wi-Fi,
  *  in the edge host (services/osDevice.ts). */
 export const OS_DEVICE_REQUESTS = ['os_device'] as const
+/** Add-ons for a device that is this Harness machine (lib/autonomous-device/machineAddons.ts): the owner's machines
+ *  read what it published and propose to it, each proposal stamped with the machine it came from; and its own
+ *  service's routes of the door (`SERVICE_HTTP_ROUTES`). */
+export const MACHINE_ADDON_REQUESTS = ['machine_addon', 'machine_addons_http'] as const
 /**
  * Models (services/models.ts).
  *
@@ -696,13 +769,13 @@ export const OS_DEVICE_REQUESTS = ['os_device'] as const
  * (`Asker`). Their handshake, `grid_fleet_capabilities`, is still the socket's: the Grid harness runs a
  * command only after it and reads an answer without its protocol as "update Harness", which a models
  * service that is down must not make it say.
- * The saved APIs and the Codex profiles came out of the socket's switch (launchTargetRequests).
+ * The saved APIs came out of the socket's switch (launchTargetRequests).
  */
 export const MODELS_REQUESTS = [
   'grid_models_list', 'models_list',
   'grid_fleet_models_list', 'grid_fleet_model_download', 'grid_fleet_model_start', 'grid_fleet_model_stop',
   'grid_fleet_run', 'grid_fleet_cancel',
-  'api_connections', 'codex_profiles_list', 'codex_profile_link',
+  'api_connections',
 ] as const
 
 const MINUTE = 60_000
@@ -717,7 +790,7 @@ const MINUTE = 60_000
  * - Grid's set-up installs `grid` on first use (its installer is given ten minutes, `gridInstall.ts`),
  *   hands it this machine's sign-in and makes the account's grid: a Set up, a Get, a Use, `ensure` and
  *   a move onto a grid model (`moveTarget`) each wait for it.
- * - A launch target, the private grid's name and the lists each run a few `grid` calls of up to 30 s.
+ * - A launch target and the private grid's name each run a few `grid` calls of up to 30 s.
  * - The Store's install and update set up a harness's toolchain: minutes.
  *
  * A grid or saved-API launch (`gridLaunch`) is built from what models has in hand, and a saved API's target
@@ -725,11 +798,15 @@ const MINUTE = 60_000
  * how long a launch on one can wait. A launch on the engine's own login asks models nothing.
  */
 export const LONG_ANSWERS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+  // Fifty GitHub reads, four at a time, each with an eight-second subprocess deadline.
+  projects: { git_pull_requests_status: 120_000 },
+  // The device's own service waits up to 20 s for its next proposal (lib/autonomous-device/machineAddons.ts).
+  machineAddons: { machine_addon: 30_000 },
   models: {
     grid_fleet_run: GRID_FLEET_MAX_TIMEOUT_MS + MINUTE,
     grid_fleet_models_list: 15 * MINUTE, grid_fleet_model_download: 15 * MINUTE, grid_fleet_model_start: 15 * MINUTE,
     ensure: 15 * MINUTE, moveTarget: 15 * MINUTE,
-    launchTarget: 3 * MINUTE, privateGridName: 2 * MINUTE, lists: 2 * MINUTE,
+    launchTarget: 3 * MINUTE, privateGridName: 2 * MINUTE,
   },
   store: { dsh_install: 30 * MINUTE, dsh_update: 30 * MINUTE, dshMaterialize: 6 * MINUTE },
   // A cloud agent's maker answers on its own time: Fo's reply waits 40 s, and a busy Fo is retried for half a
@@ -738,6 +815,13 @@ export const LONG_ANSWERS: Readonly<Record<string, Readonly<Record<string, numbe
   // A guest's first harness makes their OS account (`dscl`, a home); turning guest access on waits on the
   // owner at the admin prompt, which gives up after ten minutes (lib/guestHelperInstall.ts).
   sharedMachines: { guestLaunch: 2 * MINUTE, shared_machines: 11 * MINUTE },
+  // An agent's browser command runs up to 70 s (navigation's 60 s and the 10 s the service gives a call more), after
+  // those before it, and `harness browser` waits at most 75 s: the core waits longer, so the agent reads its own
+  // `<command> timed out` rather than an unavailable service.
+  agentBrowser: { agent_browser_run: 80_000 },
+  // A removal first moves the account's agents to System default: its running ones' switches, 2 minutes at most, then its
+  // stopped ones, 2 more, then its sign-out, 25 s (services/accounts.ts `leave`, #5895).
+  accounts: { accounts_remove: 5 * MINUTE },
 }
 
 /** The orchestrator (services/orchestrator.ts): its projects, for the apps and for the agents it runs. */
@@ -764,21 +848,29 @@ export const CLOUD_REQUESTS = ['cloud_transcript', 'cloud_send', 'cloud_agents']
  * answers it, and checks each): the agents as the apps are shown them (`shown`) and how an agent's shell reaches
  * this daemon (`daemon`), which its roster and its `harness send` read; the account signed in here (`account`, its id
  * and email, which the core reads: `accountIdentity`); the account's backend, only the routes of
- * `MESSAGES_BACKEND_ROUTES` (`backend`): its tabs and their leaders, and shared tabs' shares, rosters, invitations, members and moves; its
+ * `MESSAGES_BACKEND_ROUTES` (`backend`): its tabs, and shared tabs' shares, rosters, invitations, members and moves; its
  * log's change notice for the windows (`windows`, only `MESSAGES_WINDOW_FRAME`); which of its typed deliveries may be
  * written (`writable`); and shared tabs' keys, which the gateway holds (`tab_key`, one `TabKey` method a call,
  * lib/tabKeyWire.ts), and their relay, whose sockets the gateway holds too (`tab_relay`, one `TabRelay` method a call,
  * lib/tabRelayWire.ts); and that a shared tab's roster changed here (`observers`), which the core hands to Share as
- * `harness_share_rosters`, so that a member removed stops watching this computer's harnesses at once. It writes turns into agents (core/deliveries.ts, `TURN_DELIVERERS`) and hears the account's
+ * `harness_share_rosters`, so that a member removed stops watching this computer's harnesses at once; and its counters
+ * (`count`, only those of lib/serviceMetrics.ts `SERVICE_METRICS`), as every service hands them on: `harness keys`'
+ * commands, sent and refused, on the sending computer (an exception to the core audit's rule 5, for input, with the
+ * key door: docs/design/2026-11-12-core-audit.md section 5). It writes turns into agents (core/deliveries.ts, `TURN_DELIVERERS`) and hears the account's
  * `desk_changed`. The questions the experiment asked are answered as they were, so a core of either version answers
  * the process of the other (harnessd/services.ts); a core from before `account` answers it `UNKNOWN_QUERY`, and shared
  * tabs are then unavailable while the rest of Agent Messages runs on.
  */
-export const MESSAGES_QUERIES = ['writable', 'shown', 'daemon', 'account', 'backend', 'windows', 'tab_key', 'tab_relay', 'observers', 'activity'] as const
+export const MESSAGES_QUERIES = ['writable', 'shown', 'daemon', 'account', 'backend', 'windows', 'tab_key', 'tab_relay', 'observers', 'activity', 'count'] as const
 /** Each id as the backend makes it: a shared tab's (24 hex), a desk tab's, an invitation's (a UUID) and an account's. */
 const SHARED_TAB = '[a-f0-9]{24}', DESK_TAB = '[A-Za-z0-9_-]{1,64}', USER = '[A-Za-z0-9_-]{1,128}'
-const INVITE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
-const route = (method: string, path: string) => ({ method, path: new RegExp(`^/api/agent-messages${path}$`) })
+/** A UUID as `randomUUID` and the backend write one: an invitation's id, a share's and a link's. */
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+/** A backend route a service in its own process may call through the core's sign-in: one method and a whole path. */
+export interface BackendRoute { method: string; path: RegExp }
+const routeAllowed = (routes: readonly BackendRoute[], method: unknown, path: unknown): boolean =>
+  typeof method === 'string' && typeof path === 'string' && routes.some((r) => r.method === method && r.path.test(path))
+const route = (method: string, path: string): BackendRoute => ({ method, path: new RegExp(`^/api/agent-messages${path}$`) })
 /**
  * The backend routes Agent Messages in its process may call through the core's sign-in (`backend`), by method and
  * whole path, and no others (backend/src/routes/agentMessages.ts). Its process holds no credential: the core signs
@@ -787,24 +879,20 @@ const route = (method: string, path: string) => ({ method, path: new RegExp(`^/a
  * route. Shared tabs' were refused by the one GET this allowed before, which left every share action failing in the
  * edge host, where Agent Messages runs.
  */
-export const MESSAGES_BACKEND_ROUTES: ReadonlyArray<{ method: string; path: RegExp }> = [
+export const MESSAGES_BACKEND_ROUTES: readonly BackendRoute[] = [
   route('GET', ''),
   route('GET', '/shares'),
   route('PUT', `/shares/${DESK_TAB}/roster`),
   route('POST', `/shares/${SHARED_TAB}/invites`),
   route('GET', '/invites'),
-  route('DELETE', `/invites/${INVITE}`),
-  route('POST', `/invites/${INVITE}/accept`),
+  route('DELETE', `/invites/${UUID}`),
+  route('POST', `/invites/${UUID}/accept`),
   route('DELETE', `/shares/${SHARED_TAB}/members/${USER}`),
   route('DELETE', `/shares/${SHARED_TAB}`),
   route('POST', `/shares/${SHARED_TAB}/move`),
-  // A desk tab's setting: its leader, which the person chooses for a shared tab from any computer of the account
-  // (sharedTabs.ts `setLeader`). The computer that shares the tab signs the roster that follows it.
-  route('PATCH', `/tabs/${DESK_TAB}`),
 ]
 /** Whether Agent Messages in its process may make this backend call (`MESSAGES_BACKEND_ROUTES`). */
-export const messagesBackendAllowed = (method: unknown, path: unknown): boolean =>
-  typeof method === 'string' && typeof path === 'string' && MESSAGES_BACKEND_ROUTES.some((r) => r.method === method && r.path.test(path))
+export const messagesBackendAllowed = (method: unknown, path: unknown): boolean => routeAllowed(MESSAGES_BACKEND_ROUTES, method, path)
 export const MESSAGES_WINDOW_FRAME = 'messages_changed'
 /** Shared tabs changed on this computer (a roster, an invitation, an alert, a notice, a waiting request or the
  *  untrusted list): the windows read `shares` again. Only a revision: what changed is read, never pushed. */
@@ -824,29 +912,57 @@ export const MESSAGES_WINDOW_FRAMES: readonly string[] = [MESSAGES_WINDOW_FRAME,
  *
  * Adding one: its service (`start<Name>(core, ports)`, returning its requests' handlers) and its process's
  * runner (`SERVICE_RUNNERS`, src/serviceProcess.ts); its process (`SERVICE_HOSTS`, `onDemand: true`); its
- * entry here; and its start for the core's own process (services/inline.ts `EXPERIMENT_STARTS`). Removing
- * one is deleting those.
+ * entry here; the backend routes it may call (`EXPERIMENT_BACKEND_ROUTES`, `[]` for none); and its start for the
+ * core's own process (services/inline.ts `EXPERIMENT_STARTS`). Removing one is deleting those.
  */
 export const EXPERIMENTS: Readonly<Record<string, { requests: readonly string[]; state: readonly string[] }>> = {
   orchestrator: { requests: ORCHESTRATOR_REQUESTS, state: ['orchestrator/*.json'] },
   // Its invitations and links: a harness was shared from here. Or a shared tab held here (Agent Messages' file): the
   // observers its members are granted are derived and renewed by Share, and taken back once one leaves.
-  sharing: { requests: SHARE_REQUESTS, state: ['harness-shares.json', 'harness-collaboration.json', 'agent-messages/shared-tabs.json', 'super-tabs/host-*.json'] },
+  sharing: { requests: SHARE_REQUESTS, state: ['harness-shares.json', 'harness-collaboration.json', 'agent-messages/shared-tabs.json'] },
   // Request-only, on from its first request until the daemon stops: another machine's Memories pane asks, and
   // the package's own files are its state.
   memory: { requests: MEMORY_REQUESTS, state: [] },
   // Request-only too: it keeps nothing, and asks Jev only when a client asks it.
   router: { requests: ROUTER_REQUESTS, state: [] },
-  superTabs: { requests: SUPER_TAB_REQUESTS, state: ['super-tabs/host-*.json'] },
   // Cloud agents. Its harnesses: one was started here, and is watched again as the daemon starts. A New Harness
   // for one, an answer or a message to one wakes it too (its port's calls, core/agents/cloud.ts).
   cloud: { requests: CLOUD_REQUESTS, state: ['cloud/harnesses.json'] },
 }
 
+const each = (methods: readonly string[], path: RegExp): BackendRoute[] => methods.map((method) => ({ method, path }))
+/**
+ * The backend routes each experiment in its process may call through the core's sign-in (`backend`,
+ * core/experimentQueries.ts), and no others. Its process holds no credential: the core signs each call, so a route left
+ * open here is a route any code in that process could call as the account. Until the audit of 2026-11-12 every path
+ * under `/api/` was signed for every experiment, so a process that reads other accounts' text could have read the
+ * account's device keys or the vault of its connected services.
+ * - Share: a grant's and a link's publication and removal, each by its id (sharing/owner.ts).
+ * - The router: Jev's hosted decision (lib/jev/jevClient.ts).
+ * - The orchestrator, Memories and cloud agents call none.
+ * A new experiment declares its routes here, if only `[]` (core/experimentQueries.spec.ts).
+ */
+export const EXPERIMENT_BACKEND_ROUTES: Readonly<Record<string, readonly BackendRoute[]>> = {
+  sharing: [
+    ...each(['PUT', 'DELETE'], new RegExp(`^/api/harness-shares/${UUID}$`)),
+    ...each(['PUT', 'DELETE'], new RegExp(`^/api/harness-links/${UUID}$`)),
+  ],
+  router: [{ method: 'POST', path: /^\/api\/route\/jev$/ }],
+  orchestrator: [],
+  memory: [],
+  cloud: [],
+}
+/** Whether [service], an experiment in its process, may make this backend call (`EXPERIMENT_BACKEND_ROUTES`). */
+export const experimentBackendAllowed = (service: string, method: unknown, path: unknown): boolean =>
+  routeAllowed(EXPERIMENT_BACKEND_ROUTES[service] ?? [], method, path)
+
 /** The services that may write turns into agents from a process of their own (core/deliveries.ts): the experiments,
- *  and Agent Messages, which left them for the edge host and still types a message into an idle agent. No other
- *  process may: writing into a pane is no other service's to ask. */
-export const TURN_DELIVERERS: readonly string[] = [...Object.keys(EXPERIMENTS), 'messages']
+ *  Agent Messages, which left them for the edge host and still types a message into an idle agent, and the agent
+ *  browser, which types its two lines into an agent when its person starts and stops its browser, and the devices,
+ *  which type a Needs you card's words, and plain words to an agent with a card, into a Harness pane and must hear
+ *  whether they reached it, so the dial can say the agent is busy or did not answer (#4829). No other process may:
+ *  writing into a pane is no other service's to ask. */
+export const TURN_DELIVERERS: readonly string[] = [...Object.keys(EXPERIMENTS), 'messages', 'agentBrowser', 'devices']
 
 /** The core's calls into Share: an observer's frame as the relay handed it over, the relay gone (every observer
  *  with it), and stopping it. */
@@ -877,16 +993,16 @@ export interface OrchestratorPort {
  *  end is announced; no project hears a frame; a shutdown goes on. */
 export const ORCHESTRATOR_FALLBACKS: PortFallbacks<OrchestratorPort> = { roleOf: null, frame: undefined, stop: undefined }
 
-/** The core's calls into session search: index a session at its turn boundaries, forget a purged
- *  conversation, the title it indexed for one being adopted, and stopping its sweeps. The apps' own
- *  requests (`session_search`, `session_tail`) are its `ServiceRequests`, not the core's calls. */
-export type SearchPort = Pick<SessionSearchIndex, 'touch' | 'deleteHistory' | 'session' | 'stop'> & {
+/** The core's calls into session search: index a session at its turn boundaries, the title it indexed for one
+ *  being adopted, and stopping its sweeps. A purged conversation it forgets as it hears it (`AgentLife` `purged`).
+ *  The apps' own requests (`session_search`, `session_tail`) are its `ServiceRequests`, not the core's calls. */
+export type SearchPort = Pick<SessionSearchIndex, 'touch' | 'session' | 'stop'> & {
   inspect(request: ExternalSessionRequest): Promise<ExternalSessionAnswer>
 }
 
 /** What the core gets when search fails: nothing indexed and no title. */
 export const SEARCH_FALLBACKS: PortFallbacks<SearchPort> = {
-  touch: undefined, deleteHistory: undefined, session: undefined, stop: undefined, inspect: later(externalUnavailable()),
+  touch: undefined, session: undefined, stop: undefined, inspect: later(externalUnavailable()),
 }
 
 /*
@@ -902,6 +1018,8 @@ export interface RecapSession {
   agentId: string
   /** Its display name, which a summary card carries for a machine whose tile is not loaded. */
   name?: string
+  /** Its engine (`claude`, `codex`, …): what a finished turn's tier is decided with (lib/notifyTier.ts). */
+  engine?: string
   /** Its transcript: a Claude sub-agent writes its own beside it, which a held turn end watches. */
   transcriptPath?: string
   /** An Orchestrator specialist's turn, or its director's while specialists are out: nobody's news. Said
@@ -911,13 +1029,15 @@ export interface RecapSession {
 }
 
 /** Who watches this machine's turn cards: a device at all (through the backend or on the cable), and one
- *  rendering this machine right now. */
-export interface RecapWatchers { device: boolean; active: boolean }
+ *  rendering this machine right now. `remote`: an app away from this desk (the phone, a browser) holds a session
+ *  over the relay, and hears how loudly each turn ends (`turn_summary`'s `tier`); absent from an older core. */
+export interface RecapWatchers { device: boolean; active: boolean; remote?: boolean }
 
 /** The turn lifecycle, as the core tells the recaps. */
 export type TurnLifecycle =
-  /** A session's events (a turn started, its text, its tools and sub-agents, its end), as one batch. */
-  | { kind: 'events'; session: RecapSession; events: LiveEvent[]; replay: boolean }
+  /** A session's events (a turn started, its text, its tools and sub-agents, its end), as one batch. `quiet`: the turn
+   *  that ends in this batch was started by a quiet delivery (`DeliveryOptions.quiet`); absent from an older core. */
+  | { kind: 'events'; session: RecapSession; events: LiveEvent[]; replay: boolean; quiet?: true }
   /** The core's five-second turn heartbeat, and whether the turn is verifiably working right now. */
   | { kind: 'beat'; session: RecapSession; working: boolean }
   /** The turn was cancelled: no turn end comes. */
@@ -956,28 +1076,97 @@ export const RECAPS_FALLBACKS: PortFallbacks<RecapsPort> = { lifecycle: undefine
 
 /**
  * The core's calls into the agent cleanup (services/agentCleanup.ts): what happens to the harnesses agents start.
- * Notices: the core never waits for them, and one the cleanup misses leaves a harness open, as before it.
+ * `typed` is a notice: the core never waits for it, and one the cleanup misses leaves a harness open, as before it. A
+ * harness closed or stopped it hears as every service that follows agents does (`AgentLife` `stopped`), and closes
+ * the harnesses that one started.
  */
 export interface AgentCleanupPort {
-  /** A harness was closed or stopped (`agent_close`, Stop Harness, a purge): the harnesses it started close too. */
-  closed(agentId: string): void
   /** The person typed or pasted into a harness, from a window or the phone (an agent id or a session id): one another
    *  agent started is the person's from then on. */
   typed(id: string): void
+  /** A harness is being deleted: the agent ledger's lines that keep the opening words of what it was told
+   *  (`harness tell`) are erased. The one answer a delete waits for here, and for a bounded time: false when they were
+   *  not erased, which refuses the delete. The ledger is the agent clients' file, read and locked by the cleanup and
+   *  never by the core, whose loop its lock could hold for two seconds (the audit of 2026-11-12). */
+  forgetTold(agentId: string): Promise<boolean>
   stop(): void
 }
-/** What the core gets when the cleanup fails: nothing told, and every harness left open, as before it. */
-export const AGENT_CLEANUP_FALLBACKS: PortFallbacks<AgentCleanupPort> = { closed: undefined, typed: undefined, stop: undefined }
+/** What the core gets when the cleanup fails: nothing told, every harness left open, as before it, and no delete of a
+ *  harness whose told lines it could not erase. */
+export const AGENT_CLEANUP_FALLBACKS: PortFallbacks<AgentCleanupPort> = { typed: undefined, forgetTold: later(false), stop: undefined }
 
-/** The core's calls into the DSH viewers: each harness agent's viewer server and verdict watch. */
+/**
+ * What happens to agents, as the core tells the services that follow them (core/agentLife.ts, `CoreApi.agents.follow`):
+ * one shape, where each service had a port member of its own (the viewers' attach and detach, the agent cleanup's
+ * `closed`, search's purged conversations, the agent browser's attached, stopped, deleted and moved).
+ */
+export type AgentLife =
+  /** A live agent here, as the core looked at it: created, forked, resumed, restored at a start, or seen by a scan. */
+  | { kind: 'running'; session: AgentView }
+  /** It stopped running here: a stop or any other forget, or its engine's own exit. Told to a follower that was told it
+   *  running. */
+  | { kind: 'ended'; agentId: string }
+  /** A person or an agent stopped it (`agent_close`, Stop Harness, `harness close`, a purge), told once the stop is done,
+   *  never while it can still fail. */
+  | { kind: 'stopped'; agentId: string }
+  /** Deleted for good, with every conversation it had: [sessionIds], the engine's ids of them. */
+  | { kind: 'purged'; agentId: string; sessionIds: string[] }
+  /** A new agent, [to], took the pane [from] ended in (decision 19). [guest]: [to] is a guest's. */
+  | { kind: 'taken'; from: string; to: string; guest?: true }
+
+/** How a follower hears agents run and end (`running`, `ended`). The other kinds it hears whatever it asks. */
+export interface FollowOptions {
+  /** Receive an ephemeral publication lease on each followed view; no lease is written to the registry. */
+  frames?: boolean
+  /** Told `running` at each look at an agent whose view changed since it was last told (the workspaces); with `having`,
+   *  at every look, as a harness's viewer is attached; else once each time it starts running here (core/agentLife.ts). */
+  each?: boolean
+  /** Only the agents whose row has each of these fields set (the viewers: `dsh`). At most `FOLLOW_HAVING_MAX`. */
+  having?: readonly string[]
+  /** false: never told `running` or `ended` (search, the agent cleanup). */
+  running?: boolean
+}
+/** The most fields a follower may ask an agent's row to have. */
+export const FOLLOW_HAVING_MAX = 4
+/** The kinds a service in its own process must not miss while it is down: held for it until it hears them, for the
+ *  services its process says hear them (harnessd/services.ts `hears`). */
+export type { HeldAgentLife } from '../harnessd/services.js'
+
+/**
+ * The core's stream calls into the agent browser (services/agentBrowser.ts). Display fields use the generic publisher;
+ * what happens to its agents it hears as every service that follows agents does
+ * (`AgentLife`).
+ */
+export interface AgentBrowserPort {
+  /** A viewer's frame of a browser's stream (`agent_browser_open`, `agent_browser_ack`, `agent_browser_close`), from the
+   *  connection [connId]; an open with who asked as the core established it, and an ack or a close with nobody, as the
+   *  stream's own. The stream is the service's (services/agentBrowser/streams.ts): the core passes frames on and
+   *  answers back (core/browserStreams.ts). False when nobody took it. */
+  stream(connId: string, type: string, payload: Record<string, unknown>, asker?: Asker): boolean
+  /** A viewer's bytes for its stream: its keys and mouse, as VNC writes them. The core passes them on only from the
+   *  connection it holds the stream for (core/browserStreams.ts), and names the stream alone. False when they did not
+   *  reach the service: the core then ends the stream. */
+  streamInput(streamId: string, bytes: Uint8Array): boolean
+  /** A viewer's connection ended: its streams end. */
+  streamClosed(connId: string): void
+  /** The gateway's word on the route a remote stream took (`GatewayEvents.browserRoute`), or null: the route went
+   *  away, and the stream ends with it. */
+  streamRoute(streamId: string, route: BrowserRoute | null): void
+  /** The backend refused one of this machine's relayed browser frames: every stream that may be on the relay ends. */
+  streamTransportError(): void
+  /** The viewer's transport refused one of the stream's frames: a hole in its screen, so it ends. */
+  streamRefused(streamId: string): void
+  stop(): void
+}
+
+/** What the core gets when the agent browser fails: frames without a browser, and no stream taken. */
+export const AGENT_BROWSER_FALLBACKS: PortFallbacks<AgentBrowserPort> = {
+  stream: false, streamInput: false, streamClosed: undefined, streamRoute: undefined, streamTransportError: undefined, streamRefused: undefined, stop: undefined,
+}
+
+/** The core's calls into the DSH viewers: each harness agent's viewer server and verdict watch. Which agents have
+ *  one they hear as every service that follows agents does (`AgentLife`, `VIEWERS_FOLLOW`). */
 export interface ViewersPort {
-  /** Start the agent's viewer and verdict watch when it has a DSH. Idempotent: called on every
-   *  observation of the agent. */
-  attach(session: RegisteredSession): void
-  /** Stop them: the agent was forgotten. */
-  detach(agentId: string): void
-  /** What the agent's frame says about its DSH: its name, its viewer and its verdict. */
-  frameContext(session: RegisteredSession): AgentDshContext | null
   /** Where the windows' viewer pane for the agent forwards to. */
   forwardingUrl(agentId: string): string | null
   /** Stop every viewer and watch, for a restart or a shutdown. */
@@ -993,15 +1182,19 @@ export interface ViewersPort {
   closed(connId?: string): void
 }
 
+/** How the viewers follow agents (core/agentLife.ts), in their process and in the core's: each agent with a harness at
+ *  every look at it, as its viewer was attached, since a look may be the first to find its harness and a viewer follows
+ *  its harness's update; and its end. */
+export const VIEWERS_FOLLOW: FollowOptions = { each: true, having: ['dsh'], frames: true }
+
 /** What a client is told for a surface the viewers cannot render while they are off or failing. */
 export const VIEWERS_UNAVAILABLE = { error: 'SERVICE_UNAVAILABLE', service: 'viewers', retryable: true }
 
-/** What the core gets when the viewers fail: agents' frames carry no DSH context and the windows
- *  no viewer, a client's viewer stream is refused at once (core/viewerStreams.ts) and its surface
+/** What the core gets when the viewers fail: no new forwarding target, a client's viewer stream is refused at once (core/viewerStreams.ts) and its surface
  *  answered unavailable, and a restart or shutdown goes on. Their process on demand, before it has
  *  first connected, holds a stream and a surface while it starts instead (core/viewersLink.ts). */
 export const VIEWERS_FALLBACKS: PortFallbacks<ViewersPort> = {
-  attach: undefined, detach: undefined, frameContext: null, forwardingUrl: null, stop: later(undefined),
+  forwardingUrl: null, stop: later(undefined),
   stream: false, surface: later(VIEWERS_UNAVAILABLE), closed: undefined,
 }
 
@@ -1040,9 +1233,6 @@ export interface ModelsPort {
   apiTarget(request: { connectionId: string; model: string }): Promise<{ target: GridLaunchOverride; apiBase: string } | { detail: string }>
   /** The account's private grid: the backend's word, else what this machine works out; null for none. */
   privateGridName(): Promise<string | null>
-  /** What `grid_models_changed` tells the windows: the list as a window that draws row state reads it,
-   *  and as one that does not. */
-  lists(): Promise<{ plain: Record<string, unknown>; rowState: Record<string, unknown> }>
   /** The machine list the core just read (null when signed out): which of the account's other computers
    *  seem offline, for the models only they serve. */
   machines(body: Record<string, unknown> | null, computerId: string): void
@@ -1053,12 +1243,12 @@ export interface ModelsPort {
 /**
  * What the core gets when models fails: grid set-up, every target and every grid or saved-API launch answered
  * with an error (a create on a grid model answers GRID_UNAVAILABLE, and so does a relaunch on one), frames with no
- * note and no prewarm, the private grid as the backend said it or none, and no push of the lists. A launch on the
- * engine's own login never asks models.
+ * note and no prewarm, and the private grid as the backend said it or none. A launch on the engine's own login
+ * never asks models.
  */
 export const MODELS_FALLBACKS: PortFallbacks<ModelsPort> = {
   ensure: later(FAIL), annotation: null, prewarm: undefined, launchTarget: later(FAIL), moveTarget: later(FAIL), moved: undefined,
-  gridAssignments: later(FAIL), gridLaunch: later(FAIL), apiTarget: later(FAIL), privateGridName: later(null), lists: later(FAIL), machines: undefined, signedOut: undefined,
+  gridAssignments: later(FAIL), gridLaunch: later(FAIL), apiTarget: later(FAIL), privateGridName: later(null), machines: undefined, signedOut: undefined,
 }
 
 /** What the core calls while `ports.models` is null (models is off): its fallbacks' answers. */
@@ -1073,7 +1263,6 @@ export const MODELS_OFF: ModelsPort = {
   gridLaunch: () => Promise.reject(new ServiceUnavailableError('models')),
   apiTarget: () => Promise.reject(new ServiceUnavailableError('models')),
   privateGridName: async () => null,
-  lists: () => Promise.reject(new ServiceUnavailableError('models')),
   machines: () => {},
   signedOut: () => {},
 }
@@ -1099,15 +1288,78 @@ export const MONITOR_OFF: MonitorPort = {
   storage: async () => new Map(),
 }
 
-/** The core's calls into workspaces: name made-up worktree branches after their sessions, on each
- *  terminal-title pass, and sweep the worktrees nothing uses, when the core says it is time. */
-export interface WorkspacesPort {
-  nameBranches(): void
-  sweepUnused(): void
+/** The core's call into connected services (services/connectors.ts), as an agent launches on a profile home (a Claude
+ *  profile or Codex profile other than the default): that agent reads that home's MCP config, not the default's, so the
+ *  connections' entries are written there first (lib/connectors/agents.ts `syncProfileHome`). The edge host does it, so
+ *  the core loads neither the connections nor Codex's profile discovery, and never waits on the vault's lock in line. */
+export interface ConnectorsPort {
+  /** The connections written into [folder]'s config: none for a default home, or a folder that is no profile here. */
+  syncProfileHome(engine: 'claude' | 'codex', folder: string): Promise<string[]>
 }
 
-/** What the core gets when workspaces fails: branches keep their names and nothing is swept. */
-export const WORKSPACES_FALLBACKS: PortFallbacks<WorkspacesPort> = { nameBranches: undefined, sweepUnused: undefined }
+/** What the core gets when connected services fail or are off: nothing written, the entries the profile's config
+ *  already holds kept as they are, and the launch goes on. */
+export const CONNECTORS_FALLBACKS: PortFallbacks<ConnectorsPort> = { syncProfileHome: later([]) }
+
+/** What the core calls while `ports.connectors` is null (connected services are off): its fallbacks' answer. */
+export const CONNECTORS_OFF: ConnectorsPort = { syncProfileHome: async () => [] }
+
+/** The folder git made for a create (`WorkspacesPort.prepareFolder`), with what its every relaunch needs and, for a clone,
+ *  the SSH alias it got in through; or why not, in the create's own code and words (`access: 'denied'`: GitHub refused
+ *  every way in, which the apps say in their own words). */
+export type PreparedFolder = { ok: true; cwd: string; scmLaunchRecord?: ScmLaunchRecord; clonedVia?: { alias: string } }
+  | { ok: false; error: string; detail: string; access?: 'denied' }
+/** A worktree reviewed for its removal (`WorkspacesPort.reviewWorktree`), or why it may not be removed. */
+export type WorktreeAnswer = { ok: true; review: WorktreeReview } | { ok: false; reason: string }
+
+/**
+ * The core's calls into workspaces (services/workspaces.ts), the folders agents work in. Each runs git, and git runs in
+ * the edge host, never in the core (the audit of 2026-11-12): the folder a create asks git for (a clone, a worktree, the
+ * folder itself on another branch), a harness's worktree read and removed at a purge, and the made-up worktree branches
+ * named after their sessions, on each terminal-title pass. No worktree is removed on a timer (#4166, #711): the daemon
+ * swept clean, week-idle ones twice a day, including those their person chose to keep and the gitignored files in them.
+ * A refusal is an answer, never a throw, which would count against the service and could switch it off.
+ */
+export interface WorkspacesPort {
+  stop(): void
+  nameBranches(): void
+  /** Whether it can make a folder now: a create waits for it (held) while it cannot, rather than failing for the moment a
+   *  restart takes. */
+  ready(): boolean
+  /** The folder git makes for a create. `cloneFallback`: the computer owner's own start, which may try every way this
+   *  computer reaches GitHub (lib/gitProjectFolder.ts); a start whose address someone else chose never picks the owner's
+   *  accounts. */
+  prepareFolder(project: GitProjectFolder, options: { cloneFallback: boolean }): Promise<PreparedFolder>
+  /** Where a harness works, for Inspect: a worktree, the main checkout or a plain folder; null when nothing answered.
+   *  [others]: the folders every other harness here works in, live or stopped. */
+  describeWorkspace(target: WorkspaceTarget, others: readonly string[]): Promise<WorkspaceInspection | null>
+  /** A harness's linked worktree, reviewed for its removal: its path, branch, changes and the signature the removal is
+   *  held to. */
+  reviewWorktree(target: WorkspaceTarget, others: readonly string[]): Promise<WorktreeAnswer>
+  /** Removes a reviewed worktree, only while it is still exactly what was reviewed. Never its branch. */
+  removeWorktree(review: WorktreeReview, target: WorkspaceTarget, others: readonly string[], discardChanges: boolean): Promise<{ ok: true } | { ok: false; reason: string }>
+}
+
+/** What a create and a purge say when workspaces did not answer: down, restarting, switched off, or too old to know. */
+export const WORKSPACES_UNAVAILABLE = 'Harness\'s workspaces service did not answer. Try again in a moment.'
+const FOLDER_UNAVAILABLE: PreparedFolder = { ok: false, error: 'SERVICE_UNAVAILABLE', detail: `Could not make the project folder. ${WORKSPACES_UNAVAILABLE}` }
+const REVIEW_UNAVAILABLE: WorktreeAnswer = { ok: false, reason: `The worktree could not be checked. ${WORKSPACES_UNAVAILABLE}` }
+const REMOVAL_UNAVAILABLE = { ok: false as const, reason: `The worktree was kept. ${WORKSPACES_UNAVAILABLE}` }
+
+/** What the core gets when workspaces fails: branches keep their names, a create waits for its folder, and nothing of a
+ *  worktree is read or removed. */
+export const WORKSPACES_FALLBACKS: PortFallbacks<WorkspacesPort> = {
+  stop: undefined,
+  nameBranches: undefined, ready: false, prepareFolder: later(FOLDER_UNAVAILABLE), describeWorkspace: later(null),
+  reviewWorktree: later(REVIEW_UNAVAILABLE), removeWorktree: later(REMOVAL_UNAVAILABLE),
+}
+
+/** What the core calls while `ports.workspaces` is null (workspaces off): its fallbacks' answers. */
+export const WORKSPACES_OFF: WorkspacesPort = {
+  stop: () => {},
+  nameBranches: () => {}, ready: () => false, prepareFolder: async () => FOLDER_UNAVAILABLE, describeWorkspace: async () => null,
+  reviewWorktree: async () => REVIEW_UNAVAILABLE, removeWorktree: async () => REMOVAL_UNAVAILABLE,
+}
 
 /** The core's calls into Agent Messages: whether one of its typed deliveries (a `team:` id) may still be written,
  *  asked in line as it is written (core/input.ts); and that the core's copy of the account's switch changed
@@ -1158,6 +1410,45 @@ export const CLOUD_FALLBACKS: PortFallbacks<CloudPort> = { create: later(CLOUD_D
 
 /** What a delivered turn answers: delivered, or refused with the machine's name and a reason a person can read. */
 export type SendResult = { ok: true } | { ok: false; machine: string; reason: string }
+
+/** One candidate, as the window draws it in the picker. */
+export interface RouteCandidate {
+  agentId: string
+  /** Which machine to open the pane on. Names are for reading; this is for acting. */
+  machineId: string
+  name: string
+  /** Which computer it runs on. The list spans every machine, and two agents called "api" on two of them
+   *  are otherwise the same row twice. */
+  machine: string
+  /** What it was last doing — the line under the name when the window has to ask. */
+  recent: string
+  /** Which CLI it runs on — 'claude', 'codex', … The window draws the same engine mark its rail does, so
+   *  a row in the picker and the same agent in the rail are recognisably one thing. */
+  engine: string
+  /** How well the router thought this one fits, 0..1. DISPLAY ONLY — the pick is [RouteAnswer.agentId]
+   *  and the number that gates it is [RouteAnswer.confidence]. 0 means the router said nothing about
+   *  this candidate, which the window draws as no bar rather than as an empty one. */
+  confidence: number
+}
+
+export interface RouteAnswer {
+  agentId: string
+  machineId: string
+  name: string
+  confidence: number
+  reason: string
+  /** The best few, most confident first. Only read when the window decides to ask. */
+  candidates: RouteCandidate[]
+  /** How many agents were weighed, and across how many computers — what the window shows while it waits.
+   *  The candidate list is capped, so this is the only place that says whether the right agent was even
+   *  in the running. */
+  weighed: number
+  machines: number
+  /** 'model' when a classifier answered, 'heuristic' when name matching stood in for it. Both land on a
+   *  low confidence by design; this is what lets the window say WHICH happened instead of showing the
+   *  same sentence for a router that was unsure and one that never ran. */
+  via: string
+}
 /** What a fork answers: the new agent's id, or why not. */
 export type ForkResult = { ok: true; agentId: string } | { ok: false; error: string; detail?: string }
 
@@ -1189,19 +1480,22 @@ export interface WindowFocus {
   form: { machineId: string; connId: string } | null
 }
 
-/** A window's answer to a spoken task it was offered (`voice_route_reply`). */
-export type VoiceRouteReply = { t: 'taken' } | { t: 'sent'; agentId: string } | { t: 'cancelled' }
 
-/** The Devices tab (services/devices.ts): the devices on this computer, and a device's settings. Only
- *  the owner, on this computer or through the owner's own app, may manage them. */
-export const DEVICES_REQUESTS = ['harness_devices_list', 'harness_device_settings', 'pet_preview', 'pet_apply', 'pet_reset', 'pet_status'] as const
+/** The devices' requests (services/devices.ts): the Devices tab's, the devices on this computer and a device's settings,
+ *  which only the owner, on this computer or through the owner's own app, may manage; a window's frames; and the cards
+ *  between the account's computers. */
+export const DEVICES_REQUESTS = ['harness_devices_list', 'harness_device_settings', 'pet_preview', 'pet_apply', 'pet_reset', 'pet_status',
+  // A window's frames they answer (`SERVICE_WS_FRAMES`): ⌘K's, and its answer to a spoken task.
+  'devices_ws',
+  // The cards between the account's computers (services/devicesNotices.ts): from another of them alone, sealed.
+  'notice_post', 'notice_answer', 'notice_close'] as const
 
 /**
  * The core's calls into the devices: what the windows on this computer said that the dial follows, the
- * cards every device is sent, ⌘K, and stopping. Every one is a notice or a request the core never waits
- * on in line: across a process, a hung devices process answers the fallbacks, never a frozen core.
+ * cards every device is sent, ⌘K, the mod's poll (core/deviceHookCalls.ts), and stopping. Every one is a notice or a request the core never waits on in line: across a process, a hung
+ * devices process answers the fallbacks, never a frozen core.
  */
-export interface DevicesPort {
+export interface DevicesPort extends DeviceHookPort {
   /** A frame bound for the devices (`commander_event`, `commander_question`, `commander_question_close`):
    *  every one the core sends the Wi-Fi devices, as it is sent, so a dial cannot drift from them. */
   card(frame: Record<string, unknown>): void
@@ -1221,13 +1515,12 @@ export interface DevicesPort {
   windowFocus(focus: WindowFocus): void
   /** A window's answer to a bridge's ask. */
   windowReply(kind: 'selection' | 'visit' | 'form', connId: string, machineId: string, payload: Record<string, unknown>): void
-  /** A window's answer to a spoken task it was offered. */
-  voiceReply(voiceId: string, reply: VoiceRouteReply): void
   /** A window left. */
   windowGone(connId: string): void
-  /** ⌘K: which agent a typed task belongs to, on any of the owner's machines. */
+  /** ⌘K from the owner's app away from this desk (lib/ownerCommands.ts): which agent a typed task belongs to, on any of
+   *  the owner's machines. A window's comes as its frame (`SERVICE_WS_FRAMES`). */
   routeTask(text: string): Promise<RouteAnswer>
-  /** ⌘K's send: the turn delivered on the agent's own machine, or refused with why. */
+  /** Its send: the turn delivered on the agent's own machine, or refused with why. */
   routeSend(agentId: string, text: string): Promise<SendResult>
   /** The Wi-Fi device borrowing the dial's walk along the desk, through the core (`CoreApi.wifi.stepFocus`). */
   stepFocus(direction: 'next' | 'previous', currentAgentId?: string): Promise<{ machineId: string; agentId: string } | 'no_agents'>
@@ -1237,22 +1530,31 @@ export interface DevicesPort {
   engines(engines: string[]): void
   /** Whether a device watches through the backend: the voice router keeps its worker warm meanwhile. */
   commanders(connected: boolean): void
+  /** A paneless agent's hook event, checked by the core and kept nowhere in it; false when the devices did not take it
+   *  (not connected), so the core counts it lost. */
+  observed(event: ObservedEvent): boolean
   /** Let go of the serial ports and the lane, for a restart or a shutdown. */
   stop(): Promise<void>
 }
 
 const DEVICES_UNAVAILABLE = 'the devices service is unavailable'
+/** ⌘K's pick, and its send, while the devices give no answer: no agent picked, nothing sent. */
+const UNROUTED: RouteAnswer = { agentId: '', machineId: '', name: '', confidence: 0, reason: DEVICES_UNAVAILABLE, candidates: [], weighed: 0, machines: 0, via: '' }
+const UNSENT: SendResult = { ok: false, machine: '', reason: DEVICES_UNAVAILABLE }
 
 /**
  * What the core gets when the devices fail: the dial and the window bridges hear nothing, ⌘K says so,
- * picking no agent and sending nothing, the Wi-Fi device finds no desk to walk, and a shutdown goes on.
+ * picking no agent and sending nothing, the Wi-Fi device finds no desk to walk, the mod's poll is
+ * refused, so the mod asks again in a minute, and a shutdown goes on.
  */
 export const DEVICES_FALLBACKS: PortFallbacks<DevicesPort> = {
   card: undefined, desk: undefined, swarms: undefined, unread: undefined, appFocus: undefined, seen: undefined,
-  settings: undefined, windowFocus: undefined, windowReply: undefined, voiceReply: undefined, windowGone: undefined,
-  routeTask: later({ agentId: '', machineId: '', name: '', confidence: 0, reason: DEVICES_UNAVAILABLE, candidates: [], weighed: 0, machines: 0, via: '' }),
-  routeSend: later({ ok: false, machine: '', reason: DEVICES_UNAVAILABLE }),
-  stepFocus: later('no_agents'), scroll: undefined, engines: undefined, commanders: undefined, stop: later(undefined),
+  settings: undefined, windowFocus: undefined, windowReply: undefined, windowGone: undefined,
+  routeTask: later(UNROUTED), routeSend: later(UNSENT),
+  stepFocus: later('no_agents'), scroll: undefined, engines: undefined, commanders: undefined, observed: false,
+  // Off, not an empty hold: the mod asks again in a minute, not at once.
+  inboxPoll: later({ off: true }), inboxGone: undefined,
+  stop: later(undefined),
 }
 
 /*
@@ -1272,8 +1574,8 @@ export interface WifiResume {
   focus: { machineId: string; agentId: string; connId: string } | null
 }
 
-/** A receipt the device asked for by `harness device receipt`, or the service is not there to say. */
-export type WifiReceipt = { receipt: AutonomousDeviceReceipt | null } | { unavailable: true }
+/** The Wi-Fi device's routes of the door (`SERVICE_HTTP_ROUTES`): `harness device receipt` and its add-ons. */
+export const WIFI_REQUESTS = ['wifi_http'] as const
 
 /** What the core lists for the Wi-Fi device, read in line while it answers a request: the agents as it
  *  shows them, the Store's evidence on each, and whether a window is attached to show one. */
@@ -1286,7 +1588,8 @@ export interface WifiView {
 /**
  * The core's calls into the Wi-Fi device: its sessions and their requests, as the gateway hands them on,
  * and what the agents do that it follows (cards, turns, live text, its own deliveries into the panes and
- * the transcript lines that prove them). All notices but `receipt`, which a person asked for.
+ * the transcript lines that prove them). All notices: what a person asks of it (`harness device receipt`, its
+ * add-ons) are its routes (`SERVICE_HTTP_ROUTES`).
  */
 export interface WifiPort {
   /** A device session the gateway holds, as it changes (null: it lost its session). */
@@ -1317,8 +1620,6 @@ export interface WifiPort {
   appFocus(machineId: string, agentId: string | null, connId: string): Promise<void>
   /** A window opened the agent a device's Store preparation made. */
   revealed(operationId: string, agentId: string): void
-  /** `harness device receipt`: what became of one of a device's requests. */
-  receipt(deviceId: string, idempotencyKey: string): Promise<WifiReceipt>
   stop(): Promise<void>
 }
 
@@ -1335,14 +1636,13 @@ export const WIFI_OFF: CoreApi['wifi'] = {
 
 /**
  * What the core gets when the Wi-Fi device's service is off: its devices hear nothing (a request they sent
- * is unanswered, which they retry with the same key, as after a lost frame) and `harness device receipt`
- * says it is not running.
+ * is unanswered, which they retry with the same key, as after a lost frame).
  */
 export const WIFI_FALLBACKS: PortFallbacks<WifiPort> = {
   session: undefined, request: later(undefined), dropped: undefined, revoked: undefined, resume: later(undefined), card: undefined,
   turnStarted: undefined, turnEnded: undefined, stream: undefined, transcript: undefined, delivery: undefined,
   dispatched: undefined, inputStatus: undefined, agentGone: undefined, appFocus: later(undefined), revealed: undefined,
-  receipt: later({ unavailable: true }), stop: later(undefined),
+  stop: later(undefined),
 }
 
 /*
@@ -1373,6 +1673,8 @@ export interface RemoteClient {
   label: string | null
   identity: string
   direct: boolean
+  /** The machine this session's identity was paired as, when it is one of the owner's machines (`kind: 'machine'`). */
+  machineId?: string
 }
 
 /** How a remote client's frame arrived: the backend's relay, or a paired client's own P2P channel. */
@@ -1391,11 +1693,58 @@ export type BackendNotice =
 export type { LocalWindows, WindowSurface } from '../lib/windowSurfaces.js'
 import type { LocalWindows, WindowSurface } from '../lib/windowSurfaces.js'
 
+/**
+ * A request the usage report measures, as the core saw it, raw and bounded (core/usageOutcomes.ts): which request, who
+ * sent it, and what its answer said. The gateway turns it into the report's fixed counter names
+ * (gateway/usageEvents.ts, lib/productUsageSignals.ts): those names are the backend's vocabulary, which the core does not load. Nothing in it
+ * goes into a report: a launch's and an agent's ids stay in the gateway's memory, as they did when the core sent them.
+ */
+export interface UsageRequest {
+  type: string
+  /** Over the local socket, by a tool there, and the remote client's role (`web`, `device`), as the core knows them. */
+  local: boolean
+  tool: boolean
+  role: string | null
+  /** The phone said it is the phone (`usageSurface: 'phone'`). */
+  phone?: true
+  /** A person opened the list (`userAction`). */
+  userAction?: true
+  /** A launch's own facts: its durable id, the engine asked for, and whether an agent asked for it. */
+  creationId?: string
+  engine?: string
+  agentStarted?: true
+  /** A message a person's composer sent (`usageIntent: 'interactive'`), and the agent it is for. */
+  interactive?: true
+  agentId?: string
+}
+/** What an answer to it said: its error (`true` for one that is not a string), state and agent, as its reply had them. */
+export interface UsageAnswer {
+  error?: string | true
+  state?: string
+  hasAgent?: true
+  ok?: false
+  /** A refused resume's preparation check (`reason`): `null` for one that is not a string. */
+  preparation?: string | null
+  /** The created agent's id and launch, as its frame had them; `true` for an agent that is not a frame. */
+  agent?: { id?: string; launch?: { state?: string; error?: string } } | true
+  /** The service a pending launch waits for. */
+  held?: string
+  /** What became of a person's message (lib/sessionInput.ts `MessageOutcome`), which nothing else answers. */
+  message?: string
+}
+export type UsageEvent =
+  | { kind: 'request'; request: UsageRequest }
+  /** [first]: the request's first answer, the one its counters count; a later one says only what became of a launch. */
+  | { kind: 'answer'; request: UsageRequest; answer: UsageAnswer; first: boolean; elapsedMs: number }
+  /** `hn`'s own measurement of its flows (`product_observe`), as it sent it, bounded. */
+  | { kind: 'observed'; payload: Record<string, unknown> }
+
 /** What the core asks of the gateway: everything bound for a remote client, and the link's state. */
 export interface GatewayPort {
   /** Optional, fixed-name counter to the gateway; no user payload or identifier. */
   usageCounter?(metric: ProductUsageMetric): void
-  usageLaunch?(signal: ProductUsageLaunchSignal): void
+  /** A request the usage report measures, as the core saw it (core/usageOutcomes.ts): the gateway names its counters. */
+  usage?(event: UsageEvent): void
   /** Dial the backend: this daemon is signed in. */
   connect(): void
   /** Never dial: signed out, so nothing is sealed or queued for a link that will not open. */
@@ -1406,8 +1755,10 @@ export interface GatewayPort {
   /** Whether the backend link is up. */
   connected(): boolean
   /** A frame for the web audience: sealed under the group key when it carries content, queued while the
-   *  link is down. [guest]: the guest whose harness it is about, whose sessions get it sealed for each. */
-  broadcast(frame: Record<string, unknown>, guest?: string): void
+   *  link is down. [guest]: the guest whose harness it is about, whose sessions get it sealed for each.
+   *  [only]: the one session it is for, sealed for it alone, with no copy for the rest (the core has checked
+   *  that session may read it). */
+  broadcast(frame: Record<string, unknown>, guest?: string, only?: string): void
   /** A frame for the devices (the commander audience), sealed the same way. */
   commander(frame: Record<string, unknown>): void
   /** A notification for every browser signed in to the account (the user audience). */
@@ -1440,6 +1791,10 @@ export interface GatewayPort {
   deviceClient(connId: string, identity: string | null): void
   stop(): Promise<void>
 }
+
+/** The wire an agent browser's stream rides, fixed when it opens: a direct P2P link, a P2P link through TURN (billed per
+ *  GB), or the backend's relay. */
+export type BrowserRoute = 'direct' | 'turn' | 'relay'
 
 /** What the gateway tells the core. In the core's process these are calls; in the gateway's own, frames
  *  on the link the master started it with, which no other process can open. */
@@ -1486,6 +1841,12 @@ export interface GatewayEvents {
   toWindows(frame: Record<string, unknown>): void
   /** What a shared tab's relay said (`GatewayOps.tabRelay`), for Agent Messages. */
   tabFrame(event: TabFrame): void
+  /** The route an agent browser's stream opened on, which it keeps (core/browserStreams.ts): its profile and pacing. */
+  browserRoute(streamId: string, route: BrowserRoute): void
+  /** A browser stream's route went away, or one of its frames could not be sent on it: it ends. */
+  browserRouteLost(streamId: string): void
+  /** The backend refused one of this machine's relayed browser frames (`agent_browser_transport_error`). */
+  browserTransportError(): void
 }
 
 /**
@@ -1506,13 +1867,15 @@ export interface LaneSeal {
   rekey(machineId: string, payload: Record<string, unknown>): Promise<void>
   /** A frame for the machine, sealed as its session seals that type (a type it does not seal goes as it is). */
   seal(machineId: string, frame: Record<string, unknown>): Promise<LaneSealed>
-  /** A sealed frame from the machine, opened; `unreadable` when it does not open (stale, forged, garbled). */
+  /** A sealed frame from the machine, opened; `unreadable` when it does not open (stale, forged, garbled);
+   *  `unknownEpoch` when it is sealed under a group epoch none of the machine's sessions here ever held: the
+   *  far daemon restarted, and the session here is with a process that is gone. */
   open(machineId: string, frame: Record<string, unknown>): Promise<LaneOpened>
   /** The lane is done with the machine's session. */
   drop(machineId: string): void
 }
 export type LaneSealed = { frame: Record<string, unknown> } | { lost: true }
-export type LaneOpened = { frame: Record<string, unknown> } | { unreadable: true } | { lost: true }
+export type LaneOpened = { frame: Record<string, unknown> } | { unreadable: true } | { unknownEpoch: true } | { lost: true }
 /** A service with no lane of the core's: it starts no session and seals nothing, never sends in the clear. */
 export const LANE_OFF: LaneSeal = {
   hello: () => Promise.reject(new Error('no lane: this process holds no E2EE identity')),
@@ -1527,6 +1890,10 @@ export const LANE_OFF: LaneSeal = {
 export interface HttpAnswer {
   status: number
   body: Record<string, unknown>
+  /** A busy or failing answer's Retry-After, when it had one (gateway/accountHttp.ts). */
+  retryAfterMs?: number
+  /** Headers on a route's answer, only those its route declares (`ServiceHttpRoute.headers`, `answerHeaders`). */
+  headers?: Record<string, string>
 }
 
 /** What the core's status reads of the relay: the machine's E2EE fingerprint, its pairings and the one
@@ -1553,44 +1920,172 @@ export interface GatewayMachines {
   fetchedAt: number
 }
 
-/** A Wi-Fi device operation refused, with the code the device's local API answers it under. */
-export interface GatewayRefusal {
-  code: string
-  message: string
+/**
+ * A route of the local door that a service answers (core/serviceRoutes.ts): asked of it as the request `type`, which
+ * that service declares with its others, carrying the method, the target as the client sent it and the body as text.
+ * The core holds where the route goes, how long it waits, and what it answers while its service is down or does not
+ * answer in time: never what the route does.
+ */
+export interface ServiceHttpRoute {
+  /** The paths it takes, its query left out. */
+  path: RegExp
+  /** The methods it takes; another goes on to the door's own routes. Every method when absent. */
+  methods?: readonly string[]
+  /** The methods that write: the door answers one without the local header (`x-adapter-local: 1`, which a page in a
+   *  browser cannot send without a preflight the door never allows) with its 403, before its service is asked. */
+  writes?: readonly string[]
+  type: string
+  waitMs: number
+  unanswered: HttpAnswer
+  /** Headers on every answer of the route: the door's own, and its service's. */
+  headers?: Readonly<Record<string, string>>
+  /** The headers its service's answer may set, lower case; any other is not written. */
+  answerHeaders?: readonly string[]
+  /** The most of a body the door reads for it, in bytes: past it the body is empty (the door's own bound when absent). */
+  maxBodyBytes?: number
+  /** 'socket': only over the daemon's own socket (its Windows pipe). The door answers one over its TCP port with its 403
+   *  before its service is asked, and asks with `asker.door`, which no client of the local WebSocket is given. */
+  door?: 'socket'
 }
 
+/** The gateway's routes of the door (gateway/start.ts): one request, by path. */
+export const GATEWAY_REQUESTS = ['gateway_http'] as const
+
+const deviceDown = (status: number, code: string, message: string): HttpAnswer => ({ status, body: { error: { code, message } } })
+const DEVICE_LINK_DOWN = deviceDown(503, 'UNAVAILABLE', 'The Wi-Fi device link is not reachable on this computer right now. Try again.')
+
 /**
- * The daemon's own commands about the keys, which the gateway holds: `harness pair`, `unpair`,
- * `remote-password`, `link connect`, `group`, `devices`, and the Wi-Fi device's pairing. Each answers as
- * the hook server's route does; while the gateway is down, a 503.
+ * The usage report's vocabulary revision, on every answer of its route (`x-harness-usage-vocabulary`), the door's own
+ * too: the Desktop counts a name newer than revision 1 only once a proxy has announced it, since an older CLI refused a
+ * whole report for one name it did not know (gateway/accountRoutes.ts, lib/appProductUsageReport.ts), and it reads the
+ * revision off every answer, a refusal included. 2: the Desktop's frame-phase counters (`frame_slow_*`,
+ * `frame_long_collector`). 3: its Add Phone card (`ui_desktop_phone_offer_*`) and the ways Add Phone opened
+ * (`ui_desktop_add_phone_*`). 4: the card offered after work or after time away (`ui_desktop_phone_offer_after_work_*`,
+ * `ui_desktop_phone_offer_away_*`). 5: first-arrival episodes and shared-tab invitation outcomes. 6: returning-account
+ * phone offers, offer skip reasons and Add Phone pairing sources. 7: Import an agent running on this Mac
+ * (`ui_desktop_agent_import_*`, task #2379). 8: How a Team account's removal from the computer ended
+ * (`ui_desktop_team_account_removal_*`, 2026-11-10). 9: an agent's Browser panel opened (`agent_browser_opened`).
+ * 10: Hachi's window counters, gone with Hachi (#5466). 11: the Layout palette's choice
+ * (`ui_desktop_layout_chosen_*`, #5144). Raise it with each name the Desktop gates on it (`ProductHealthMeasure.vocabulary`,
+ * `ProductFlow.vocabulary`), in the pull request that lets the gateway take it.
  */
+export const APP_USAGE_VOCABULARY = 11
+export const APP_USAGE_VOCABULARY_HEADER = 'x-harness-usage-vocabulary'
+
+/** What a route of the account answers while the gateway is down or does not answer in time, as it did in the core. */
+const GATEWAY_DOWN: HttpAnswer = { status: 503, body: { error: 'GATEWAY_UNAVAILABLE' } }
+/** How long a route of the account is waited for: as a backend call through the gateway always was (core/gatewayLink.ts). */
+const ACCOUNT_WAIT_MS = 25_000
+/** A route of the account (gateway/accountRoutes.ts) that takes [methods], each but GET a write. */
+const account = (path: RegExp, methods: readonly string[]): ServiceHttpRoute =>
+  ({ path, methods, writes: methods.filter((method) => method !== 'GET'), type: 'gateway_http', waitMs: ACCOUNT_WAIT_MS, unanswered: GATEWAY_DOWN })
+/** How long a pairing may take: the code is typed on one screen and checked over the relay, round by round. */
+export const PAIR_WAIT_MS = 120_000
+/** A route of the keys (gateway/keyRoutes.ts) that takes [method], [local] when it needs the local header; waited for as
+ *  the gateway's calls always were (core/serviceLinks.ts, 30 s). */
+const keys = (path: RegExp, method: string, local: boolean, waitMs = 30_000): ServiceHttpRoute =>
+  ({ path, methods: [method], ...(local ? { writes: [method] } : {}), type: 'gateway_http', waitMs, unanswered: GATEWAY_DOWN })
+
+/**
+ * The door's routes each service answers, the first that matches taking a request. Each says what it answered before
+ * it left the core's process, word for word, while its service is down (e2e/deviceRoutes.e2e.ts,
+ * e2e/accountRoutes.e2e.ts). The door's own checks come first (hookServer.ts, core/serviceRoutes.ts).
+ */
+export const SERVICE_HTTP_ROUTES: readonly ServiceHttpRoute[] = [
+  // The add-ons of a device that is this machine (services/machineAddons.ts): its own service's take waits up to 20 s
+  // for the next proposal (lib/autonomous-device/machineAddons.ts `TAKE_WAIT_MAX_MS`).
+  { path: /^\/api\/autonomous-device\/machine-addon\//, type: 'machine_addons_http', waitMs: 25_000,
+    unanswered: deviceDown(503, 'UNAVAILABLE', 'The add-ons of this machine are not running. See the daemon\'s log.') },
+  // A proposal not answered may have reached the device: sent again with the same key, it is sent at most once.
+  { path: /^\/api\/autonomous-device\/addon\/propose$/, type: 'wifi_http', waitMs: 5_000,
+    unanswered: deviceDown(504, 'OUTCOME_UNKNOWN', 'No answer in time: the proposal may have been sent. Retry with the same key (--key) to send it at most once.') },
+  // `harness device receipt` and what the devices publish (services/wifi.ts).
+  { path: /^\/api\/autonomous-device\/(receipt$|addon\/)/, type: 'wifi_http', waitMs: 5_000,
+    unanswered: deviceDown(503, 'UNAVAILABLE', 'The Wi-Fi device service is not running on this computer. See the daemon\'s log.') },
+  // The device's pairings and direct links, the gateway's: a pairing waits for the Wi-Fi device's service to serve (15 s)
+  // and then for its code to be checked over the direct link, round by round (two minutes); a look for devices waits
+  // for the service, and listens for three seconds.
+  { path: /^\/api\/autonomous-device\/pair\/start$/, type: 'gateway_http', waitMs: 140_000, unanswered: DEVICE_LINK_DOWN },
+  { path: /^\/api\/autonomous-device\//, type: 'gateway_http', waitMs: 45_000, unanswered: DEVICE_LINK_DOWN },
+  // The account's, through this computer's sign-in, which the gateway holds (gateway/accountRoutes.ts,
+  // e2e/accountRoutes.e2e.ts): the desk, Agent Messages' tabs, the account's name and the phone half of a sign-in.
+  account(/^\/api\/desk$/, ['GET']),
+  // A seed of the fullest desk (24 tabs of 128 panes, the longest ids) is ~2.02 MB, a realistic one ~0.95 MB: the
+  // backend's bound on the route (routes/desk.ts `OPS_BODY_LIMIT`), not the door's 256 KiB, past which a seed read
+  // empty and the Desktop sent it again forever, every later desk write behind it.
+  { ...account(/^\/api\/desk\/ops$/, ['POST']), maxBodyBytes: 2 * 1024 * 1024 },
+  account(/^\/api\/agent-messages$/, ['GET']),
+  account(/^\/api\/agent-messages\/tabs\/[A-Za-z0-9_-]{1,64}$/, ['PATCH']),
+  account(/^\/api\/auth\/me$/, ['GET', 'PATCH']),
+  account(/^\/api\/auth\/qr\/(lookup|approve|deny)$/, ['POST']),
+  // The product usage feedback, choice and reports; a busy backend's Retry-After reaches the Desktop, which waits it out.
+  account(/^\/api\/product-usage\/feedback$/, ['POST']),
+  account(/^\/api\/product-usage\/settings$/, ['GET', 'POST']),
+  { ...account(/^\/api\/product-usage\/report$/, ['POST']), maxBodyBytes: 8192,
+    headers: { [APP_USAGE_VOCABULARY_HEADER]: String(APP_USAGE_VOCABULARY) }, answerHeaders: ['retry-after'] },
+  // A machine's rename and delete, and the Store's ratings and reviews, which answers its other methods itself.
+  account(/^\/api\/machines\//, ['PATCH', 'DELETE']),
+  { path: /^\/api\/store\//, writes: ['PUT', 'DELETE'], type: 'gateway_http', waitMs: ACCOUNT_WAIT_MS, unanswered: GATEWAY_DOWN },
+  // Add Phone's code, which signs a phone in to this account: the one route whose answer is a credential. Not the local
+  // header, which any process here can send, but the daemon's own socket, where the filesystem said who this is; another
+  // account on a shared computer reaches the port, never the socket.
+  { ...account(/^\/api\/auth\/handoff$/, ['POST']), door: 'socket' },
+  // Set up Intern 3's ticket, which signs a headless box in to this account: a credential too, behind the same door.
+  { ...account(/^\/api\/auth\/box\/ticket$/, ['POST']), door: 'socket' },
+  // The keys, which the gateway holds (gateway/keyRoutes.ts, e2e/keyRoutes.e2e.ts): `harness pair`, `pairings`, `unpair`,
+  // `remote-password`, `link connect`'s mutual half, `group`, `devices` and the window's Devices list.
+  keys(/^\/api\/pair$/, 'POST', true, PAIR_WAIT_MS),
+  keys(/^\/api\/pairs$/, 'GET', false),
+  keys(/^\/api\/revoke(-all)?$/, 'POST', true),
+  keys(/^\/api\/remote-password\/(set|clear)$/, 'POST', true),
+  keys(/^\/api\/remote-password\/status$/, 'GET', false),
+  keys(/^\/api\/link\/trust-peer$/, 'POST', true),
+  keys(/^\/api\/group$/, 'GET', false),
+  keys(/^\/api\/group\/(sync|remove)$/, 'POST', true),
+  keys(/^\/api\/devices$/, 'GET', false),
+  keys(/^\/api\/devices\/(remove|rebaseline|dismiss)$/, 'POST', true),
+  // The account's whole device story, and a backend call as this machine behind it: a read, local only.
+  keys(/^\/api\/devices\/history$/, 'GET', true),
+]
+
+/**
+ * A frame of the local WebSocket that a service answers (core/serviceRoutes.ts `frames`): asked of it as the request
+ * `type`, carrying `{ frame, payload }` as the window sent them, off the connection's ordered chain, and its answer sent
+ * back as the frame `result` under the frame's `requestId`. The core holds where it goes, how long it waits, and what is
+ * sent back while its service is down, failing or slow: never what the frame does.
+ */
+export interface ServiceWsFrame {
+  /** The frame's type, as a window sends it. */
+  frame: string
+  type: string
+  /** The frame its answer goes back as; none for a frame the window tells, which nothing answers. */
+  result?: string
+  waitMs: number
+  /** What goes back while its service gives no answer. */
+  unanswered?: Record<string, unknown>
+}
+
+/** A window's frames each service answers, wherever the window's terminals are: they describe a hand at this desk. Each
+ *  says what was sent back before it left the core's process, word for word, while its service is down
+ *  (e2e/keyRoutes.e2e.ts). */
+export const SERVICE_WS_FRAMES: readonly ServiceWsFrame[] = [
+  // ⌘K: which agent a typed task belongs to, on any of the owner's machines; the classifier has 20 s (services/fleet.ts).
+  { frame: 'route_task', type: 'devices_ws', result: 'route_result', waitMs: 25_000, unanswered: { ...UNROUTED } },
+  // ⌘K's send, through the fleet's router: the turn delivered on the agent's own machine, or refused with why.
+  { frame: 'route_send', type: 'devices_ws', result: 'route_send_result', waitMs: 5_000, unanswered: { ...UNSENT } },
+  // The window's answer to a spoken task the devices offered it (cable/windowRoute.ts): taken, then sent or cancelled.
+  { frame: 'voice_route_reply', type: 'devices_ws', waitMs: 5_000 },
+]
+
 export interface GatewayOps {
+  /** The account's token. The gateway renews the sign-in (lib/authRefresh.ts) and the core asks it, so the core calls
+   *  no other host (the core audit of 2026-11-12, decision 4). A refusal is the session's own error (`AuthSessionError`). */
+  accessToken(opts?: { force?: boolean; failedToken?: string }): Promise<string>
   /** Account HTTP and its cache live with the network, outside the session core. */
   backend(method: string, path: string, body?: unknown): Promise<HttpAnswer>
   machines(fallback?: boolean): Promise<HttpAnswer>
   mintGridName(): Promise<string | null>
   status(): Promise<GatewayStatus>
-  pair(code: string): Promise<HttpAnswer>
-  listPairs(): Promise<HttpAnswer>
-  revoke(id: string): Promise<HttpAnswer>
-  revokeAll(): Promise<HttpAnswer>
-  setRemotePassword(password: string): Promise<HttpAnswer>
-  clearRemotePassword(): Promise<HttpAnswer>
-  remotePasswordStatus(): Promise<HttpAnswer>
-  trustLinkedPeer(peer: { pub: string; machineId: string; label: string }): Promise<HttpAnswer>
-  groupList(): Promise<HttpAnswer>
-  groupSync(): Promise<HttpAnswer>
-  groupRemove(selector: string): Promise<HttpAnswer>
-  devicesList(): Promise<HttpAnswer>
-  devicesRemove(pub: string): Promise<HttpAnswer>
-  devicesHistory(): Promise<HttpAnswer>
-  /** `confirm`: "It's mine" for the one key named, shared with the account's other devices. */
-  devicesDismiss(body: { pub?: string; pubs?: string[]; baseline?: boolean; confirm?: boolean }): Promise<HttpAnswer>
-  devicesRebaseline(confirm: boolean, head?: { seq: number; hash: string }): Promise<HttpAnswer>
-  /** The Wi-Fi device's direct links: discovered devices, pairing one, and its pairings. A refusal is an
-   *  answer (`{ refused }`), as the device's local API words it. */
-  wifi(request: { op: 'discover' | 'pair' | 'pairStatus' | 'list' | 'revoke'; device?: string; code?: string; id?: string }):
-    Promise<{ result: Record<string, unknown> } | { refused: GatewayRefusal }>
   /** The Wi-Fi device service is up (its direct links start) or gone (they stop). */
   wifiService(on: boolean): void
   /** A Wi-Fi device asked to be unpaired, over its own authenticated session. */
@@ -1668,18 +2163,22 @@ export interface CorePorts {
   devices: DevicesPort | null
   wifi: WifiPort | null
   monitor: MonitorPort | null
+  connectors: ConnectorsPort | null
   orchestrator: OrchestratorPort | null
   sharing: SharingPort | null
   recaps: RecapsPort | null
   agentCleanup: AgentCleanupPort | null
   cloud: CloudPort | null
-  superTabs: SuperTabsPort | null
   sharedMachines: SharedMachinesCorePort | null
+  agentBrowser: AgentBrowserPort | null
 }
 
 export function emptyPorts(): CorePorts {
-  return { usage: null, store: null, search: null, viewers: null, models: null, workspaces: null, messages: null, devices: null, wifi: null, monitor: null, orchestrator: null, sharing: null, recaps: null, agentCleanup: null, cloud: null, superTabs: null, sharedMachines: null }
+  return { usage: null, store: null, search: null, viewers: null, models: null, workspaces: null, messages: null, devices: null, wifi: null, monitor: null, connectors: null, orchestrator: null, sharing: null, recaps: null, agentCleanup: null, cloud: null, sharedMachines: null, agentBrowser: null }
 }
+
+/** What a browser's stream answers a viewer: its open, and that it closed. Its bytes go beside them, as binary. */
+const BROWSER_STREAM_ANSWERS: ReadonlySet<string> = new Set(['agent_browser_open_result', 'agent_browser_close'])
 
 export interface CoreApiDeps {
   terminals?: TerminalsPort
@@ -1692,8 +2191,10 @@ export interface CoreApiDeps {
   runtimeModels: CoreApi['agents']['runtimeModels']
   viewerChanged: CoreApi['clients']['viewerChanged']
   viewerFrame: CoreApi['clients']['viewerFrame']
+  /** Where a browser stream's answers and bytes go (core/browserStreams.ts); absent, nowhere. */
+  browserFrame?: NonNullable<CoreApi['clients']['browserFrame']>
+  browserBytes?: NonNullable<CoreApi['clients']['browserBytes']>
   gridNamed: CoreApi['clients']['gridNamed']
-  gridModelsChanged: CoreApi['clients']['gridModelsChanged']
   dshInstallStatus: CoreApi['clients']['dshInstallStatus']
   mintGridName: CoreApi['account']['mintGridName']
   accessToken: CoreApi['account']['accessToken']
@@ -1708,7 +2209,6 @@ export interface CoreApiDeps {
   backend: CoreApi['account']['backend']
   onNotice: CoreApi['account']['onNotice']
   create: CoreApi['agents']['create']
-  creationStatus?: CoreApi['agents']['creationStatus']
   dsh: CoreApi['agents']['dsh']
   windows: CoreApi['clients']['windows']
   daemon: DaemonAddress
@@ -1726,6 +2226,11 @@ export interface CoreApiDeps {
   summaries?: CoreApi['agents']['summaries']
   /** One `agent_close` (core/agents/close.ts), for `closeStarted`; absent, a service closes nothing. */
   closeAgent?: (request: AgentCloseRequest) => Promise<AgentCloseResult>
+  /** What happens to agents, for the services that follow them (core/agentLife.ts `follow`); absent, none hears it. */
+  follow?: CoreApi['agents']['follow']
+  /** The process a session's pane runs, from its own terminal backend (`TerminalBackend.paneInfo`), or null: what
+   *  `ofPane` holds a command's parents to. Absent, no pane is proven. */
+  panePid?: (session: RegisteredSession) => Promise<number | null>
   /** When an agent's conversation last moved (lib/transcriptActivity.ts), for `lastActivity`. */
   activityAt?: (session: RegisteredSession) => Promise<number | null>
   signedIn: CoreApi['account']['signedIn']
@@ -1745,20 +2250,21 @@ export interface CoreApiDeps {
   /** The running cloud harnesses as list rows (`agents.cloud`). */
   cloudRows?: () => RegisteredSession[]
   lastTurn: CoreApi['transcripts']['lastTurn']
-  nativeTurns?: NativeTurnRead
   /** Where a turn's cards and recaps go: the devices, and the apps. Only their own frame types reach these. */
   turnCard: CoreApi['clients']['turnCard']
   turnSummary: CoreApi['clients']['turnSummary']
+  /** Where a service's product counters go (`count`); absent, nowhere. */
+  count?: CoreApi['count']
   log?: (line: string) => void
 }
 
 export function createCoreApi({
   dataDir, registry, stoppedAgents, databaseHistory, syncSession, runtimeModels, viewerChanged,
-  gridNamed, gridModelsChanged, dshInstallStatus, mintGridName, accessToken, lane, observerKey, tabKey, tabRelay, connectorVault, observer, privateGridName, machineName, backend, onNotice,
-  runtimeProfile, setRuntime, fork, create, creationStatus, dsh, windows, daemon, turns, questions, terminals = TERMINALS_OFF, conversations = CONVERSATIONS_OFF, viewerFrame, machine, activityText, activitySnapshot, activity, summaries,
-  closeAgent, activityAt,
-  signedIn, environment, machines, sendLocal, sendToWindow, hasWindow, devicesChanged, dialWatching, wifi, cloud, cloudRows, lastTurn, nativeTurns, turnCard, turnSummary,
-  log = (line) => console.warn(line),
+  gridNamed, dshInstallStatus, mintGridName, accessToken, lane, observerKey, tabKey, tabRelay, connectorVault, observer, privateGridName, machineName, backend, onNotice,
+  runtimeProfile, setRuntime, fork, create, dsh, windows, daemon, turns, questions, terminals = TERMINALS_OFF, conversations = CONVERSATIONS_OFF, viewerFrame, browserFrame, browserBytes, machine, activityText, activitySnapshot, activity, summaries,
+  closeAgent, activityAt, follow, panePid,
+  signedIn, environment, machines, sendLocal, sendToWindow, hasWindow, devicesChanged, dialWatching, wifi, cloud, cloudRows, lastTurn, turnCard, turnSummary,
+  count, log = (line) => console.warn(line),
 }: CoreApiDeps): CoreApi {
   // The devices reach the windows through these alone, and only with their own frames: a devices process
   // speaks to the core as a service, and what it may put in front of a person is decided here, not there.
@@ -1773,14 +2279,13 @@ export function createCoreApi({
     machine,
     conversations,
     agents: {
-      all: () => [...registry.list(), ...stoppedAgents.list()],
-      stopped: async id => !registry.byAgent(id) && stoppedAgents.list().some(s => s.agentId === id),
-      live: () => registry.list(),
+      all: () => [...registry.list(), ...stoppedAgents.list()].map(agentView),
+      live: () => registry.list().map(agentView),
       displayName: projectDisplayName,
-      byAgent: (agentId) => registry.byAgent(agentId),
-      resolve: (id) => registry.resolve(id),
-      advertised: () => registry.advertised(),
-      ...(cloudRows ? { cloud: cloudRows } : {}),
+      byAgent: (agentId) => { const session = registry.byAgent(agentId); return session && agentView(session) },
+      resolve: (id) => { const session = registry.resolve(id); return session && agentView(session) },
+      advertised: () => registry.advertised().map(agentView),
+      ...(cloudRows ? { cloud: () => cloudRows().map(agentView) } : {}),
       terminalAvailable: (agentId) => registry.terminalAvailable(agentId),
       sync: syncSession,
       runtimeModels,
@@ -1788,7 +2293,6 @@ export function createCoreApi({
       setRuntime,
       fork,
       create,
-      ...(creationStatus ? { creationStatus } : {}),
       dsh,
       activityText,
       activitySnapshot,
@@ -1796,28 +2300,42 @@ export function createCoreApi({
       summaries: summaries ?? (async () => ({})),
       // Decided here, not in the service: whatever the cleanup asks, from its process or this one, the core closes only
       // a harness another agent started, the conversation it reviewed (`agent_close`'s identity), and keeps it.
-      closeStarted: async (agentId, mode) => {
+      closeStarted: async (agentId, mode, pastCeiling) => {
         const session = registry.byAgent(agentId)
         if (!session) return { error: 'AGENT_CHANGED' }
         if (session.startedBy !== 'agent') return { error: 'NOT_AGENT_STARTED' }
         if (!closeAgent) return { error: 'UNSUPPORTED' }
-        return closeAgent({ agentId, sessionId: session.sessionId, createdAt: new Date(session.registeredAt).toISOString(), mode })
+        const background = mode === 'idle' ? { background: pastCeiling === true ? 'count' as const : 'refuse' as const } : {}
+        return closeAgent({ agentId, sessionId: session.sessionId, createdAt: new Date(session.registeredAt).toISOString(), mode, ...background })
       },
       lastActivity: async (agentId) => {
         const session = registry.byAgent(agentId)
         return session && activityAt ? activityAt(session) : null
       },
+      ...(follow ? { follow } : {}),
+      ofPane: async (pane, ancestors) => {
+        const session = sessionForPaneId(registry.list(), pane)
+        if (!session) return null
+        if (ancestors) {
+          const pid = panePid ? await panePid(session).catch(() => null) : null
+          if (pid === null || !ancestors.includes(pid)) return null
+        }
+        return { agentId: session.agentId, guest: !!session.guest }
+      },
     },
+    ...(count ? { count } : {}),
     turns,
     questions,
-    transcripts: { databaseHistory, lastTurn, ...(nativeTurns ? { nativeTurns } : {}) },
+    transcripts: { databaseHistory, lastTurn },
     account: { mintGridName, accessToken, lane, observerKey, tabKey, tabRelay, connectorVault, privateGridName, machineName, backend,
       identity: accountIdentity(backend), onNotice, signedIn, environment, machines },
     clients: {
-      viewerChanged, gridNamed, gridModelsChanged, dshInstallStatus, windows, observer, hasWindow, devicesChanged, dialWatching,
+      viewerChanged, gridNamed, dshInstallStatus, windows, observer, hasWindow, devicesChanged, dialWatching,
       // A viewers process speaks to the core as a service: what it may send a client is a viewer stream's
       // frame, decided here, never whatever it names.
       viewerFrame: (connId, type, payload) => VIEWER_UP_TYPES.has(type) && viewerFrame(connId, type, payload),
+      ...(browserFrame ? { browserFrame: (connId: string, type: string, payload: Record<string, unknown>) => BROWSER_STREAM_ANSWERS.has(type) && browserFrame(connId, type, payload) } : {}),
+      ...(browserBytes ? { browserBytes } : {}),
       sendLocal: (frame) => {
         if (windowFrames.has(frame?.type)) sendLocal(frame)
         else refused(frame?.type)

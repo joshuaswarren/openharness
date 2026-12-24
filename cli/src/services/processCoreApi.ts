@@ -14,23 +14,21 @@ import { usageTarget, usageTargetKey, usageSnapshot, validUsage, validUsageTarge
  * each asked of the core over its link (`ask`). The agents it reads come as the apps are shown them (`service_query shown`): each with its
  * name, whether its terminal is there and its harness's viewer.
  */
-import { CONNECTOR_VAULT_OFF, CONVERSATIONS_OFF, DAEMON_UNKNOWN, DELIVERIES_OFF, LANE_OFF, OBSERVER_KEY_OFF, resolveAgent, TAB_KEY_OFF, TAB_RELAY_OFF, TERMINALS_OFF, WIFI_OFF, type CloudCore, type CoreApi, type DaemonAddress, type TerminalWatch } from '../core/api.js'
+import { CONNECTOR_VAULT_OFF, CONVERSATIONS_OFF, DAEMON_UNKNOWN, DELIVERIES_OFF, LANE_OFF, OBSERVER_KEY_OFF, resolveAgent, TAB_KEY_OFF, TAB_RELAY_OFF, TERMINALS_OFF, WIFI_OFF, type AgentView, type CloudCore, type CoreApi, type DaemonAddress, type TerminalWatch } from '../core/api.js'
 import type { AgentDshContext } from '../lib/agentFrame.js'
-import type { RegisteredSession } from '../lib/registry.js'
+import { coreLinks } from './coreLinks.js'
 import type { turnsLink } from './turnsLink.js'
-import { creationObservation } from '../lib/creationObservation.js'
-import { nativeTurnPageIn } from '../lib/nativeTurnObservations.js'
 
 type Payload = Record<string, unknown>
 
 /** An agent as the core shows it to an experiment (core/experimentQueries.ts `shown`). */
-export type ShownAgent = RegisteredSession & { displayName?: string; terminalAvailable?: boolean; selectedModel?: string | null; dshContext?: AgentDshContext | null }
+export type ShownAgent = AgentView & { displayName?: string; terminalAvailable?: boolean; selectedModel?: string | null; dshContext?: AgentDshContext | null }
 
 /** The agents a process was last told of, and how it asks the core to act. Those it is never told of read
  *  as none, and with no way to ask, it acts on nothing. */
 export interface AgentsView {
   live?: () => ShownAgent[]
-  advertised?: () => RegisteredSession[]
+  advertised?: () => AgentView[]
   /** Ask the core (`CoreConnection.query`, services/process.ts), for an experiment that acts. */
   ask?: (query: string, payload: Payload) => Promise<Payload>
   /** The delivered turns it makes and hears of, through `ask` (services/turnsLink.ts). */
@@ -44,11 +42,11 @@ export interface AgentsView {
 }
 
 /** Whether what the core sent is an agent. */
-export const isSession = (value: unknown): value is RegisteredSession =>
+export const isSession = (value: unknown): value is AgentView =>
   !!value && typeof value === 'object' && typeof (value as { agentId?: unknown }).agentId === 'string'
 
 /** The agents in a core's answer (`{ agents: [...] }`), or null when it is not one. */
-export function agentsIn(answer: Record<string, unknown> | null | undefined): RegisteredSession[] | null {
+export function agentsIn(answer: Record<string, unknown> | null | undefined): AgentView[] | null {
   return Array.isArray(answer?.agents) ? answer.agents.filter(isSession) : null
 }
 
@@ -120,9 +118,6 @@ export function processCoreApi(dataDir: string, service: string, view: AgentsVie
       live,
       displayName: (session) => (session as ShownAgent).displayName ?? '',
       byAgent: (agentId) => live().find((session) => session.agentId === agentId),
-      stopped: async agentId => (await ask?.('stopped', { agentId }).catch(() => null))?.stopped === true,
-      creationStatus: async creationId => creationObservation(creationId,
-        (await ask?.('creation_status', { creationId }).catch(() => null))?.observation),
       resolve: (id) => resolveAgent(live(), id),
       advertised: () => view.advertised?.() ?? [],
       terminalAvailable: (agentId) => live().find((session) => session.agentId === agentId)?.terminalAvailable === true,
@@ -143,10 +138,15 @@ export function processCoreApi(dataDir: string, service: string, view: AgentsVie
       dsh: (session) => (session as ShownAgent).dshContext ?? null,
       activityText: UNASKED.activityText,
       // The core's answer, as the core gives it: the working state of each agent asked about (core/messagesLink.ts `activity`).
+      // A failed ask, or an answer with no states, fails: an answer that leaves an agent out says it is not live, so `{}`
+      // would hide the failure, which Agent Messages logs (messages/mailbox.ts `turnClosed`, #5747).
       activity: async (agentIds) => {
-        const answer = await ask?.('activity', { agentIds }).catch(() => null)
-        const states = answer?.activity
-        if (!states || typeof states !== 'object') return {}
+        if (!ask) return {}
+        const answer = await ask('activity', { agentIds })
+        const states = answer.activity
+        if (!states || typeof states !== 'object') {
+          throw Object.assign(new Error('the core gave no activity'), { code: typeof answer.error === 'string' ? answer.error : 'NO_ACTIVITY' })
+        }
         return Object.fromEntries(Object.entries(states).filter((e): e is [string, 'working' | 'idle' | 'unknown'] => e[1] === 'working' || e[1] === 'idle' || e[1] === 'unknown'))
       },
       // The same query, asked for the one-line summaries too. A core from before them answers without `summaries`: none.
@@ -163,16 +163,9 @@ export function processCoreApi(dataDir: string, service: string, view: AgentsVie
       recent: async () => [],
       asks: async () => [],
       ...(view.deliveries?.turns ?? DELIVERIES_OFF),
-      // The connected service identity decides the namespace; the payload cannot
-      // grant another process permission to write a queued instruction.
-      leaseDeliveries: async (maker, leases) => maker === service &&
-        (await ask?.('lease_deliveries', { leases }).catch(() => null))?.leased === true,
     },
-    questions: { answer: () => {}, answerReviewed: async () => false },
-    transcripts: { databaseHistory: () => undefined, lastTurn: UNASKED.lastTurn,
-      nativeTurns: async (agentId, cursor) => nativeTurnPageIn(
-        (await ask?.('native_turns', { agentId, ...(cursor ? { cursor } : {}) }).catch(() => null))?.page),
-    },
+    questions: { answer: () => {}, answerReviewed: async () => false, open: async () => null },
+    transcripts: { databaseHistory: () => undefined, lastTurn: UNASKED.lastTurn },
 
     account: {
       mintGridName: async () => null,
@@ -199,14 +192,12 @@ export function processCoreApi(dataDir: string, service: string, view: AgentsVie
           ? { accountId: answer.accountId, email: answer.email } : null
       },
       onNotice: (listener) => view.onNotice?.(listener) ?? (() => {}),
+      // The account's machines are not an experiment's to read: none declares `/api/machines` (core/api.ts
+      // `EXPERIMENT_BACKEND_ROUTES`), and the devices' process asks the core for the list by its own link.
       ...UNASKED.account,
-      // The account's machine list is the one read of `/api/machines` the core's `backend` answer gives an experiment
-      // already, so a service that is not asked for it gets the same refusal for it as for any other path. The Super
-      // Tab service's route context needs it: in its own process it saw none (the 2026-10-19 manual run).
-      machines: () => backend('GET', '/api/machines'),
     },
     clients: {
-      viewerChanged: () => {}, viewerFrame: () => false, gridNamed: () => {}, gridModelsChanged: () => {}, dshInstallStatus: () => {},
+      viewerChanged: () => {}, viewerFrame: () => false, gridNamed: () => {}, dshInstallStatus: () => {},
       windows: (frame) => { void ask?.('windows', { frame }).catch(() => {}) },
       // Handed to the core in order; whether the relay took it is the core's to know, and a lost observer's
       // close follows.
@@ -224,6 +215,10 @@ export function processCoreApi(dataDir: string, service: string, view: AgentsVie
       get autonomousEnv() { return daemon().autonomousEnv },
     },
     wifi: UNASKED.wifi,
+    // A service's counters (lib/serviceMetrics.ts), handed to the core (core/agentQueries.ts `count`), which refuses
+    // any other name, over its own link when it asks nothing else. A count the core cannot take now is lost: counters
+    // are measures, never state.
+    count: (metric) => { void (ask ?? coreLinks.get(service)?.query)?.('count', { metric }).catch(() => {}) },
     // The cloud agents' doors (core/experimentQueries.ts): told to the core in order, never waited on. A core
     // that is not connected hears it all again when it is (services/cloudProcess.ts `republish`). A question's
     // id travels as `questionId`: `requestId` is the query's own, which the link writes over.

@@ -28,7 +28,7 @@ vi.mock('../../engines/transcriptBindings.js', async original => ({ ...await ori
 const dispose: Array<() => void> = []
 afterEach(() => { for (const stop of dispose.splice(0)) stop(); vi.restoreAllMocks(); resetTmuxVersionCache() })
 const idleScreen = (): ScreenReading => ({ busy: false, activity: null, stoppedGoal: false,
-  pane: { idle: true, plan: false, dialog: false, draft: false }, question: null, messageHold: null, teamHold: null })
+  pane: { idle: true, plan: false, dialog: false, draft: false }, question: null, messageHold: null, teamHold: null, dialog: null })
 
 // The first group exercises each close await; the physical group additionally
 // installs the real Stop service and tmux queue before reaching the OS stub.
@@ -50,6 +50,7 @@ function setup(physical = false) {
   const registry = {
     byAgent: (id: string) => id === session?.agentId ? session : undefined,
     advertised: () => session ? [session] : [], list: () => session ? [session] : [],
+    afterTransaction: async <T>(action: () => T): Promise<T> => action(),
     setClosePlan: vi.fn((_id: string, plan: RegisteredSession['closePlan'] | null) => { session!.closePlan = plan ?? undefined; return session }),
   } as unknown as ClosingDeps['registry']
   const stopped = vi.fn()
@@ -64,9 +65,9 @@ function setup(physical = false) {
   const stopDeps: StopAgentServiceDeps = {
     registry: { resolve: () => session },
     stoppedAgents: { save: vi.fn(), finishResume: vi.fn() } as unknown as StopAgentServiceDeps['stoppedAgents'],
-    restartJobs: new AgentRestartCoordinator(), stopJobs: new Map(), tmuxBackend: new TmuxBackend(),
-    agentReconciler: { suppress: vi.fn(), holdRoute: vi.fn(), releaseRoute: vi.fn(), trigger: vi.fn(async () => {}) },
-    forgetSession: vi.fn(() => { stopped(); session = undefined }), markDeleted: vi.fn(), clearDeleted: vi.fn(), stopNative: vi.fn(async () => {}),
+    restartJobs: new AgentRestartCoordinator(), stopJobs: new Map(), backendFor: (() => { const tmux = new TmuxBackend(); return () => tmux })(),
+    agentReconciler: { suppress: vi.fn(), holdRoute: vi.fn(), releaseRoute: vi.fn(), nudge: vi.fn() },
+    forgetSession: vi.fn(async () => { stopped(); session = undefined }), markDeleted: vi.fn(), clearDeleted: vi.fn(), stopNative: vi.fn(async () => {}),
   }
   const deps = {
     registry,
@@ -102,9 +103,11 @@ function setup(physical = false) {
   }
 }
 
-it.each(['admissionHold', 'interpretationHold', 'identityHold', 'recovery'] as const)(
-  'automatic cleanup keeps old idle work while %s is unresolved; explicit now still closes', async hold => {
+it.each((['admissionHold', 'interpretationHold', 'identityHold', 'recovery'] as const)
+  .flatMap(hold => [['cursor', hold], ['claude', hold]] as const))(
+  'automatic cleanup keeps old idle %s work while %s is unresolved; explicit now still closes', async (engine, hold) => {
     const t = setup()
+    t.row().engine = engine
     if (hold === 'recovery') t.ready(false)
     else t.row()[hold] = 'Waiting for original native evidence.'
     await t.clean()

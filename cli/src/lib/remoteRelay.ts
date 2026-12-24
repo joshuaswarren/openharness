@@ -16,10 +16,11 @@ import { randomUUID } from 'node:crypto'
 import { WebSocket, type RawData } from 'ws'
 import { BACKEND_IDLE_DEADLINE_MS, watchSocketLiveness, type LivenessWatch } from './wsLiveness.js'
 import type { Frame, LocalClientSink } from '../backendSocket.js'
-import type { AuthSessionManager } from './authSession.js'
+import type { AuthSessionManager } from './authRefresh.js'
 import { b64d, type Identity } from './e2ee/core.js'
-import { sid } from './log.js'
+import { codeOrLength, errorKind, sid } from './log.js'
 import { DAEMON_LOCAL_ONLY_TYPES, RelayConnectError } from './relayFrames.js'
+import { knownCode } from './knownLine.js'
 
 export { DAEMON_LOCAL_ONLY_TYPES, RelayConnectError }
 import type { MachinePeerStore } from './e2ee/machinePeers.js'
@@ -34,11 +35,20 @@ import {
   type TerminalP2pData,
   type TerminalP2pPolicy,
 } from './terminalP2p.js'
-import { warmStunUrls } from './stunSelect.js'
 import { RemoteViewerProxy } from './remoteViewerProxy.js'
 import { VIEWER_UP_TYPES } from './viewerWire.js'
 import { isWrapped } from './e2ee/core.js'
-import { admitRelayedPairFrame, isPairFrameType } from './e2ee/applicationFrames.js'
+import { admitRelayedPairFrame, AGENT_BROWSER_DOWN_TYPES, AGENT_BROWSER_UP_TYPES, isPairFrameType } from './e2ee/applicationFrames.js'
+import { declaredClientQuery } from './declaredClient.js'
+import { HourlyCounts } from './hourlyCounts.js'
+import { REPLY_COUNTS, ReplyRoutes, type ReplyCount } from './replyRoutes.js'
+
+/** The backend's select refusals (backend/src/lib/webWs.ts `refuse`), the only ones that pass on as a code. A refusal or a
+ *  close reaches the window's close reason (localWsServer.ts), which the Desktop reads by code: anything else is a token,
+ *  never the backend's words (#5366). */
+export const SELECT_REFUSALS: ReadonlySet<string> = new Set([
+  'NOT_YOUR_MACHINE', 'MACHINE_ENV_MISMATCH', 'MACHINE_PAYMENT_PENDING', 'MACHINE_SUBSCRIPTION_REQUIRED', 'MACHINE_OFFLINE',
+])
 
 const CONNECT_TIMEOUT_MS = 15_000
 const LINGER_MS = 30_000
@@ -49,13 +59,43 @@ const LINGER_MS = 30_000
 const ISOLATED_LINGER_MS = 3 * 60_000
 // After a FAILED background dial, how long the same machine is answered from that failure instead of
 // dialled again. A poller that retries on every tick against an unlinked or unreachable machine would
-// otherwise turn one bad machine into a relay dial per tick, forever. Never applied to the window's
-// pool: a person clicking again deserves a fresh attempt.
+// otherwise turn one bad machine into a relay dial per tick, forever. The window's pool has the shorter backoff
+// below instead, which an explicit redial skips: a person clicking again deserves a fresh attempt.
 const ISOLATED_DIAL_COOLDOWN_MS = 30_000
+// After a machine was refused or could not be reached, every pool answers its next selects from that failure
+// for 1 s, then 2, 4 … up to this, or for as long as the backend asked (its MACHINE_OFFLINE retry-after, 30 s),
+// whichever is longer. Prod, 2026-10-28: 2,304 of 2,308 web-ws opens in 15 minutes were daemon relays living a
+// median 0.4 s, open, sign in, select, refused, closed, because the window's pool dialled again on every
+// select its local clients made: the app's retry, a TUI, a CLI command.
+const REFUSED_BACKOFF_MAX_MS = 30_000
+// A machine refused as offline, which no list says is offline (LISTED_RECHECK_MS), is asked again after 30 s, then 1, 2,
+// 4 minutes, and at most every 5: a machine that is off is usually off for long, and every ask is a socket and a sign-in.
+// A list that shows it online after one that had it offline lifts this at once.
+const OFFLINE_BACKOFF_FIRST_MS = 30_000
+const OFFLINE_BACKOFF_MAX_MS = 5 * 60_000
+// A retry-after longer than this is read as this: a wrong answer must not shut a machine out for long.
+const RETRY_AFTER_MAX_MS = 5 * 60_000
+// A machine the account's machine list shows offline is not dialled at all: its selects are answered MACHINE_OFFLINE
+// from the list until a list shows it online. Prod, 2026-11-04: about 3,600 web-ws opens an hour from 76 users, mostly
+// CLI 0.5.33, each signed in, refused MACHINE_OFFLINE and closed in ~120 ms. The backoff above is per machine and capped
+// at 30 s, so a person with many offline machines kept the loop going, and every open cost the backend a session
+// sign-in. While selects are held the list is asked again at most this often: one read for every machine, served from
+// the cache when anything else read it since. The select that asks waits for it, and dials if it shows the machine back.
+const LISTED_RECHECK_MS = 5 * 60_000
+// The same for a machine held less than LISTED_RECHECK_MS, and for an explicit redial (a person pressing Retry), which
+// asks at once. Two computers that update together each read the list while the other is away, and were kept apart for
+// 5 minutes though both were back in 13 s (#6094). While the account has a dial, the devices' lane hears a machine come
+// back and has the list read (services/fleet.ts); with none nothing says it, and this is what finds it.
+const LISTED_RECHECK_FIRST_MS = 30_000
+// A list read longer ago than this holds nothing: the backoff decides again, so a list nothing can re-read (the
+// backend unreachable over REST) cannot shut a machine out.
+const LISTED_TRUST_MS = 15 * 60_000
 // Warm background sessions kept per machine. Each concurrent background client needs its own (they
 // must not see each other's frames), so the cap is "how many pollers may overlap on one machine and
-// still find a warm session"; beyond it the extra session is torn down on detach as it always was.
-const ISOLATED_IDLE_MAX = 4
+// still find a warm session"; beyond it the extra session is closed on detach, as `shelf full`, so the backend's
+// disconnect lines count it. 4 until the WebSocket roadmap's Phase 1 (item 6): each idle session costs the backend one
+// quiet socket, and with no count of the overflows the cap was doubled rather than tuned; those lines tune it next.
+const ISOLATED_IDLE_MAX = 8
 // Same convention/value as localWsServer.ts's app<->daemon heartbeat. Without this, a machine-node
 // cycling (e.g. `harness start` on the OTHER end after a crash/restart) can leave this daemon holding
 // an upstream socket the backend silently dropped with no close frame — every RPC sent through it then
@@ -104,6 +144,8 @@ const P2P_UPGRADE_ATTEMPT_TIMEOUT_MS = 15_000
 // already-live channel — 5s is generous for that, not for a cold negotiation.
 const P2P_UPGRADE_DRAIN_TIMEOUT_MS = 5_000
 const P2P_PROMOTE_ACK_TIMEOUT_MS = 5_000
+// Agent browser opens in flight on one machine: four viewers a browser, with room. The machine answers every one.
+const BROWSER_OPENS_MAX = 32
 
 
 function binaryBytes(raw: RawData): Uint8Array {
@@ -121,21 +163,31 @@ interface AttachedClient {
 }
 
 /**
- * `entry.sink` / `entry.onClosed` as the fan-out over what is attached: a frame reaches every client,
- * a client whose socket refuses it is dropped, and a close is told to each. Null when nobody is
+ * `entry.sink` / `entry.onClosed` as the fan-out over what is attached: a reply reaches only the client
+ * whose request carried its id (`entry.replies`), any other frame every client, a client whose socket
+ * refuses a frame is dropped, and a close is told to each. Every frame from the machine comes through
+ * here, relayed or over P2P, and the viewer proxy's delayed deliveries too. Null when nobody is
  * attached — which is what the linger and the viewer proxy already key on.
  */
 function bindAttached(entry: Entry): void {
   const clients = entry.attached
   if (clients.size === 0) { entry.sink = null; entry.onClosed = null; return }
+  // Gone from the entry, so a reply to it later is dropped, never handed to the clients still here.
+  const refused = (client: AttachedClient): void => { clients.delete(client); entry.replies.left(client) }
   entry.sink = {
     sendFrame: (frame) => {
+      const type = typeof frame.type === 'string' ? frame.type : ''
       // Not delivered, and not a refusal either: nobody is dropped for a frame that never goes out.
-      if (typeof frame.type === 'string' && DAEMON_LOCAL_ONLY_TYPES.has(frame.type)) return true
+      if (DAEMON_LOCAL_ONLY_TYPES.has(type)) return true
+      // A reply is its asker's alone: an idle Desktop read every answer the messages service was sent on the entry
+      // its window shared, 5,755 a day (#5299).
+      const route = entry.replies.route(type, framePayload(frame).requestId)
+      // Its asker has gone, and no other client may read it: nobody is dropped for it either.
+      if (route.kind === 'drop') return true
       let delivered = false
-      for (const client of [...clients]) {
+      for (const client of route.kind === 'to' ? route.clients.filter((c) => clients.has(c)) : [...clients]) {
         if (client.sink.sendFrame(frame)) delivered = true
-        else clients.delete(client)
+        else refused(client)
       }
       return delivered
     },
@@ -143,7 +195,7 @@ function bindAttached(entry: Entry): void {
       let delivered = false
       for (const client of [...clients]) {
         if (client.sink.sendBinary(frame)) delivered = true
-        else clients.delete(client)
+        else refused(client)
       }
       return delivered
     },
@@ -158,10 +210,14 @@ interface Entry {
   /**
    * Every local client selected onto this machine right now. ONE upstream session per machine — the
    * desktop's, usually — but a second local client (`harness remote` creating a terminal there, an
-   * E2E script watching) must not take the desktop's place: `sink` fans out to all of them and
-   * `onClosed` tells each, and the entry lingers only once the last one has detached.
+   * E2E script watching) must not take the desktop's place: `sink` fans out to all of them, but a
+   * reply only to the one that asked, `onClosed` tells each, and the entry lingers only once the
+   * last one has detached.
    */
   attached: Set<AttachedClient>
+  /** Which attached client asked for each reply in flight. The entry's own: a reply to a session that was replaced
+   *  cannot arrive on the next, whose clients must not read it. */
+  replies: ReplyRoutes<AttachedClient>
   sink: LocalClientSink | null
   onClosed: ((code: number, reason: string) => void) | null
   lingerTimer: ReturnType<typeof setTimeout> | null
@@ -200,6 +256,15 @@ interface Entry {
    *  no "next demote" to re-arm a budget for here, since staying on direct or giving up are both
    *  permanent for this entry. */
   upgradeDone: boolean
+  /**
+   * Agent browser streams open through this entry, each with the P2P channel it opened on (null: the relay). Never in
+   * `streams`: a terminal survives a move between wires through its resync and keyframe, and VNC has neither, so
+   * promoteOpenStreams(), demoteP2p() and promoteToDirect() never resync or move these. A stream whose channel goes
+   * ends with reason `route`, and its panel opens a new one on whatever route there is then.
+   */
+  browserStreams: Map<string, TerminalP2pInitiator | null>
+  /** `agent_browser_open`s waiting for their result, by request id, with the channel each was sent on. */
+  browserOpens: Map<string, TerminalP2pInitiator | null>
 }
 
 export interface RelaySession {
@@ -260,7 +325,31 @@ export interface RemoteRelayPoolOptions {
   expectsTrust?: (machineId: string, pub: string) => boolean
   /** Shared record of recent denials per machine, for the above. */
   denials?: Map<string, number[]>
+  /** Shared record of the machines being backed off after a failed dial (REFUSED_BACKOFF_MAX_MS). */
+  refusals?: Map<string, Refusal>
+  /** The clock the backoff reads; a test's own. */
+  now?: () => number
+  /** Shared record of the machines the account's machine list last showed offline (LISTED_RECHECK_MS). */
+  listedOffline?: ListedOffline
+  /** Ask the machine list again unless it was read within `maxAgeMs`: a held select may be of a machine back since. It
+   *  settles once the list read (and `listed()` was told), or failed. */
+  recheckList?: (maxAgeMs: number) => Promise<void>
+  /** The relay's hourly reply counts: the background pools count in their window pool's, so the gateway writes one
+   *  line. Absent, the pool makes its own. */
+  replyCounts?: HourlyCounts<ReplyCount>
 }
+
+/** The machines the account's machine list last showed offline, each with when a list first did, when it was read, and
+ *  when a held select last asked for it again. `at` 0: no list the backend answered, which holds nothing. */
+export interface ListedOffline { ids: Map<string, number>; at: number; asked: number }
+
+/** A machine whose last dials failed `count` times in a row: selects of it before `until` get `error` back.
+ *  `askedUntil`: the end of the backend's own retry-after, which even an explicit redial waits out. */
+interface Refusal { until: number; error: unknown; count: number; askedUntil: number }
+
+/** An explicit redial: the app saw its session die, or a person asked again. */
+const isRedial = (selectFrame: Frame): boolean =>
+  (selectFrame.payload as { forceReconnect?: unknown } | undefined)?.forceReconnect === true
 
 const DENIED_TRIES = 3
 const DENIED_WINDOW_MS = 60_000
@@ -278,6 +367,11 @@ export class RemoteRelayPool {
   private readonly onSessionReady: ((machineId: string) => void) | null
   private readonly expectsTrust: ((machineId: string, pub: string) => boolean) | null
   private readonly denials: Map<string, number[]>
+  private readonly refusals: Map<string, Refusal>
+  private readonly now: () => number
+  private readonly listedOffline: ListedOffline
+  private readonly recheckList: ((maxAgeMs: number) => Promise<void>) | null
+  private readonly replyCounts: HourlyCounts<ReplyCount>
   /** Warm background pools per machine, each holding one lingering session nobody is attached to —
    *  see acquireIsolated(). A pool is either here (idle) or in a client's hands, never both. */
   private readonly idleIsolated = new Map<string, RemoteRelayPool[]>()
@@ -300,13 +394,59 @@ export class RemoteRelayPool {
     this.lastDialFailure = opts.dialFailures ?? new Map()
     this.expectsTrust = opts.expectsTrust ?? null
     this.denials = opts.denials ?? new Map()
+    this.refusals = opts.refusals ?? new Map()
+    this.now = opts.now ?? Date.now
+    this.listedOffline = opts.listedOffline ?? { ids: new Map(), at: 0, asked: 0 }
+    this.recheckList = opts.recheckList ?? null
+    this.replyCounts = opts.replyCounts ?? new HourlyCounts('[relay] replies hour', REPLY_COUNTS, this.now)
+  }
+
+  /** The account's machine list was read: these of its machines are offline. null: the list is not the backend's
+   *  (a sign-out, or no read yet), which holds nothing. A machine it no longer shows offline is dialled at its next
+   *  select, whatever backoff its last refusal left: the list is what says it came back. */
+  listed(offline: string[] | null): void {
+    const held = this.listedOffline.ids
+    const next = new Map((offline ?? []).map(machineId => [machineId, held.get(machineId) ?? this.now()]))
+    for (const machineId of held.keys()) {
+      if (next.has(machineId)) continue
+      this.refusals.delete(machineId)
+      this.lastDialFailure.delete(machineId)
+    }
+    this.listedOffline.ids = next
+    this.listedOffline.at = offline ? this.now() : 0
+  }
+
+  /** Whether the machine list says `machineId` is offline, recently enough to answer its select without a dial. */
+  private heldByList(machineId: string): boolean {
+    const listed = this.listedOffline
+    return listed.at > 0 && listed.ids.has(machineId) && this.now() - listed.at < LISTED_TRUST_MS
+  }
+
+  /** A select of a machine held by the list: an explicit redial, or the first once the list is due again, asks for the
+   *  list and goes on if it shows the machine back. Any other is refused at once, and so is one still held. */
+  private async askList(machineId: string, redial: boolean): Promise<void> {
+    const listed = this.listedOffline
+    const now = this.now()
+    // A time ahead of now is from before the clock was set back, and is not recent: the list is asked again.
+    const recent = (at: number, ms: number): boolean => at <= now && now - at < ms
+    const first = recent(listed.ids.get(machineId)!, LISTED_RECHECK_MS)
+    const step = redial || first ? LISTED_RECHECK_FIRST_MS : LISTED_RECHECK_MS
+    // The cache counts a list's age from its answer, later than `asked`: 30 s after `asked` alone, it would give the same
+    // list again, and the first steps would be 60 s.
+    if (redial || !(recent(listed.asked, step) || (first && recent(listed.at, step)))) {
+      // The cache answers a redial of a list younger than 30 s, unless a read failed since: it puts off no other ask.
+      if (!redial || !recent(listed.at, step)) listed.asked = now
+      await this.recheckList?.(step).catch(() => { /* answered from the list it has */ })
+      if (!this.heldByList(machineId)) return
+    }
+    throw new RelayConnectError('MACHINE_OFFLINE', 1013)
   }
 
   /** `machineId` denied this machine's key. Drop the pin — unless the device key log says it should
    *  trust us, and it has not denied us DENIED_TRIES times within DENIED_WINDOW_MS yet. */
   private denied(machineId: string): void {
     const pub = this.peers.get(machineId)?.pub
-    if (pub && this.expectsTrust?.(machineId, pub)) {
+    if (pub && this.trustExpected(machineId, pub)) {
       const now = Date.now()
       const recent = (this.denials.get(machineId) ?? []).filter((at) => now - at < DENIED_WINDOW_MS)
       recent.push(now)
@@ -314,7 +454,23 @@ export class RemoteRelayPool {
       if (recent.length < DENIED_TRIES) return
     }
     this.denials.delete(machineId)
-    this.peers.unlink(machineId)
+    try {
+      this.peers.unlink(machineId)
+    } catch (err) {
+      // A pin file that cannot be read or written. Nothing above catches: this runs in the socket's message handler.
+      console.warn(`[relay] could not drop the pin of a machine that denied this one: ${errorKind(err)}`)
+    }
+  }
+
+  /** Whether the device key log says `machineId` should trust this machine. One that cannot be read says no, and the
+   *  pin goes as for any denial: this runs in the socket's message handler, which nothing above catches. */
+  private trustExpected(machineId: string, pub: string): boolean {
+    try {
+      return this.expectsTrust?.(machineId, pub) ?? false
+    } catch (err) {
+      console.warn(`[relay] could not tell whether a machine that denied this one will trust it: ${errorKind(err)}`)
+      return false
+    }
   }
 
   /** Background CLI jobs (a monitor pane polling `agents_list`, a script) must not replace the
@@ -334,7 +490,8 @@ export class RemoteRelayPool {
     const shelf = this.idleIsolated.get(machineId) ?? []
     const pool = shelf.pop() ?? new RemoteRelayPool(this.auth, this.backendWsBase, this.selfIdentity, this.peers,
       { p2p: false, lingerMs: ISOLATED_LINGER_MS, dialCooldownMs: ISOLATED_DIAL_COOLDOWN_MS, dialFailures: this.lastDialFailure,
-        ...(this.expectsTrust ? { expectsTrust: this.expectsTrust } : {}), denials: this.denials })
+        ...(this.expectsTrust ? { expectsTrust: this.expectsTrust } : {}), denials: this.denials, refusals: this.refusals, now: this.now,
+        listedOffline: this.listedOffline, ...(this.recheckList ? { recheckList: this.recheckList } : {}), replyCounts: this.replyCounts })
     const session = await pool.acquire(machineId, autonomousEnv, selectFrame, {
       ...sink,
       sendFrame: frame => sink.sendFrame(frame.type === 'connected'
@@ -348,7 +505,7 @@ export class RemoteRelayPool {
         detached = true
         session.detach() // the pool's own linger starts here
         const idle = this.idleIsolated.get(machineId) ?? []
-        if (idle.length >= ISOLATED_IDLE_MAX) { pool.invalidate(machineId); return }
+        if (idle.length >= ISOLATED_IDLE_MAX) { pool.invalidate(machineId, { code: 1000, reason: 'shelf full' }); return }
         idle.push(pool)
         this.idleIsolated.set(machineId, idle)
       },
@@ -371,7 +528,7 @@ export class RemoteRelayPool {
    *  without ever touching this socket (nothing else — not even the heartbeat, since backend itself
    *  keeps answering pings fine — would ever notice on its own). Signalled by the local client sending
    *  `forceReconnect: true` on a fresh `machine_select` after observing a live RPC time out. */
-  invalidate(machineId: string): void {
+  invalidate(machineId: string, close?: { code: number; reason: string }): void {
     const entry = this.entries.get(machineId)
     if (!entry) return
     this.entries.delete(machineId)
@@ -389,7 +546,8 @@ export class RemoteRelayPool {
     entry.onClosed = null
     void entry.p2p?.stop('invalidated', false)
     entry.p2p = null
-    try { entry.ws.terminate() } catch { /* already gone */ }
+    // A healthy session put away is closed saying why; one known dead is cut.
+    try { if (close) entry.ws.close(close.code, close.reason); else entry.ws.terminate() } catch { /* already gone */ }
   }
 
   /** Every session this pool holds, ended, for a gateway that is going (its core went away, or it is
@@ -411,6 +569,9 @@ export class RemoteRelayPool {
     onClosed: (code: number, reason: string) => void,
   ): Promise<RelaySession> {
     const client: AttachedClient = { sink, onClosed }
+    // Before the lookups below, so a select that waited for the list joins a dial begun meanwhile. Not even a redial is
+    // dialled while held: the backend, whose list this is, would refuse it.
+    if (!this.entries.has(machineId) && !this.pending.has(machineId) && this.heldByList(machineId)) await this.askList(machineId, isRedial(selectFrame))
     const existing = this.entries.get(machineId)
     if (existing) {
       if (existing.lingerTimer) { clearTimeout(existing.lingerTimer); existing.lingerTimer = null }
@@ -431,6 +592,10 @@ export class RemoteRelayPool {
   }
 
   private connect(machineId: string, autonomousEnv: string, selectFrame: Frame): Promise<Entry> {
+    // An explicit redial is not made to wait out the backoff, only what the backend itself asked for.
+    const redial = isRedial(selectFrame)
+    const refused = this.refusals.get(machineId)
+    if (refused && this.now() < (redial ? refused.askedUntil : refused.until)) return Promise.reject(refused.error)
     const failed = this.lastDialFailure.get(machineId)
     if (failed && this.dialCooldownMs > 0 && Date.now() - failed.at < this.dialCooldownMs) {
       return Promise.reject(failed.error)
@@ -450,6 +615,7 @@ export class RemoteRelayPool {
         (error) => { this.lastDialFailure.set(machineId, { at: Date.now(), error }) },
       )
     }
+    promise.then(() => { this.refusals.delete(machineId) }, (error) => { this.backOff(machineId, error) })
     this.pending.set(machineId, promise)
     // `.finally()` re-throws on rejection, producing a SECOND promise distinct from the one returned
     // below (which callers already await/catch) — left un-caught, every failed dial (e.g. NO_PEER_LINK
@@ -460,11 +626,45 @@ export class RemoteRelayPool {
     return promise
   }
 
+  /** A dial of `machineId` failed: hold its next selects for the backoff's next step, or the backend's retry-after.
+   *  An unlinked machine is not held: nothing was dialled, and a link made a moment later must work at once. */
+  private backOff(machineId: string, error: unknown): void {
+    if (error instanceof RelayConnectError && error.message === 'NO_PEER_LINK') return
+    // The person's own machine was deleted (roadmap Phase 1.1: one daemon dialled a machine deleted weeks before every few
+    // seconds). Its pin goes, and stays gone until the machine list shows it again; every select is then NO_PEER_LINK,
+    // answered here without a dial. Only this reason: a share check that failed for a moment says NOT_YOUR_MACHINE too.
+    if (error instanceof RelayConnectError && error.message === 'NOT_YOUR_MACHINE' && error.reason === 'deleted') {
+      try {
+        this.peers.markGone(machineId)
+        this.refusals.delete(machineId)
+        return
+      } catch (err) {
+        // Held in memory (machinePeers.ts) and by the backoff below; never thrown out of here, where nothing would catch it.
+        console.warn(`[relay] could not keep machine=${sid(machineId)} as deleted: ${errorKind(err)}`)
+      }
+    }
+    const count = (this.refusals.get(machineId)?.count ?? 0) + 1
+    const offline = error instanceof RelayConnectError && error.message === 'MACHINE_OFFLINE'
+    const backoff = offline
+      ? Math.min(OFFLINE_BACKOFF_MAX_MS, OFFLINE_BACKOFF_FIRST_MS * 2 ** (count - 1))
+      : Math.min(REFUSED_BACKOFF_MAX_MS, 1_000 * 2 ** (count - 1))
+    const asked = error instanceof RelayConnectError && typeof error.retryAfterMs === 'number' && Number.isFinite(error.retryAfterMs)
+      ? Math.min(Math.max(error.retryAfterMs, 0), RETRY_AFTER_MAX_MS) : 0
+    this.refusals.set(machineId, { until: this.now() + Math.max(backoff, asked), error, count, askedUntil: this.now() + asked })
+  }
+
   private async dial(machineId: string, autonomousEnv: string, selectFrame: Frame, forceRefresh: boolean): Promise<Entry> {
     const peer = this.peers.get(machineId)
-    if (!peer) throw new RelayConnectError('NO_PEER_LINK')
-    const token = await this.auth.accessToken({ force: forceRefresh })
-    const url = `${this.backendWsBase}/api/web-ws?autonomousEnv=${encodeURIComponent(autonomousEnv)}`
+    // A machine marked gone is not dialled even when its pin could not be removed (machinePeers.ts markGone).
+    if (!peer || this.peers.gone().has(machineId)) throw new RelayConnectError('NO_PEER_LINK')
+    // A token error can carry the SSO service's own words (authRefresh.ts), which would become the window's close reason:
+    // its kind goes to the log, a code to the window (#5366).
+    const token = await this.auth.accessToken({ force: forceRefresh }).catch((error: unknown) => {
+      console.log(`[relay] token failed: ${errorKind(error)}`)
+      throw new RelayConnectError('SIGN_IN_UNAVAILABLE')
+    })
+    // `auth=http`: this relay reads a bad token refused with HTTP 401 before the upgrade (below), as a 4401.
+    const url = `${this.backendWsBase}/api/web-ws?autonomousEnv=${encodeURIComponent(autonomousEnv)}&${declaredClientQuery('relay')}&auth=http`
     const ws = new WebSocket(url, [token])
     // An 'error' with no listener throws out of the emitter and takes the daemon down. The handshake's
     // once('error') below is consumed by its first emit, and nothing listens after the handshake at all;
@@ -497,6 +697,9 @@ export class RemoteRelayPool {
       upgradeWaitResolve: null,
       upgradeOrphan: null,
       upgradeDone: false,
+      browserStreams: new Map(),
+      browserOpens: new Map(),
+      replies: new ReplyRoutes(this.replyCounts, this.now),
     }
     entry.viewers = new RemoteViewerProxy({
       supported: () => crypto.viewerForwardingVersion === 1,
@@ -538,21 +741,19 @@ export class RemoteRelayPool {
             if (frame.type === 'connected' && payload?.machineId === machineId) {
               selected = true
               entry.p2pPolicy = p2pPolicy(payload.p2p)
-              // Earliest instant the url list exists. startP2p() fires one round trip later on
-              // e2e_welcome, so the cache is usually still cold — what actually pays off is the
-              // in-flight dedupe: begin() joins THIS race instead of starting a second one, and its
-              // cost hides behind the welcome round trip. Nothing here is load-bearing for
-              // correctness; drop it and the only change is a slightly later first terminal.
-              // Unconditional, one line per machine select. Whether the backend actually handed us a
-              // TURN credential is invisible everywhere else — not in LOG_FRAMES (which only covers
-              // backendSocket, never this relay client), not in the badge, not in p2p_result — and its
-              // absence is indistinguishable from "TURN is configured but ICE preferred direct".
-              // Names only, never the credential itself.
+              // Names only, never the credential: whether the backend handed us a TURN credential
+              // is invisible everywhere else (not in LOG_FRAMES, which covers backendSocket, never
+              // this relay client; not in the badge; not in p2p_result).
+              //
+              // The policy is logged, never pre-warmed here. A STUN race opens UDP sockets bound
+              // to 0.0.0.0, and on Windows the firewall asks about that program the first time —
+              // for a computer the person only selected, not one they are watching. begin() races
+              // when a terminal actually negotiates, inside its 10s budget: the only cost is a
+              // slightly later first terminal, never correctness.
               if (entry.p2pPolicy && this.p2pEnabled) {
                 const p = entry.p2pPolicy
                 console.log(`[p2p] policy · machine=${sid(machineId)} stun=${p.stunUrls.length}`
                   + ` turn=${p.turn ? `${p.turn.urls.length} urls` : 'NONE'} openWait=${p.openWaitMs}ms`)
-                warmStunUrls(p.stunUrls)
               }
               try { ws.send(JSON.stringify(crypto.helloFrame())) } catch { /* the close handler below rejects */ }
               return
@@ -560,7 +761,14 @@ export class RemoteRelayPool {
             if (frame.type === 'machine_select_error' && payload?.machineId === machineId) {
               if (!settled) {
                 settled = true; clearTimeout(timeout)
-                reject(new RelayConnectError(typeof payload.error === 'string' ? payload.error : 'machine_select_error'))
+                // A listed code, else the token: the refusal becomes the window's close reason. The log keeps an
+                // unlisted one (MACHINE_START_FAILED, MACHINE_START_TIMEOUT) by its code, never words (#5366).
+                console.log(`[relay] select refused: ${codeOrLength(payload.error)}`)
+                const code = knownCode(SELECT_REFUSALS, payload.error, 'machine_select_error')
+                const { retryAfterMs, reason } = payload as { retryAfterMs?: unknown; reason?: unknown }
+                // Offline closes the window's socket as the node_status answer below does (1013, try again later).
+                reject(new RelayConnectError(code, code === 'MACHINE_OFFLINE' ? 1013 : undefined,
+                  typeof retryAfterMs === 'number' ? retryAfterMs : undefined, reason === 'deleted' ? reason : undefined))
               }
               return
             }
@@ -654,9 +862,12 @@ export class RemoteRelayPool {
           try { ws.close(4404, 'peer revoked trust') } catch { ws.terminate() }
           return
         }
-        // The relay cannot inject response bytes/headers into a local browser in plaintext.
-        if (typeof frame.type === 'string' && VIEWER_UP_TYPES.has(frame.type)
+        // The relay cannot inject response bytes/headers into a local browser in plaintext, nor open or close an
+        // agent browser's stream: those are sealed to this session alone.
+        if (typeof frame.type === 'string' && (VIEWER_UP_TYPES.has(frame.type) || AGENT_BROWSER_UP_TYPES.has(frame.type) || AGENT_BROWSER_DOWN_TYPES.has(frame.type))
           && (!isWrapped(frame.payload) || frame.payload.__e2e?.k !== 'p')) return
+        // Nor what became of a message: the app is handed relayed frames opened, and could not tell one made up here.
+        if (frame.type === 'message_outcome' && !isWrapped(frame.payload)) return
         // Nor a question, a recap or an answer's result for the pair brain (applicationFrames.ts).
         if (typeof frame.type === 'string' && isPairFrameType(frame.type) && !admitRelayedPairFrame(frame)) return
         const plain = crypto.unwrapIncoming(frame)
@@ -691,15 +902,26 @@ export class RemoteRelayPool {
         if (entry.sink && entry.viewers?.receive(plain)) return
         entry.sink?.sendFrame(plain)
         this.noteTerminalResponse(entry, plain, 'relay')
+        this.noteBrowserResponse(entry, plain)
       })
-      ws.once('close', (code, reasonBuf) => {
+      ws.once('close', (code) => {
         if (!settled) {
           settled = true; clearTimeout(timeout)
-          reject(new RelayConnectError(`relay closed before session ready: ${reasonBuf?.toString() ?? ''}`, code))
+          // The code alone: the backend's close words would become the window's close reason (#5366).
+          reject(new RelayConnectError('relay closed before session ready', code))
         }
       })
       ws.once('error', (err) => {
         if (!settled) { settled = true; clearTimeout(timeout); reject(err instanceof Error ? err : new Error(String(err))) }
+      })
+      // The backend refused before the upgrade (HTTP 401 to a socket that sent auth=http): a 401 is the 4401 it used to close with, which
+      // connect() answers with one refresh. With this listener `ws` leaves the request open, so it is ended here.
+      ws.once('unexpected-response', (_req, res) => {
+        if (!settled) {
+          settled = true; clearTimeout(timeout)
+          reject(new RelayConnectError(`relay refused: HTTP ${res.statusCode ?? 0}`, res.statusCode === 401 ? 4401 : undefined))
+        }
+        ws.terminate()
       })
     })
     try {
@@ -734,7 +956,8 @@ export class RemoteRelayPool {
       entry.p2p = null
       // An invalidated/retired socket can finish closing after its replacement has already dialed.
       if (this.entries.get(machineId) === entry) this.entries.delete(machineId)
-      entry.onClosed?.(code, reasonBuf?.toString() ?? '')
+      // The window closes with this reason (localWsServer.ts), read by code: a listed code passes, any words do not (#5366).
+      entry.onClosed?.(code, knownCode(SELECT_REFUSALS, reasonBuf?.toString() ?? '', 'RELAY_CLOSED'))
     })
     entry.heartbeat = watchSocketLiveness(ws, {
       onIdle: (idleMs) => console.log(`[relay] ${machineId.slice(0, 8)} no traffic for ${Math.round(idleMs / 1000)}s — terminating`),
@@ -763,6 +986,11 @@ export class RemoteRelayPool {
     let detached = false
     return {
       send: async (frame) => {
+        // Before a browser frame takes its own path: every request's reply is its sender's alone. The pool's own sends
+        // (no client: a migration's terminal_resync) have nobody waiting.
+        const requestId = framePayload(frame).requestId
+        if (client && typeof frame.type === 'string' && typeof requestId === 'string') entry.replies.record(client, frame.type, requestId)
+        if (typeof frame.type === 'string' && AGENT_BROWSER_DOWN_TYPES.has(frame.type)) return this.sendBrowserFrame(machineId, entry, frame)
         if (frame.type === 'terminal_open') {
           frame = { ...frame, payload: { ...framePayload(frame), viewId } }
         }
@@ -795,6 +1023,7 @@ export class RemoteRelayPool {
       sendBinary: async (clear) => {
         const sealed = entry.crypto.encryptTerminal(clear)
         if (!sealed) return
+        if (clear.kind === TerminalBinaryKind.browser) return this.sendBrowserBinary(machineId, entry, clear.streamId, sealed)
         const wantsP2p = entry.p2pStreams.has(clear.streamId)
         // A burst of large frames (a chunked upload's chunks, fired back-to-back) can push the data
         // channel's send buffer over TERMINAL_P2P_MAX_BUFFERED_BYTES well before the real network has
@@ -818,7 +1047,7 @@ export class RemoteRelayPool {
         detached = true
         // This client only; the upstream stays for whoever else is on it, and lingers a while for
         // the next select once nobody is.
-        if (client) entry.attached.delete(client)
+        if (client) { entry.attached.delete(client); entry.replies.left(client) }
         bindAttached(entry)
         if (entry.attached.size > 0) return
         if (this.entries.get(machineId) !== entry) return
@@ -878,7 +1107,7 @@ export class RemoteRelayPool {
           if (relayed && !entry.upgradeDone) this.scheduleUpgradeAttempt(machineId, entry)
         } else if (state === 'failed' && !wasDirect) {
           console.log(`[p2p] gave up · machine=${sid(machineId)} reason=${reason ?? 'unknown'} after=${Math.round(setupMs)}ms`
-            + ` · ${p2p.negotiationDetail} — terminals stay on the ws relay`)
+            + ` · ${p2p.negotiationFacts} — terminals stay on the ws relay`)
           this.reportP2pResult(entry, reason === 'negotiation_timeout' ? 'timeout' : 'failed', setupMs, reason)
           // TURN-first failing says the path changed: the next attempt gathers everything again.
           if (turnFirst) this.turnOnly.delete(machineId)
@@ -899,6 +1128,11 @@ export class RemoteRelayPool {
     if (typeof data !== 'string') {
       const clear = entry.crypto.decryptTerminal(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
       if (!clear) return
+      if (clear.kind === TerminalBinaryKind.browser) {
+        const local = encodeTerminalLocal(clear)
+        if (local) entry.sink?.sendBinary(local)
+        return
+      }
       if (clear.kind !== TerminalBinaryKind.output && clear.kind !== TerminalBinaryKind.keyframe
         && clear.kind !== TerminalBinaryKind.sync) return
       // Phase 2 of a live migration confirmed: the responder has committed its own flip and this
@@ -922,6 +1156,74 @@ export class RemoteRelayPool {
     if (!plain) return
     entry.sink?.sendFrame(plain) // real frame before the derived terminal_link_mode — see comment above
     this.noteTerminalResponse(entry, plain, 'p2p')
+    this.noteBrowserResponse(entry, plain)
+  }
+
+  /** An agent browser stream's control frame: on the channel the stream opened on. A frame that channel refuses goes
+   *  over the relay (the machine keeps the stream's route whichever wire its frames come on), and the lost channel's
+   *  streams end. An open takes the direct link when there is one, waiting for it as a terminal's open does. */
+  private async sendBrowserFrame(machineId: string, entry: Entry, frame: Frame): Promise<void> {
+    const payload = framePayload(frame)
+    let channel: TerminalP2pInitiator | null
+    if (frame.type === 'agent_browser_open') {
+      if (typeof payload.requestId !== 'string') return
+      const p2p = entry.p2p
+      const ready = !!p2p && (p2p.isReady || await p2p.waitUntilReady(entry.p2pPolicy?.openWaitMs ?? 1_500))
+      channel = ready && entry.p2p === p2p ? p2p : null
+      if (entry.browserOpens.size >= BROWSER_OPENS_MAX) entry.browserOpens.delete(entry.browserOpens.keys().next().value!)
+      entry.browserOpens.set(payload.requestId, channel)
+    } else {
+      const streamId = typeof payload.streamId === 'string' ? payload.streamId : ''
+      channel = entry.browserStreams.get(streamId) ?? null
+      if (frame.type === 'agent_browser_close') entry.browserStreams.delete(streamId)
+    }
+    const wrapped = JSON.stringify(entry.crypto.wrapOutgoing(frame))
+    const direct = !!channel && channel === entry.p2p
+    if (direct && channel!.send(wrapped)) return
+    try { entry.ws.send(wrapped) } catch { /* closed — onClosed will fire */ }
+    if (direct) this.demoteP2p(machineId, entry, 'send_failed')
+  }
+
+  /** An agent browser stream's keys and mouse: on its own channel only, never moved onto the relay. */
+  private async sendBrowserBinary(machineId: string, entry: Entry, streamId: string, sealed: Uint8Array): Promise<void> {
+    const channel = entry.browserStreams.get(streamId) ?? null
+    if (!channel) {
+      try { entry.ws.send(sealed, { binary: true }) } catch { /* closed — onClosed will fire */ }
+      return
+    }
+    // A stream still bound to a channel that is gone was closed with it: what the page sends for it goes nowhere.
+    if (channel !== entry.p2p) return
+    if (await channel.sendWithBackpressureRetry(Buffer.from(sealed))) return
+    if (entry.p2p === channel) this.demoteP2p(machineId, entry, 'send_failed')
+  }
+
+  /** The machine's word on a browser stream: its open's result binds it to the channel the open went on. */
+  private noteBrowserResponse(entry: Entry, frame: Frame): void {
+    const payload = framePayload(frame)
+    const streamId = typeof payload.streamId === 'string' ? payload.streamId : ''
+    if (frame.type === 'agent_browser_close') { entry.browserStreams.delete(streamId); return }
+    if (frame.type !== 'agent_browser_open_result' || typeof payload.requestId !== 'string') return
+    const channel = entry.browserOpens.get(payload.requestId) ?? null
+    entry.browserOpens.delete(payload.requestId)
+    if (!streamId) return
+    entry.browserStreams.set(streamId, channel)
+    // Opened on a channel that went while the machine answered.
+    if (channel && channel !== entry.p2p) this.closeBrowserStream(entry, streamId)
+  }
+
+  /** A browser stream whose channel went: the app is told `route` (its panel reconnects once by itself), and the
+   *  machine is told over the relay, so its exec ends. */
+  private closeBrowserStream(entry: Entry, streamId: string): void {
+    entry.browserStreams.delete(streamId)
+    entry.sink?.sendFrame({ type: 'agent_browser_close', payload: { streamId, reason: 'route' } })
+    const close = entry.crypto.wrapOutgoing({ type: 'agent_browser_close', payload: { streamId } })
+    try { entry.ws.send(JSON.stringify(close)) } catch { /* relay close handles cleanup */ }
+  }
+
+  /** Every browser stream on [channel] ends with it. */
+  private closeBrowserStreamsOn(entry: Entry, channel: TerminalP2pInitiator | null): void {
+    if (!channel) return
+    for (const [streamId, on] of [...entry.browserStreams]) if (on === channel) this.closeBrowserStream(entry, streamId)
   }
 
   /**
@@ -991,6 +1293,8 @@ export class RemoteRelayPool {
     entry.upgradeWaitResolve = null
     const p2p = entry.p2p
     entry.p2p = null
+    // Opens still waiting on this channel are kept: their result, when it comes, closes the stream (noteBrowserResponse).
+    this.closeBrowserStreamsOn(entry, p2p)
     const streamIds = [...entry.p2pStreams]
     entry.p2pStreams.clear()
     entry.p2pPendingOpens.clear()
@@ -1204,7 +1508,9 @@ export class RemoteRelayPool {
       }
     }
     // Phase 2 — the actual cutover. entry.p2pStreams is untouched: every streamId in it was already
-    // p2p and stays p2p, only the object behind entry.p2p changes.
+    // p2p and stays p2p, only the object behind entry.p2p changes. A browser stream cannot be drained or moved: it
+    // ends here, after every bail-out above, so an abandoned upgrade closes nothing.
+    this.closeBrowserStreamsOn(entry, old)
     entry.p2p = shadow
     entry.upgradeShadow = null
     const acked = await this.waitForUpgradeMilestone(entry, () => {

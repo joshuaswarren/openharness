@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:harness/core/models.dart';
 import 'package:harness/notify/alert_sounds.dart';
+import 'package:harness/shared/theme/app_icons.dart';
 import 'package:harness/state/harness_activity.dart';
 import 'package:harness/state/pending_question.dart';
 import 'package:harness/state/swarm.dart';
@@ -39,6 +40,23 @@ void main() {
     machine.blockedAgents.clear();
     machine.processingAgentIds.clear();
     expect(harnessActivity(app, 'm', 'a0'), HarnessActivity.idle);
+  });
+
+  test('a dialog makes its agent need you, as a question does (#5479)', () {
+    final app = createApp(connected: true);
+    addTearDown(app.dispose);
+    final machine = app.stateOf('m')!;
+    machine.blockedAgents['a0'] = PendingQuestion.fromPayload(
+      machineId: 'm',
+      agentId: 'a0',
+      payload: {
+        'requestId': 'd_1',
+        'questions': <dynamic>[],
+        'dialog': 'account',
+      },
+      now: DateTime(2026, 12, 15),
+    )!;
+    expect(harnessActivity(app, 'm', 'a0'), HarnessActivity.needsInput);
   });
 
   test('disconnect and pause do not masquerade as work or failure', () {
@@ -294,7 +312,9 @@ void main() {
         'error': 'Failed',
       });
       await tester.pump();
-      expect(find.text('✗'), findsOneWidget);
+      // A failed turn is the triangle, never an X beside the pane's close.
+      expect(find.byIcon(AppIcons.triangleAlert), findsOneWidget);
+      expect(find.text('✗'), findsNothing);
       expect(
         tester.getRect(find.byKey(const ValueKey('terminal-pane-title'))),
         titleRect,

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,7 +21,7 @@ import 'package:harness_mobile/viewer/viewer_key_store.dart';
 import 'package:harness_mobile/viewer/viewer_services.dart';
 import 'package:harness_mobile/ws/ws_conn.dart';
 
-import '../agent_pager_fixture.dart' show goLive;
+import '../agent_pager_fixture.dart' show goLive, noAccounts;
 import '../voice_fakes.dart';
 
 /// The phone screens under the edge cases a real phone meets: a small one and a large one, the
@@ -168,7 +169,18 @@ class EdgeConn extends WsConn {
     (payloads[type] ??= []).add(payload);
     return respond?.call(type, payload) ??
         answers[type] ??
-        (type == 'terminal_capabilities' ? capabilities : {});
+        switch (type) {
+          'terminal_capabilities' => capabilities,
+          // It started no harnesses, so a close asks as it always has.
+          'agent_messages' when payload['action'] == 'children' => {
+            'here': 0,
+            'away': <Object>[],
+            'notAsked': <Object>[],
+          },
+          // Its Harness is from before accounts.
+          'accounts_list' => throw noAccounts,
+          _ => {},
+        };
   }
 
   /// What the machine's terminal can do, as `terminal_capabilities` reports it — a current CLI on
@@ -308,8 +320,12 @@ class EdgeApi extends ApiClient {
       null;
 
   @override
-  Future<String> transcribeVoice(Uint8List wav, {required String lang}) async =>
-      '';
+  Future<({String transcript, bool fallback})> transcribeVoice(
+    Uint8List wav, {
+    required String lang,
+    bool fallback = false,
+    CancelToken? cancel,
+  }) async => (transcript: '', fallback: false);
 }
 
 /// Linking a computer by password or by code, answered by the test: [error] when set, else

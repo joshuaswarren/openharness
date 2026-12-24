@@ -6,6 +6,10 @@ import 'package:flutter/services.dart';
 
 import '../core/models.dart';
 import '../core/test_run.dart';
+import '../harness_os/harness_os.dart';
+import '../harness_os/intern_manage_dialog.dart';
+import '../harness_os/intern_setup_dialog.dart';
+import '../harness_os/intern_unlock_dialog.dart';
 import '../shortcuts/app_keymap.dart';
 import '../shortcuts/keymap.dart';
 import '../models/api_connections_controller.dart'
@@ -22,7 +26,9 @@ import '../state/harness_sessions.dart';
 import '../state/harness_placement.dart';
 import '../state/swarm_navigation.dart';
 import '../state/swarm_search.dart';
+import 'visible_tick.dart';
 import '../terminal/terminal_text.dart';
+import 'finger_target.dart';
 import '../terminal/terminal_theme.dart';
 import '../terminal/terminal_theme_store.dart';
 import 'account_device_detail.dart'
@@ -30,11 +36,13 @@ import 'account_device_detail.dart'
 import 'machine_picker_form.dart';
 import 'machine_sharing_form.dart';
 import 'api_picker_form.dart';
+import 'close_children_dialog.dart';
 import 'swarm_search_preview.dart';
 import 'swarm_preview_scroll.dart';
 import 'terminal_text_action.dart';
 import 'desktop_chrome.dart';
 import 'key_hints.dart';
+import 'laid_out_list.dart';
 
 const resourcePickerCommands = {
   'picker.resource_toggle',
@@ -54,6 +62,16 @@ const resourcePickerCommands = {
   'picker.machine_app',
   'picker.machine_cli',
 };
+
+/// Whether the focused control is in a form the preview has open — Rename…,
+/// Share…, an API's — which takes Escape for itself before anything around it.
+bool resourcePreviewFormFocused() {
+  final context = FocusManager.instance.primaryFocus?.context;
+  return context != null &&
+      (context.findAncestorWidgetOfExactType<MachinePickerForm>() != null ||
+          context.findAncestorWidgetOfExactType<MachineSharingForm>() != null ||
+          context.findAncestorWidgetOfExactType<ApiPickerForm>() != null);
+}
 
 /// Shortcuts act on the current result without moving focus out of search.
 class SearchPreviewControls {
@@ -112,7 +130,8 @@ class SwarmResourcePreview extends StatefulWidget {
   State<SwarmResourcePreview> createState() => _SwarmResourcePreviewState();
 }
 
-class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
+class _SwarmResourcePreviewState extends State<SwarmResourcePreview>
+    with WidgetsBindingObserver, VisibleTick<SwarmResourcePreview> {
   AppNotifier get app => widget.search.app;
   SwarmDestination? get row => widget.search.selected;
   ModelSearchEntry? get model => widget.search.models?.entries[row?.modelId];
@@ -121,7 +140,6 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
   late SwarmPreviewScrollController _scroll;
   final _actionFocus = FocusNode(debugLabel: 'Resource controls');
   final _buttonFocus = <String, FocusNode>{};
-  Timer? _resourceTimer;
   String? _focusedResource;
   bool _readingResources = false;
   MachinePickerFormKind? _machineForm;
@@ -237,6 +255,58 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
       !machine.needsLink &&
       machine.connectionStatus == ConnectionStatus.connected;
 
+  /// Only its owner manages an Intern 3 (CLI osDevice.ts refuses anyone else), and a browser
+  /// cannot reach its hotspot.
+  bool _ownsIntern(MachineState machine) =>
+      app.viewer == null &&
+      !machine.isLocalMachine &&
+      !machine.machine.isShared &&
+      !machine.machine.isSharedMachine;
+
+  Future<void> _manageIntern(String machineId) => _modal(
+    () => showInternManage(
+      context,
+      app,
+      machineId,
+      onUnlock: () => unawaited(_unlockIntern(machineId)),
+    ),
+  );
+
+  Future<void> _unlockIntern(String machineId) =>
+      _modal(() => showInternUnlock(context, app, machineId));
+
+  /// What the machine's Intern 3 status says, asked when it is shown, at most every few minutes
+  /// ([HarnessOs.refresh]).
+  List<Object> _internFacts(MachineState machine) {
+    final id = machine.machine.machineId;
+    final os = app.harnessOs;
+    if (_ownsIntern(machine)) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(os.load());
+        if (_isOnline(machine)) unawaited(os.refresh(id));
+      });
+    }
+    // Offline, its last status is no longer what it is: switched off, or waiting at its password.
+    if (machine.nodeOnline == false) {
+      return [
+        if (os.encrypted(id))
+          'If it restarted, it waits for its password. Unlock it over its Wi-Fi “${os.hotspot(id)}”.',
+      ];
+    }
+    if (!os.runsHarnessOs(id)) return const [];
+    final release = os.parts(id)['os']?['running'];
+    return [
+      '',
+      (
+        'Intern 3',
+        release is String ? 'Harness OS ${HarnessOs.releaseOf(release)}' : '',
+      ),
+      if (os.wifi(id) case final ssid?) ('Wi-Fi', ssid),
+      if (os.updateAvailable(id)) ('Update', 'New version'),
+    ];
+  }
+
   /// Scope the picker to this machine's harnesses — the same list Enter on
   /// a project/machine group opens, so Rename/Delete are not the only doors.
   void _viewMachine() {
@@ -330,11 +400,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
   }
 
   Future<void> _readResources() async {
-    if (_readingResources ||
-        !widget.search.isMachineMode ||
-        !app.inForeground) {
-      return;
-    }
+    if (_readingResources || !widget.search.isMachineMode) return;
     _readingResources = true;
     try {
       await widget.search.refreshMachineResources();
@@ -350,15 +416,21 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
     widget.controls.dispatch = _dispatch;
     widget.controls.commands = _commands;
     widget.search.addListener(_searchChanged);
-    final interval =
-        widget.resourcePollInterval ??
-        (kUnderTest ? null : const Duration(seconds: 10));
-    if (interval != null) {
-      _resourceTimer = Timer.periodic(
-        interval,
-        (_) => unawaited(_readResources()),
-      );
-    }
+    // Machine metrics every 10 seconds while the preview can be seen, and once as it is seen
+    // again: a hidden window asks no machine.
+    if (_resourceEvery case final every?) visibleTick(every);
+  }
+
+  late final _resourceEvery =
+      widget.resourcePollInterval ??
+      (kUnderTest ? null : const Duration(seconds: 10));
+
+  @override
+  void onTick() => unawaited(_readResources());
+
+  @override
+  void onScreenChanged(bool onScreen) {
+    if (onScreen && _resourceEvery != null) onTick();
   }
 
   SwarmPreviewScrollController _scrollController() =>
@@ -397,7 +469,6 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
     if (widget.controls.dispatch == _dispatch) widget.controls.dispatch = null;
     if (widget.controls.commands == _commands) widget.controls.commands = null;
     widget.search.removeListener(_searchChanged);
-    _resourceTimer?.cancel();
     _actionFocus.dispose();
     for (final node in _buttonFocus.values) {
       node.dispose();
@@ -652,7 +723,24 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
     unawaited(
       _run(() async {
         try {
-          return await app.pauseAgent(session.machineId, session.agent.id);
+          // A harness that started others warns first (#5704), counted
+          // before the warning holds the screen.
+          final warning = await askChildrenWarning(app, [
+            (session.machineId, session.agent),
+          ]);
+          if (!mounted) return null;
+          final warned = warning == null
+              ? const CloseChildrenResult(CloseChildren.none)
+              : await _modal(() => showChildrenWarning(context, app, warning));
+          if (warned.choice == CloseChildren.cancel) return null;
+          final error = await app.pauseAgent(
+            session.machineId,
+            session.agent.id,
+          );
+          // The computers that did not keep its harnesses are said where
+          // Pause says its own.
+          return error ??
+              (warned.notKept.isEmpty ? null : warned.notKept.join(' '));
         } finally {
           search.releaseRow(session.id);
         }
@@ -667,6 +755,11 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
         catalog.refresh(force: true),
         catalog.manager.apis.refresh(),
         catalog.subscriptions.refresh(),
+        if (model?.account case final account?)
+          app.accounts.refresh(
+            catalog.accountsMachineId!,
+            id: model!.isPanesOwn ? null : account.id,
+          ),
       ]);
       return model?.controller?.error ??
           catalog.manager.error ??
@@ -719,16 +812,19 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
         );
         return Semantics(
           liveRegion: action.label == 'Working…',
-          child: DesktopPill(
-            key: ValueKey('resource-action:${action.command}'),
-            focusNode: node,
-            label: action.label,
-            compact: true,
-            onPressed: invoke,
-            foregroundColor: action.command == 'picker.resource_remove'
-                ? Theme.of(context).colorScheme.error
-                : null,
-            tooltip: [action.label, ?shortcut].join(' · '),
+          child: fingerTarget(
+            enabled: workspaceIsCompact(context),
+            DesktopPill(
+              key: ValueKey('resource-action:${action.command}'),
+              focusNode: node,
+              label: action.label,
+              compact: true,
+              onPressed: invoke,
+              foregroundColor: action.command == 'picker.resource_remove'
+                  ? Theme.of(context).colorScheme.error
+                  : null,
+              tooltip: [action.label, ?shortcut].join(' · '),
+            ),
           ),
         );
       }
@@ -749,6 +845,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
       },
       child: Wrap(
         key: const ValueKey('swarm-search-resource-actions'),
+        alignment: WrapAlignment.start,
         spacing: desktop ? 8 : cell.width * 2,
         runSpacing: desktop ? 8 : cell.height,
         children: [for (final action in _visibleActions()) button(action)],
@@ -808,11 +905,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
               widget.search.canExpandApi(row))
         '$enter ${managing
             ? 'select'
-            : widget.search.canSelectModel(row)
-            ? 'Use'
-            : widget.search.canGetModel(row)
-            ? 'Get'
-            : widget.search.isModelDownloadsRow(row) || widget.search.isGridSetupRow(row) || widget.search.canExpandApi(row)
+            : widget.search.canSelectModel(row) || widget.search.canGetModel(row) || widget.search.isModelDownloadsRow(row) || widget.search.isGridSetupRow(row) || widget.search.canExpandApi(row)
             ? widget.search.actionLabel(row)
             : _isManagement
             ? _machineSetup
@@ -889,6 +982,13 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
             () => _editMachine(MachinePickerFormKind.cli),
             command: 'picker.machine_cli',
           ),
+          // A browser cannot reach the box's hotspot page: Set up Intern 3 is the apps' own.
+          if (app.viewer == null)
+            _ResourceAction(
+              'Intern 3',
+              () => unawaited(_modal(() => showInternSetup(context, app))),
+              command: 'picker.machine_intern',
+            ),
           // Machines shared with this account's domain: one click adds each.
           for (final shared in app.machinesToAdd)
             _ResourceAction(
@@ -1016,8 +1116,10 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
           ),
         ];
       }
-      if (model?.subscription != null) {
+      if (model?.subscription != null || model?.account != null) {
         return [
+          if (search.accountPick(selected) case final pick?)
+            _ResourceAction(pick, _open, command: 'picker.accept'),
           _ResourceAction(
             'Refresh',
             busy ? null : _refreshModels,
@@ -1065,6 +1167,11 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
           ),
         ...secondary.where((a) => a.command == 'picker.resource_connect'),
         ...secondary.where((a) => a.command == 'picker.resource_settings'),
+        ...secondary.where(
+          (a) =>
+              a.command == 'picker.resource_intern' ||
+              a.command == 'picker.resource_unlock',
+        ),
         if (!machine.machine.isShared && !machine.machine.isSharedMachine)
           _ResourceAction(
             'Rename',
@@ -1210,6 +1317,24 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
             () => _editMachine(MachinePickerFormKind.password),
             command: 'picker.resource_settings',
           ),
+        // An Intern 3 of this account: managed while it is online, unlocked over its hotspot while
+        // it waits at its disk's password after a restart.
+        if (_ownsIntern(machine) &&
+            _isOnline(machine) &&
+            app.harnessOs.runsHarnessOs(machine.machine.machineId))
+          _ResourceAction(
+            'Manage',
+            () => unawaited(_manageIntern(machine.machine.machineId)),
+            command: 'picker.resource_intern',
+          ),
+        if (_ownsIntern(machine) &&
+            machine.nodeOnline == false &&
+            app.harnessOs.encrypted(machine.machine.machineId))
+          _ResourceAction(
+            'Unlock',
+            () => unawaited(_unlockIntern(machine.machine.machineId)),
+            command: 'picker.resource_unlock',
+          ),
         if (!machine.isLocalMachine &&
             !machine.machine.isShared &&
             !machine.machine.isSharedMachine)
@@ -1322,7 +1447,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
               ]
             : [
                 'More models',
-                'The rest of the models the grid catalog ranks for this machine, best first.',
+                'The rest of the models that fit this machine, best first.',
               ],
         controls: true,
       );
@@ -1427,7 +1552,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
       );
     }
 
-    return ListView(
+    return LaidOutListView(
       controller: _scroll,
       padding: EdgeInsets.symmetric(
         horizontal: cell.width * 2,
@@ -1435,7 +1560,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
       ),
       children: [
         Text(
-          entry.name,
+          entry.title,
           style: desktop
               ? DesktopChrome.text(size: 15, medium: true)
               : terminalContentStyle(color: theme.foreground)
@@ -1443,14 +1568,23 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
         ),
         SizedBox(height: cell.height),
         Text(
-          inUse ? '$statusWord · this harness is on it' : statusWord,
+          [
+            if (statusWord.isNotEmpty) statusWord,
+            if (inUse)
+              entry.account != null && widget.search.modelsPane == null
+                  ? 'new agents start on it'
+                  : 'this harness is on it',
+          ].join(' · '),
           style: desktop
               ? DesktopChrome.text(size: 12, color: DesktopChrome.muted)
               : terminalContentStyle(color: theme.foreground),
         ),
         if (widget.search.modelUseErrorId == entry.id &&
             widget.search.modelUseError != null)
-          errorLine(widget.search.modelUseError!),
+          Semantics(
+            liveRegion: true,
+            child: errorLine(widget.search.modelUseError!),
+          ),
         SizedBox(height: cell.height),
         if (local != null) ...[
           // A model another app downloaded starts in that app, joined to the grid from there.
@@ -1539,6 +1673,9 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
               entry.node ??
                   (entry.source == 'Local' ? machineTitle : entry.source),
             ),
+          if (entry.account case final account?)
+            for (final limit in catalog.limitsOf(account))
+              labelValue('Detail', limit),
           if (entry.subscription case final subscription?) ...[
             ...((subscription['details'] as List?) ?? const [])
                 .map((d) => '$d')
@@ -1704,6 +1841,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
           resources?.memoryTotalBytes != null)
         'RAM ${(resources!.memoryUsedBytes! / (1024 * 1024 * 1024)).toStringAsFixed(1)} / ${(resources.memoryTotalBytes! / (1024 * 1024 * 1024)).toStringAsFixed(0)} GB',
       '${machine.agents.length} ${machine.agents.length == 1 ? 'harness' : 'harnesses'}',
+      ..._internFacts(machine),
       ..._deviceFacts(_device),
       ?app.machineListError,
       ?_messages[row!.id],
@@ -1796,7 +1934,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
   /// pair is a labelled row — [_kDetailLabelColumns] terminal columns of label.
   Widget _details(List<Object> lines, {bool controls = false}) {
     if (DesktopChrome.of(context)) {
-      return ListView(
+      return LaidOutListView(
         controller: _scroll,
         padding: const EdgeInsets.all(18),
         children: [
@@ -1834,7 +1972,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
       terminalThemeStore.value,
     );
     final muted = terminalContentStyle(color: theme.muted);
-    return ListView(
+    return LaidOutListView(
       controller: _scroll,
       padding: EdgeInsets.symmetric(
         horizontal: cell.width * 2,
@@ -1874,7 +2012,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
 
   Widget _typeHints() {
     if (DesktopChrome.of(context)) {
-      return ListView(
+      return LaidOutListView(
         controller: _scroll,
         padding: const EdgeInsets.all(18),
         children: [
@@ -1919,7 +2057,7 @@ class _SwarmResourcePreviewState extends State<SwarmResourcePreview> {
       grid.AppTheme.palette.value,
       terminalThemeStore.value,
     );
-    return ListView(
+    return LaidOutListView(
       controller: _scroll,
       padding: EdgeInsets.symmetric(
         horizontal: cell.width * 2,

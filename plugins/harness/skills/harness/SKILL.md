@@ -7,8 +7,8 @@ description: Harness runs coding agents (Claude Code, Codex and others) as harne
 
 Harness runs coding agents in sessions of their own, called harnesses, and shows each one to the person in its
 desktop, web and phone apps. With the `harness` command (or Harness's MCP tools) you can start harnesses, read
-them, wait for them and close them, and message your teammates: the harnesses in your tab, while Agent Messages are
-on. Both are experiments of the person's Harness account, in Settings ▸ Experimental, off until the person turns
+them, wait for them and close them, and message the other harnesses of your account that are in a tab, on any of its
+computers, while Agent Messages are on. Both are experiments of the person's Harness account, in Settings ▸ Experimental, off until the person turns
 them on.
 
 ## Is it here?
@@ -31,7 +31,7 @@ installer installs tmux and curl with apt-get, which asks for the person's passw
 run `sudo apt-get install -y tmux curl` first.
 
 Once Harness runs on this computer, Claude Code and Codex run its commands (`ps`, `new`, `wait`, `show`, `send`,
-`close`) and its MCP tools without asking: Harness adds them to their permission rules, and Codex runs them outside
+`close`, `accounts`, `switch`) and its MCP tools without asking: Harness adds them to their permission rules, and Codex runs them outside
 its sandbox. What you may do with them is still Harness's to decide (below). Run each `harness` command by itself,
 or join `harness` commands with `&&`: piped into another command, after `;`, or with a variable set in front, the
 rule no longer matches, so it asks, and in Codex it runs in the sandbox, which cannot reach Harness's local daemon.
@@ -57,12 +57,12 @@ the person can watch and step in.
 1. Start with `harness whoami`: who you are, whether you may start harnesses now (and if not, who can change that),
    and how many of yours are open. Then list: `harness ps`. It shows the harnesses here: state, who started each
    (`you` for yours), and what each is about.
-2. You may give work only to a harness **you started**, or to a teammate in your tab while Agent Messages are on
-   (`harness send` alone lists them). Never give work to, or close, a harness you did not start: those are the
+2. You may give work only to a harness **you started**, or to a harness of your account in a tab while Agent Messages
+   are on (`harness send` alone lists them, by tab). Never give work to, or close, a harness you did not start: those are the
    person's. You may `show` and `wait` on them.
 3. Put everything in the task when you start a harness: starting it does not let you message it. A follow-up
-   for the same work goes to it with `harness send` only if it is your teammate in your tab while Agent Messages are
-   on (Settings ▸ Experimental, off by default); otherwise start a new harness with the fuller task. Start a new one
+   for the same work goes to it with `harness send` only if it is in a tab while Agent Messages are on (Settings ▸
+   Experimental, off by default); otherwise start a new harness with the fuller task. Start a new one
    too for unrelated work, for work to run in parallel, or for another agent or machine.
 
 ## The verbs
@@ -73,8 +73,10 @@ harness ps [--all] [--machine <name>]               # the harnesses here, or on 
 harness new [agent] [--machine <name>] [folder | project] --name <name> -- <task>
 harness wait <name>[,<name>…] [--any] [--timeout 30m]
 harness show <name> [--chars N]                     # its state, the last ask and its answer
-harness send <name> "text"                          # a teammate in this tab, while Agent Messages are on
+harness send <name> "text"                          # a harness of your account in a tab, while Agent Messages are on
 harness close <name> [--now]                        # when you are done with one you started
+harness accounts [--next claude]                    # the quota of each account of the person's, or the one to go to now
+harness switch [<name>] --account <label>           # a Claude Code agent, or you, to another account, same conversation
 ```
 
 - **Always `--name`** what you start (`--name reviewer`): an unnamed harness takes its session's title, which
@@ -86,9 +88,10 @@ harness close <name> [--now]                        # when you are done with one
   rather than a folder of your own: Claude Code and Codex ask the person to trust a folder Harness did not make.
 - Put the whole task in `-- <task>`: what to do, where, what done looks like, and what to answer with. A task
   holds 2,000 characters; for a longer one, write it to a file and name the file in the task.
-- `wait` exits 0 when it is idle (or you closed it), 3 when it needs the person (a question or a permission:
-  only the person answers those, so tell them), 4 when it stopped or is gone, 124 on timeout. `--timeout 0`
-  waits as long as it takes.
+- `wait` exits 0 when it is idle (or you closed it), 1 when its launch failed (`show` says why), 3 when it needs
+  the person (a question, a permission, or a problem only they can fix: tell the person, or answer it with
+  `harness keys`), 4 when it stopped, is gone, or its machine refused it, 124 on timeout.
+  `--timeout 0` waits as long as it takes.
 - Read the result with `show` instead of asking for a summary.
 - `close` what you started once you have its answer. It keeps the conversation; the person can resume it.
   It refuses while the harness is working, unless `--now`. One closed while still starting may have no
@@ -96,21 +99,50 @@ harness close <name> [--now]                        # when you are done with one
 - Every verb ends with `Next:`, the command to run next: follow it. `--json` gives it as `next`. Every error
   says what to run next.
 - A harness waiting on a question or a permission is shown as `needs the person`: tell the person.
+- An agent Harness cannot follow until the person acts shows as `held`, with what to do: tell the person.
 - Exit 5 means refused (your limits, the person's setting, or a harness you did not start): do not retry it;
   tell the person, or do the work yourself.
 - `harness help agents` prints the commands, states, exit codes and rules on one screen.
 
 ## Inside a harness, or outside
 
-- **In a harness** (Harness made your terminal pane): `harness send` works only to teammates in your tab, while
-  Agent Messages are on (Settings ▸ Experimental, off by default). A harness you started, or the one that started
-  you, is no exception: outside your tab, or with Agent Messages off, put everything in the task and read the answer
-  with `show`.
+- **In a harness** (Harness made your terminal pane): `harness send` reaches every harness of your account that is
+  in a tab, by its name (`api-1a2b`; the bare name when only one harness has it), while Agent Messages are on
+  (Settings ▸ Experimental, off by default). A harness you started, or the one that started you, is no exception: in
+  no tab, or with Agent Messages off, put everything in the task and read the answer with `show`.
 - **Outside Harness** (Claude Code or Codex in a terminal app, an editor or the person's own tmux): Harness tells
   you by your session. `harness whoami` (and the top of `harness ps`) says "You: <agent>, outside Harness, on
   <machine>.", and `harness ps` marks what this session started as `you`; the limits below apply; and you may close only what this session started. Nothing can
   message you, and `harness send` is not available: put everything in the task, and for a follow-up start a new
   harness with the fuller task.
+
+## Accounts and limits
+
+The person may have several Claude Code and Codex accounts. You read their quota, start harnesses on them and switch
+a Claude Code or Codex agent between them by the labels `harness accounts` gives. Anthropic or OpenAI may see moving at
+a limit as avoiding it, and lock an account.
+
+```
+Before heavy work:    harness accounts. Yours has no room: harness switch --account <label>, then end your turn.
+An agent at a limit:  with Switch accounts automatically on, it moves to the account whose limit resets soonest, and
+                      carries on. Else harness wait and harness watch say so, and harness accounts --next claude
+                      --for <name> names that account: harness switch <name> --account <label>. Never back and forth.
+Every account spent:  harness accounts --next claude says the first reset. Tell the person, or come back then: switch
+                      the agent to that account, or, if it is on it already, harness tell <name> -- go on
+Paused:               harness accounts says paused. The person keeps it for other work: never choose it.
+Codex:                its agents stay on their account, for now. At a limit, harness accounts --next codex --for <name>,
+                      then a new one there: harness new codex --account <label> --name <name> -- <task>
+Several agents:       spread them, never all on one account. Short work goes first to the one with room that resets
+                      soonest, as what is left there is lost; long work to the one with the most left, of the week too:
+  harness accounts
+    Work       5h 35% used, resets 3:45 pm · week 58% used, resets Mon 9:00 am
+    Personal   5h 10% used, resets 6:10 pm · week 12% used, resets Thu 8:00 am
+  harness new claude --account Work --name typos -- Fix the typos in README.md
+  harness new claude --account Personal --name api-tests -- Write tests for every route in api/
+  harness wait typos,api-tests
+    api-tests: needs the person · at its 5-hour limit on Personal, resets 6:10 pm
+  harness switch api-tests --account Work
+```
 
 ## Example: a second opinion from Codex
 
@@ -128,14 +160,17 @@ the answer. For several at once, start each with its own name and wait on all of
 ## Harness's MCP tools
 
 If Harness's MCP server (`harness mcp`) is connected, its tools are the same verbs under the same rules:
-`harness_whoami` (whoami), `harness_list` (ps), `harness_start` (new: task, name, `folder` or `project`, `agent` claude or codex, `machine`),
+`harness_whoami` (whoami), `harness_list` (ps), `harness_start` (new: task, name, `folder` or `project`, `agent` claude or codex, `account`, `machine`, `tab`),
 `harness_wait` (up to 120 seconds by default and 600 at most; if they are still working, call it again),
-`harness_read` (show), `harness_close` (close), and `harness_send` (send), offered only inside a harness.
+`harness_read` (show), `harness_close` (close), `harness_accounts` (accounts: `next`, `for`, `machine`), `harness_switch`
+(switch: `account`, `name`, `machine`), and `harness_send` (send), offered only inside a harness.
 
 ## Limits and rules
 
-- At most 4 live harnesses of yours, and 20 starts in 10 minutes. A harness another agent started may not start
-  harnesses itself: if you were started by one, do the work yourself, or say in your answer what else is needed.
+- 20 starts in 10 minutes. A tab holds 128 harnesses, and a full one refuses the start: close one of yours in it, or
+  open the new one in another tab with `harness new … --tab "<name>"`.
+- A harness another agent started may not start harnesses itself: if you were started by one, do the work yourself, or
+  say in your answer what else is needed.
   Every limit refuses with a message; do not work around it.
 - Harness cleans up after you: closing a harness closes the harnesses it started, and one another agent started
   is closed once it has sat idle 30 minutes after its last answer, unless the person typed into it. Its

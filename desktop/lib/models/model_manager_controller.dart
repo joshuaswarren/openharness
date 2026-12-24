@@ -9,6 +9,7 @@ import '../core/project_folder.dart';
 import '../core/test_run.dart';
 import '../state/app_state.dart';
 import '../widgets/grid_model_picker.dart' show modelPickerSupports;
+import '../ws/ws_conn.dart' show WsRequestFailure;
 import 'local_model.dart';
 import 'api_connections_controller.dart';
 
@@ -62,6 +63,10 @@ class ModelManagerController extends ChangeNotifier {
   DateTime? _lastInventoryAttempt;
   bool _panelVisible = false;
   int _actionRevision = 0;
+
+  /// The daemon refused this machine's models for good (a computer shared with
+  /// this account): polling again every four seconds only grows the log.
+  bool _guestRefused = false;
   String? _dismissedReadyId;
   GridModels? models;
   List<LocalModel> localModels = const [];
@@ -177,6 +182,7 @@ class ModelManagerController extends ChangeNotifier {
         // A minimised or background app reads nothing, busy or not: the daemon owns the operation
         // either way, and the one refresh on return ([_foregroundChanged]) catches up.
         if (!app.inForeground) return;
+        if (_guestRefused) return;
         if (backgroundInventory && !_panelVisible && !busy) {
           if (machine?.connectionStatus != ConnectionStatus.connected ||
               machine?.isOffline == true) {
@@ -246,6 +252,7 @@ class ModelManagerController extends ChangeNotifier {
       pendingOperation = null;
       pendingId = null;
       _dismissedReadyId = null;
+      _guestRefused = false;
       models = null;
       localModels = const [];
       memoryBytes = null;
@@ -308,8 +315,8 @@ class ModelManagerController extends ChangeNotifier {
     unawaited(refresh());
   }
 
-  /// Another surface's read, or the daemon's `grid_models_changed` push, changed the app's picture
-  /// of this machine's grids: take it, with no read of our own.
+  /// Another surface's read changed the app's picture of this machine's grids: take it, with no
+  /// read of our own.
   void _pictureChanged() {
     if (targetMachineId != null) return;
     final owner = machine;
@@ -541,6 +548,9 @@ class ModelManagerController extends ChangeNotifier {
     bool setup = false,
     bool local = true,
   }) async {
+    // Refused for good on a computer shared with this account: nothing but a forced read (Try again)
+    // asks again, so a four-second poll cannot grow the log with the same refusal.
+    if (_guestRefused && !force) return;
     final owner = machine;
     if (owner == null ||
         owner.connectionStatus != ConnectionStatus.connected ||
@@ -567,7 +577,8 @@ class ModelManagerController extends ChangeNotifier {
           if (_current(owner)) {
             // The panel says so when ITS read could not reach the machine ("Shared models are
             // unavailable." with Try again) — that failure is kept out of the shared picture, so no
-            // other surface blanks. Answered, it shows the picture: a push that landed meanwhile is newer.
+            // other surface blanks. Answered, it shows the picture: a wake's answer that landed
+            // meanwhile is newer.
             models = answer.reachable
                 ? app.gridPictures[owner.machine.machineId] ?? answer
                 : answer;
@@ -637,6 +648,18 @@ class ModelManagerController extends ChangeNotifier {
                     (m) => m.operation?.id == pendingOperation?.id,
                   ))) {
             pendingOperation = null;
+          }
+        } on WsRequestFailure catch (failure) {
+          if (_current(owner) && revision == _actionRevision) {
+            inventoryAvailable = false;
+            // A computer shared with this account never offers its models, and asking again will
+            // not change that: say so once and stop the four-second poll.
+            if (failure.code == 'GUEST_NOT_ALLOWED') {
+              _guestRefused = true;
+              error = 'Models are not available on a computer shared with you.';
+            } else {
+              error = 'Models are unavailable. Try again.';
+            }
           }
         } catch (_) {
           if (_current(owner) && revision == _actionRevision) {
@@ -719,7 +742,9 @@ class ModelManagerController extends ChangeNotifier {
     }
   }
 
-  Future<void> control(LocalModel model, String action) async {
+  /// Answers why the request was refused, or null. The answer is kept for the caller: the list read that follows
+  /// clears [error] (2026-10-26: "Free plan allows 5 networks").
+  Future<String?> control(LocalModel model, String action) async {
     final owner = machine;
     if (owner == null ||
         owner.connectionStatus != ConnectionStatus.connected ||
@@ -728,21 +753,24 @@ class ModelManagerController extends ChangeNotifier {
         owner.machine.isShared ||
         busy ||
         !inventoryAvailable) {
-      return;
+      return null;
     }
     final current = localModels
         .where((entry) => entry.id == model.id)
         .firstOrNull;
-    if (current == null) return;
+    if (current == null) return null;
     final download = action == 'download';
     final startModel = action == 'start';
     if (download) {
-      if (!supportsDownload || current.downloaded || !current.canStart) return;
+      if (!supportsDownload || current.downloaded || !current.canStart) {
+        return null;
+      }
     } else if (startModel) {
-      if (!current.canStart) return;
+      if (!current.canStart) return null;
     } else if (action != 'stop' || !current.canStop) {
-      return;
+      return null;
     }
+    String? refused;
     pendingId = model.id;
     _actionRevision++;
     inventoryAvailable = false;
@@ -759,10 +787,13 @@ class ModelManagerController extends ChangeNotifier {
               model.id,
               start: startModel,
             );
-      if (!_current(owner)) return;
-      error = answer['error'] as String?;
+      if (!_current(owner)) return null;
+      error = refused = answer['error'] as String?;
       pendingOperation = LocalModelOperation.parse(answer['operation']);
       operationBusy = pendingOperation?.active == true;
+    } on WsRequestFailure catch (failure) {
+      // The CLI refused it, in its own words (grid's plan limit, a sign-in): those, not a generic retry.
+      if (_current(owner)) error = refused = failure.detail ?? failure.code;
     } catch (_) {
       if (_current(owner)) {
         error =
@@ -778,6 +809,7 @@ class ModelManagerController extends ChangeNotifier {
         if (_current(owner)) await refresh();
       }
     }
+    return refused;
   }
 
   @override

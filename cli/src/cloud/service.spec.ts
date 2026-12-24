@@ -1,15 +1,28 @@
 /**
  * The cloud service against scripted makers: never a real Fo, Devin or Cursor, and a throwaway data folder.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CloudCore } from '../core/api.js'
 import type { CloudHarness } from '../lib/cloudAgents.js'
 import type { Bridge } from './bridge.js'
-import { nameFor, repositoryOf, startCloudService } from './service.js'
+import { SAID_MAX, repositoryOf } from '../lib/cloudAgents.js'
+import { questionIn } from './fo.js'
+import { cloudCard, nameFor, startCloudService } from './service.js'
 import { CloudError, type CloudAdapter, type CloudUpdate } from './types.js'
+
+// Pass-through, each call that could write a file recorded: what a save does to its target.
+const fsCalls = vi.hoisted(() => [] as Array<{ call: string; path: unknown; from?: unknown }>)
+vi.mock('node:fs', async original => {
+  const actual = await original<typeof import('node:fs')>()
+  return { ...actual,
+    openSync: (...args: Parameters<typeof actual.openSync>) => { fsCalls.push({ call: 'openSync', path: args[0] }); return actual.openSync(...args) },
+    writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => { fsCalls.push({ call: 'writeFileSync', path: args[0] }); return actual.writeFileSync(...args) },
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => { fsCalls.push({ call: 'renameSync', path: args[1], from: args[0] }); return actual.renameSync(...args) },
+  }
+})
 
 const owner = { local: true, owner: true }
 let dataDir: string
@@ -25,7 +38,7 @@ beforeEach(() => {
   nextTimer = 1
   doors = { publish: vi.fn(), ask: vi.fn(), unask: vi.fn() }
 })
-afterEach(() => rmSync(dataDir, { recursive: true, force: true }))
+afterEach(() => { vi.restoreAllMocks(); rmSync(dataDir, { recursive: true, force: true }) })
 
 /** A maker whose answers the test scripts, one look at a time. */
 function maker(over: Partial<CloudAdapter> = {}) {
@@ -48,13 +61,13 @@ const bridge = (connections: unknown[] = []): Bridge => ({
   api: vi.fn(async () => ({ status: 200, json: {} })),
 })
 
-function start(adapters: Record<string, CloudAdapter>, given = bridge()) {
+function start(adapters: Record<string, CloudAdapter>, given = bridge(), log: (line: string) => void = () => {}) {
   return startCloudService({
     dataDir, core: doors as unknown as CloudCore, bridge: given, adapters: adapters as never,
     now: () => clock,
     setTimer: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id },
     clearTimer: (id) => { timers.delete(id as number) },
-    log: () => {},
+    log,
   })
 }
 
@@ -120,7 +133,7 @@ describe('a cloud harness', () => {
     expect(await service.port.create({ engine: 'devin-cloud', prompt: 'x', repositoryUrl: 'https://gitlab.com/acme/api' })).toMatchObject({ ok: false, error: 'INVALID_REQUEST', detail: expect.stringContaining('not a GitHub repository') })
     expect(devin.start).not.toHaveBeenCalled()
     expect(await service.port.create({ engine: 'devin-cloud', prompt: 'x', repository: 'acme/api' })).toEqual({ ok: false, error: 'NOT_CONNECTED', detail: 'Add your Devin API key' })
-    expect(await service.port.create({ engine: 'fo', prompt: 'x' })).toEqual({ ok: false, error: 'CLOUD_FAILED', detail: 'Fo could not be reached. Try again.' })
+    expect(await service.port.create({ engine: 'fo', prompt: 'x' })).toEqual({ ok: false, error: 'UNREACHABLE', detail: 'Fo could not be reached. Try again.' })
     expect(doors.publish).not.toHaveBeenCalled()
   })
 
@@ -159,7 +172,8 @@ describe('a cloud harness', () => {
   it('says why it cannot reach its maker and looks again later', async () => {
     const devin = maker({ poll: vi.fn(async () => { throw new CloudError('RATE_LIMITED', 'Devin Cloud is busy.') }) })
     const fo = maker({ id: 'fo', poll: vi.fn(async () => { throw new Error('socket') }) })
-    const service = start({ 'devin-cloud': devin, fo })
+    const lines: string[] = []
+    const service = start({ 'devin-cloud': devin, fo }, bridge(), (line) => lines.push(line))
     await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
     await tick()
     expect(published()[0].activity).toBe('Devin Cloud is busy.')
@@ -167,6 +181,8 @@ describe('a cloud harness', () => {
     await service.port.create({ engine: 'fo', prompt: 'book a haircut' })
     await tick()
     expect(published().find((harness) => harness.agent === 'fo')!.activity).toBe('Fo could not be reached.')
+    expect(lines).toContainEqual(expect.stringMatching(/ look failed \(1\): CloudError RATE_LIMITED$/))
+    expect(lines).toContainEqual(expect.stringMatching(/ look failed \(1\): Error$/))
   })
 
   it('takes words and refuses them when its maker does', async () => {
@@ -180,6 +196,9 @@ describe('a cloud harness', () => {
     expect(await service.requests.cloud_send!({ agentId, text: 'also the tests' }, owner)).toEqual({ ok: true })
     devin.send = vi.fn(async () => { throw new CloudError('BUSY', 'Devin Cloud is still working.') })
     expect(await service.requests.cloud_send!({ agentId, text: 'more' }, owner)).toEqual({ error: 'BUSY', detail: 'Devin Cloud is still working.' })
+    // No answer, or one cut off: its maker may have the words (#6057).
+    devin.send = vi.fn(async () => { throw new DOMException('The operation timed out.', 'TimeoutError') })
+    expect(await service.port.deliver(agentId, 'more')).toEqual({ ok: false, error: 'UNREACHABLE', detail: 'Devin Cloud could not be reached. Try again.' })
     expect(await service.requests.cloud_send!({ agentId, text: 'more' }, { local: false, owner: false })).toEqual({ error: 'OWNER_REQUIRED' })
     const saved = JSON.parse(readFileSync(join(dataDir, 'cloud', 'harnesses.json'), 'utf8'))
     expect(saved.harnesses[0].remote).toEqual({ id: 'devin-1', run: 'run-2' })
@@ -221,6 +240,8 @@ describe('a cloud harness', () => {
     devin.looks.push({ messages: [{ id: 'm1', text: 'Opened #42.', at: 'x' }], state: 'idle' })
     await tick()
     expect(published()[0].said).toBe('Opened #42.')
+    // And those words as the dial's card reads them: worked out here, where the maker is faced, never in the core.
+    expect(published()[0].card).toEqual({ recap: 'Opened #42.', text: 'Opened #42.' })
     first.stop()
     const file = join(dataDir, 'cloud', 'harnesses.json')
     const saved = JSON.parse(readFileSync(file, 'utf8'))
@@ -228,12 +249,43 @@ describe('a cloud harness', () => {
     writeFileSync(file, JSON.stringify(saved))
     start({ 'devin-cloud': devin }).republish()
     expect(published()[0].said).toBe('Opened #42.')
-    // Nothing said at all: nothing to find.
+    expect(published()[0].card).toEqual({ recap: 'Opened #42.', text: 'Opened #42.' })
+    // The card is never saved: it is worked out from what was.
+    expect(JSON.stringify(JSON.parse(readFileSync(file, 'utf8')))).not.toContain('"card"')
+    // Nothing said at all: nothing to find, and no card.
     saved.harnesses[0].harness.said = null
     writeFileSync(file, JSON.stringify(saved))
     rmSync(join(dataDir, 'cloud', `${saved.harnesses[0].harness.agentId}.jsonl`))
     start({ 'devin-cloud': devin }).republish()
     expect(published()[0].said).toBeNull()
+    expect(published()[0].card).toBeNull()
+  })
+
+  it('works a card out of words: a headline and the text under it, or none where they hold nothing to show', () => {
+    expect(cloudCard('Opened #42.')).toEqual({ recap: 'Opened #42.', text: 'Opened #42.' })
+    expect(cloudCard('## Booked\n\nBooked for **9:30** at Hair Lab.')).toEqual({ recap: 'Booked for 9:30 at Hair Lab.', text: 'Booked Booked for 9:30 at Hair Lab.' })
+    expect(cloudCard('**  **')).toBeNull()
+    expect(cloudCard('')).toBeNull()
+  })
+
+  it('reads a maker\'s markdown into the card\'s two lines, and none from words that hold nothing to say', async () => {
+    const devin = maker()
+    const service = start({ 'devin-cloud': devin })
+    await service.port.create({ engine: 'devin-cloud', prompt: 'book it', repository: 'acme/api' })
+    devin.looks.push({ messages: [{ id: 'm1', text: '## Booked\n\nBooked for **9:30** at Hair Lab. See you Saturday.', at: 'x' }], state: 'idle' })
+    await tick()
+    expect(published()[0].card).toEqual({ recap: 'Booked for 9:30 at Hair Lab. See you Saturday.', text: 'Booked Booked for 9:30 at Hair Lab. See you Saturday.' })
+    // Told again with nothing new said: the same card, not worked out again.
+    const card = published()[0].card
+    service.republish()
+    expect(published()[0].card).toBe(card)
+    // Only markers: something said, and nothing a card can show.
+    await service.port.create({ engine: 'devin-cloud', prompt: 'and this', repository: 'acme/api' })
+    devin.looks.push({ messages: [{ id: 'm2', text: '**  **', at: 'x' }], state: 'idle' })
+    await tick()
+    const marked = published().find((row) => row.said === '**  **')
+    expect(marked).toBeDefined()
+    expect(marked!.card).toBeNull()
   })
 
   it('is watched again after a restart, and tells a reconnected core everything again', async () => {
@@ -289,6 +341,59 @@ describe('a cloud harness', () => {
     service.stop()
   })
 
+  it('keeps the maker\'s status beside its own, and drops it when the person writes or stops', async () => {
+    const devin = maker({ start: vi.fn(async () => ({ remote: { id: 'devin-1' }, links: [], update: { messages: [], state: 'starting' as const, providerStatus: { status: 'new', detail: null } } })) })
+    const service = start({ 'devin-cloud': devin })
+    await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
+    const agentId = published()[0].agentId
+    const file = join(dataDir, 'cloud', 'harnesses.json')
+    expect(published()[0].providerStatus).toEqual({ status: 'new', detail: null })
+    expect(JSON.parse(readFileSync(file, 'utf8')).harnesses[0].harness.providerStatus).toEqual({ status: 'new', detail: null })
+    // No new messages: the status still moves, and a detail that went away does not stay.
+    devin.looks.push({ messages: [], providerStatus: { status: 'running', detail: 'working' } })
+    devin.looks.push({ messages: [], providerStatus: { status: 'running', detail: null } })
+    await tick()
+    expect(published()[0]).toMatchObject({ state: 'starting', providerStatus: { status: 'running', detail: null } })
+    devin.looks.push({ messages: [{ id: 'm1', text: 'Done.', at: 'x' }], state: 'idle', providerStatus: { status: 'running', detail: 'finished' } })
+    await tick()
+    expect(published()[0]).toMatchObject({ state: 'idle', providerStatus: { status: 'running', detail: 'finished' } })
+    service.stop()
+    doors.publish.mockClear()
+    const again = start({ 'devin-cloud': devin })
+    again.republish()
+    expect(published()[0].providerStatus).toEqual({ status: 'running', detail: 'finished' })
+    // A harness saved before this field existed is still a harness.
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    delete saved.harnesses[0].harness.providerStatus
+    writeFileSync(file, JSON.stringify(saved))
+    again.stop()
+    const restarted = start({ 'devin-cloud': devin })
+    restarted.republish()
+    expect(published()[0].providerStatus).toBeUndefined()
+    expect(published()[0]).toMatchObject({ agentId, state: 'idle' })
+    devin.looks.push({ messages: [], state: 'working', providerStatus: { status: 'running', detail: 'working' } })
+    expect(await restarted.port.deliver(agentId, 'go on')).toEqual({ ok: true })
+    await tick()
+    expect(published()[0].providerStatus).toEqual({ status: 'running', detail: 'working' })
+    doors.ask.mockClear()
+    expect(await restarted.port.deliver(agentId, 'and more')).toEqual({ ok: true })
+    expect(published()[0].providerStatus).toBeUndefined()
+    // The wait just answered is not asked again. The status on that look still replaces the one the send cleared.
+    devin.looks.push({ messages: [], state: 'needs_input', question: { text: 'Which branch?', choices: [] }, providerStatus: { status: 'running', detail: 'waiting_for_user' } })
+    await tick()
+    expect(doors.ask).not.toHaveBeenCalled()
+    expect(published()[0]).toMatchObject({ state: 'working', providerStatus: { status: 'running', detail: 'waiting_for_user' } })
+    devin.looks.push({ messages: [{ id: 'm2', text: 'I drafted a plan.', at: 'x' }], state: 'stopped', activity: 'The session was stopped by request.', providerStatus: { status: 'suspended', detail: 'user_request' } })
+    await tick()
+    expect(published()[0]).toMatchObject({ state: 'stopped', activity: 'The session was stopped by request.', providerStatus: { status: 'suspended', detail: 'user_request' } })
+    expect(restarted.transcript(agentId).some((message) => message.text === 'I drafted a plan.')).toBe(true)
+    await restarted.port.stopHarness(agentId)
+    expect(published()[0]).toMatchObject({ state: 'stopped' })
+    expect(published()[0].providerStatus).toBeUndefined()
+    expect(JSON.parse(readFileSync(file, 'utf8')).harnesses[0].harness.providerStatus).toBeUndefined()
+    restarted.stop()
+  })
+
   it('stops looking at one unchanged for a day', async () => {
     const devin = maker()
     const service = start({ 'devin-cloud': devin })
@@ -336,7 +441,7 @@ describe('what the review found', () => {
     const devin = maker()
     const service = start({ 'devin-cloud': devin })
     await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
-    devin.looks.push({ messages: [{ id: 'm1', text: 'Done.', at: 'x' }], state: 'idle', activity: null })
+    devin.looks.push({ messages: [{ id: 'm1', text: 'Done.', at: 'x' }], state: 'idle', activity: null, providerStatus: { status: 'running', detail: 'finished' } })
     await tick()
     const agentId = published()[0].agentId
     expect(published()[0].state).toBe('idle')
@@ -345,14 +450,15 @@ describe('what the review found', () => {
     const sent = service.port.deliver(agentId, 'and the docs')
     await new Promise((resolve) => setTimeout(resolve, 0))
     expect(published()[0]).toMatchObject({ state: 'working', activity: null })
+    expect(published()[0].providerStatus).toBeUndefined()
     release()
     expect(await sent).toEqual({ ok: true })
     expect([...timers.values()].map((timer) => timer.ms)).toEqual([2_000])
-    devin.looks.push({ messages: [{ id: 'm2', text: 'Docs too.', at: 'x' }], state: 'idle', activity: 'Finished' })
+    devin.looks.push({ messages: [{ id: 'm2', text: 'Docs too.', at: 'x' }], state: 'idle', activity: 'Finished', providerStatus: { status: 'running', detail: 'finished' } })
     await tick()
     devin.send = vi.fn(async () => { throw new CloudError('BUSY', 'Devin Cloud is still working.') })
     expect(await service.port.deliver(agentId, 'more')).toMatchObject({ ok: false, error: 'BUSY' })
-    expect(published()[0]).toMatchObject({ state: 'idle', activity: 'Finished' })
+    expect(published()[0]).toMatchObject({ state: 'idle', activity: 'Finished', providerStatus: { status: 'running', detail: 'finished' } })
     // Not saved while it was only told.
     expect(JSON.parse(readFileSync(join(dataDir, 'cloud', 'harnesses.json'), 'utf8')).harnesses[0].harness.state).toBe('idle')
     service.stop()
@@ -444,6 +550,184 @@ describe('what the review found', () => {
   })
 })
 
+describe('a key in a cloud agent\'s words', () => {
+  // Fake secrets are joined at run time, so no line of source holds a whole token for a secret scanner to flag.
+  const fake = (...parts: string[]) => parts.join('')
+  const KEY = fake('sk-', 'F4keKey0'.repeat(4))
+  /** Whether any 6 characters of [key] show in [text]. */
+  const leaks = (text: string, key = KEY) => Array.from({ length: key.length - 5 }, (_, i) => key.slice(i, i + 6)).some((part) => text.includes(part))
+
+  /** A Devin Cloud harness that has said [text]. */
+  async function saying(text: string) {
+    const devin = maker()
+    const service = start({ 'devin-cloud': devin })
+    await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
+    devin.looks.push({ messages: [{ id: 'm1', text, at: 'x' }], state: 'idle' })
+    await tick()
+    return { service, harness: published()[0] }
+  }
+
+  it('a cloud agent\'s words with a key across 4000: said, its card and its full text hold no fragment', async () => {
+    // The key starts at 3990: cut at 4000 first, its first 10 characters would stay.
+    const words = `${'a '.repeat(1995)}${KEY} done`
+    const { service, harness } = await saying(words)
+    // `said` is also the full text the core attaches to the dial's long view.
+    expect(leaks(harness.said!)).toBe(false)
+    expect(harness.said).toBe(`${'a '.repeat(1995)}[secret] done`.slice(0, SAID_MAX))
+    expect(leaks(JSON.stringify(harness.card))).toBe(false)
+    // The conversation keeps the words as said: it is read in the app, never sent to a device.
+    expect(service.transcript(harness.agentId).at(-1)!.text).toBe(words)
+    service.stop()
+  })
+
+  it('its card\'s 180 and 250 cuts hold [secret]', async () => {
+    // A key long enough to cross the headline's cut at 180 from before the word-boundary rule's 108.
+    const long = fake('sk-', 'F4keKey0'.repeat(12))
+    const { service, harness } = await saying(`${'a '.repeat(50)}${long} ${'b '.repeat(40)}${'c '.repeat(100)}end.`)
+    expect(harness.card!.recap).toContain('[secret]')
+    expect(harness.card!.text).toContain('[secret]')
+    expect(leaks(harness.card!.recap, long)).toBe(false)
+    expect(leaks(harness.card!.text, long)).toBe(false)
+    service.stop()
+  })
+
+  it('its question from its last words with a key across 500 holds no fragment', async () => {
+    const devin = maker()
+    const service = start({ 'devin-cloud': devin })
+    await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
+    // The key starts at 490: cut at 500 first, its first 10 characters would stay.
+    devin.looks.push({ messages: [{ id: 'm1', text: `${'a '.repeat(245)}${KEY} done`, at: 'x' }], state: 'working' }, { messages: [], state: 'needs_input' })
+    await tick()
+    clock += 1
+    for (const [, timer] of timers) timer.fn()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const asked = doors.ask.mock.calls.at(-1)![2] as { text: string; choices: string[] }
+    expect(leaks(asked.text)).toBe(false)
+    expect(asked.text).toBe(`${'a '.repeat(245)}[secret] done`.slice(0, 500))
+    // A maker's own question is asked masked too.
+    devin.looks.push({ messages: [{ id: 'm2', text: 'Which key?', at: 'y' }], state: 'needs_input', question: { text: `Use ${KEY}?`, choices: ['yes', 'no'] } })
+    await tick()
+    expect(doors.ask.mock.calls.at(-1)![2]).toEqual({ text: 'Use [secret]?', choices: ['yes', 'no'] })
+    service.stop()
+  })
+
+  it('Fo\'s reply with a key across 500 asks no fragment', async () => {
+    const fo = maker({ id: 'fo', start: vi.fn(async () => ({ remote: { id: 'fo-1' }, links: [] })) })
+    const service = start({ fo })
+    await service.port.create({ engine: 'fo', prompt: 'book it' })
+    // The key starts at 490: the question read from the reply (fo.ts) and cut at 500 first, its first 10 characters would stay.
+    const reply = `${'a '.repeat(245)}${KEY} done?\n\n1) yes\n2) no`
+    fo.looks.push({ messages: [{ id: 'm1', text: reply, at: 'x' }], state: 'needs_input', question: questionIn(reply) })
+    await tick()
+    const asked = doors.ask.mock.calls.at(-1)![2] as { text: string; choices: string[] }
+    expect(leaks(asked.text)).toBe(false)
+    expect(asked.text).toBe(`${'a '.repeat(245)}[secret] done?`.slice(0, 500))
+    service.stop()
+  })
+
+  it('a maker\'s own question with a key across 500 is asked masked, then cut', async () => {
+    const devin = maker()
+    const service = start({ 'devin-cloud': devin })
+    await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
+    // Devin's adapter asks its newest words whole (devin.ts): the cut is the service's, after the mask.
+    const words = `${'a '.repeat(245)}${KEY} done ${'b '.repeat(100)}`
+    devin.looks.push({ messages: [{ id: 'm1', text: words, at: 'x' }], state: 'needs_input', question: { text: words, choices: [] } })
+    await tick()
+    const asked = doors.ask.mock.calls.at(-1)![2] as { text: string; choices: string[] }
+    expect(leaks(asked.text)).toBe(false)
+    expect(asked.text).toBe(`${'a '.repeat(245)}[secret] done ${'b '.repeat(100)}`.slice(0, 500))
+    service.stop()
+  })
+
+  describe('Fo\'s choices with a key', () => {
+    const KEY2 = fake('sk-', 'S3condK3y'.repeat(4))
+    /** A Fo harness asking with [choices]: its id, a way to ask again, and the request and question the core was asked. */
+    async function asking(choices: string[]) {
+      const fo = maker({ id: 'fo', start: vi.fn(async () => ({ remote: { id: 'fo-1' }, links: [] })) })
+      const service = start({ fo })
+      await service.port.create({ engine: 'fo', prompt: 'book it' })
+      const agentId = published()[0].agentId
+      const offer = async (offered: string[]) => {
+        fo.looks.push({ messages: [{ id: `m-${offered.join()}`, text: 'Which key?', at: 'x' }], state: 'needs_input', question: { text: 'Which key?', choices: offered } })
+        await tick()
+        const [, requestId, question] = doors.ask.mock.calls.at(-1)! as [string, string, { text: string; choices: string[] }]
+        return { requestId, question }
+      }
+      return { fo, service, agentId, offer, ...(await offer(choices)) }
+    }
+
+    it('show masked, and the one answered goes to Fo as it offered it', async () => {
+      const { fo, service, agentId, requestId, question } = await asking([`use ${KEY}`, 'none'])
+      expect(question).toEqual({ text: 'Which key?', choices: ['use [secret]', 'none'] })
+      expect(await service.port.answer(agentId, requestId, { answer: 'use [secret]' })).toEqual({ ok: true })
+      expect(fo.send).toHaveBeenLastCalledWith(expect.anything(), `use ${KEY}`)
+      service.stop()
+    })
+
+    it('two that mask the same gain their place first, and each answers as its own', async () => {
+      const { fo, service, agentId, requestId, question } = await asking([`use ${KEY}`, `use ${KEY2}`])
+      expect(question.choices).toEqual(['(1) use [secret]', '(2) use [secret]'])
+      expect(await service.port.answer(agentId, requestId, { answer: '(2) use [secret]' })).toEqual({ ok: true })
+      expect(fo.send).toHaveBeenLastCalledWith(expect.anything(), `use ${KEY2}`)
+      service.stop()
+    })
+
+    it('offered again with other choices that mask the same, the one shown before is refused, not sent as another', async () => {
+      const { fo, service, agentId, requestId, offer } = await asking([`use ${KEY}`, 'none'])
+      const again = await offer([`use ${KEY2}`, 'none'])
+      expect(again.question.choices).toEqual(['use [secret]', 'none'])
+      expect(again.requestId).not.toBe(requestId)
+      expect(await service.port.answer(agentId, requestId, { answer: 'use [secret]' })).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
+      expect(fo.send).not.toHaveBeenCalled()
+      service.stop()
+    })
+  })
+
+  it('its activity text and a failed look\'s text with a key are masked', async () => {
+    const devin = maker()
+    const service = start({ 'devin-cloud': devin })
+    await service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
+    devin.looks.push({ messages: [], state: 'working', activity: `Exporting ${KEY}` })
+    await tick()
+    expect(published()[0].activity).toBe('Exporting [secret]')
+    devin.poll = vi.fn(async () => { throw new CloudError('CLOUD_FAILED', `Devin Cloud refused ${KEY}.`) })
+    await tick()
+    expect(published()[0].activity).toBe('Devin Cloud refused [secret].')
+    service.stop()
+  })
+
+  it('a said this build saved at SAID_MAX reads back as it was, so the core raises no new card', async () => {
+    // Masked, then cut at 4000 inside `done`: its last run is a word cut short, not a key.
+    const { service, harness: before } = await saying(`${'a '.repeat(1995)}${KEY} done`)
+    service.stop()
+    expect(before.said).toHaveLength(SAID_MAX)
+    const again = start({})
+    again.republish()
+    // The core tells a harness whose row changed as news (core/agents/cloud.ts `publish`): the row reads back the same.
+    expect(published()[0]).toEqual(before)
+    again.stop()
+  })
+
+  it('a saved said at SAID_MAX ending mid-key reads back with no fragment', () => {
+    mkdirSync(join(dataDir, 'cloud'), { recursive: true })
+    const saved = (agentId: string, said?: string) => ({ harness: { agentId, agent: 'devin-cloud', name: agentId, state: 'idle', activity: null, repository: null, branch: null, links: [], messages: 2, createdAt: 'x', updatedAt: 'x', ...(said === undefined ? {} : { said }) }, remote: { id: agentId } })
+    // Saved by a run that cut before it masked: it ends in the key's first 10 characters.
+    const cut = `${'a '.repeat(1995)}${KEY}`.slice(0, SAID_MAX)
+    writeFileSync(join(dataDir, 'cloud', 'harnesses.json'), JSON.stringify({ harnesses: [saved('cloud_a', cut), saved('cloud_b')] }))
+    // Saved before it kept its last words: they are read from its conversation, a key across 4000.
+    writeFileSync(join(dataDir, 'cloud', 'cloud_b.jsonl'), `${JSON.stringify({ id: 'm1', from: 'agent', text: `${'a '.repeat(1995)}${KEY} done`, at: 'x' })}\n`)
+    const service = start({})
+    service.republish()
+    const [a, b] = published()
+    expect(leaks(a.said!)).toBe(false)
+    expect(a.said).toBe('a '.repeat(1995).trimEnd())
+    expect(leaks(b.said!)).toBe(false)
+    expect(b.said).toBe(`${'a '.repeat(1995)}[secret] done`.slice(0, SAID_MAX))
+    service.stop()
+  })
+})
+
 describe('what the apps ask', () => {
   it('reads a harness\'s conversation, from where the pane has read to', async () => {
     const devin = maker()
@@ -468,5 +752,72 @@ describe('what the apps ask', () => {
       { id: 'cursor-cloud', name: 'Cursor Cloud', place: "Cursor's cloud", kind: 'coding', connected: false, connect: expect.stringContaining('add-key Cursor') },
     ])
     expect(await service.requests.cloud_agents!({}, { local: false, owner: false })).toEqual({ error: 'OWNER_REQUIRED' })
+  })
+})
+
+describe('the saved list', () => {
+  const file = (): string => join(dataDir, 'cloud', 'harnesses.json')
+  const create = (service: ReturnType<typeof start>) => service.port.create({ engine: 'devin-cloud', prompt: 'fix it', repository: 'acme/api' })
+
+  it('the save goes through a temporary file renamed onto the target', async () => {
+    const service = start({ 'devin-cloud': maker() })
+    fsCalls.length = 0
+    await create(service)
+    const onto = fsCalls.filter(c => c.path === file())
+    expect(onto.length).toBeGreaterThan(0)
+    expect(onto.every(c => c.call === 'renameSync' && dirname(String(c.from)) === dirname(file()))).toBe(true)
+    expect(JSON.parse(readFileSync(file(), 'utf8')).harnesses).toHaveLength(1)
+    service.stop()
+  })
+
+  it('a file at the old temporary name is left alone', async () => {
+    mkdirSync(join(dataDir, 'cloud'), { recursive: true })
+    const old = `${file()}.${process.pid}.tmp`
+    writeFileSync(old, 'another writer')
+    const service = start({ 'devin-cloud': maker() })
+    await create(service)
+    expect(readFileSync(old, 'utf8')).toBe('another writer')
+    expect(JSON.parse(readFileSync(file(), 'utf8')).harnesses).toHaveLength(1)
+    service.stop()
+  })
+
+  it('a torn harnesses.json is set aside, not written over', async () => {
+    mkdirSync(join(dataDir, 'cloud'), { recursive: true })
+    writeFileSync(file(), '{"')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const service = start({ 'devin-cloud': maker() })
+    await create(service)
+    expect(readFileSync(`${file()}.unreadable`, 'utf8')).toBe('{"')
+    expect(JSON.parse(readFileSync(file(), 'utf8')).harnesses).toHaveLength(1)
+    expect(warn).toHaveBeenCalledWith('[state] harnesses.json could not be read (not valid JSON); kept as harnesses.json.unreadable, starting empty.')
+    service.stop()
+  })
+
+  // Its last words are looked for in a conversation any line of which may be of another shape: none stops the start.
+  it('a harness saved before it kept its last words starts beside a conversation with lines of another shape', () => {
+    mkdirSync(join(dataDir, 'cloud'), { recursive: true })
+    const saved = (agentId: string) => ({ harness: { agentId, agent: 'devin-cloud', name: agentId, state: 'idle', activity: null, repository: null, branch: null, links: [], messages: 2, createdAt: 'x', updatedAt: 'x' }, remote: { id: agentId } })
+    writeFileSync(file(), JSON.stringify({ harnesses: [saved('cloud_a'), saved('cloud_b'), saved('cloud_c')] }))
+    writeFileSync(join(dataDir, 'cloud', 'cloud_a.jsonl'), 'null\n')
+    writeFileSync(join(dataDir, 'cloud', 'cloud_b.jsonl'), '{"id":"m1","from":"agent","text":"Opened #42.","at":"x"}\n{"id":"m2","from":"agent","text":7,"at":"x"}\n')
+    writeFileSync(join(dataDir, 'cloud', 'cloud_c.jsonl'), '{"id":"m1","from":"agent","text":"Done.","at":"x"}\n')
+    const service = start({})
+    service.republish()
+    expect(published().map((row) => [row.agentId, row.said])).toEqual([['cloud_a', null], ['cloud_b', 'Opened #42.'], ['cloud_c', 'Done.']])
+    service.stop()
+  })
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('a harnesses.json this account cannot read is not written over', async () => {
+    const first = start({ 'devin-cloud': maker() })
+    await create(first)
+    first.stop()
+    const before = readFileSync(file(), 'utf8')
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    chmodSync(file(), 0o000)
+    const service = start({ 'devin-cloud': maker() })
+    await create(service)
+    service.stop()
+    chmodSync(file(), 0o600)
+    expect(readFileSync(file(), 'utf8')).toBe(before)
   })
 })

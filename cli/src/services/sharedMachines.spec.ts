@@ -1,18 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fakeCore } from '../testing/fakeCore.js'
 import { emptyPorts, type Asker, type BackendNotice } from '../core/api.js'
 import type { GuestHelperState } from '../lib/guestHelperInstall.js'
-import type { PortFailure, SharedMachine, SharedMachinesPort, SharePolicy } from '../lib/sharedMachinesPort.js'
+import { sharedMachinesPortOf, type PortFailure, type SharedMachine, type SharedMachinesPort, type SharePolicy } from '../lib/sharedMachinesPort.js'
 import type { GuestLaunches } from './guestLaunches.js'
-import { guestLaunchInput, normalizeEmails, normalizeFolders, ownerFolderProblem, readPolicy, SHARE_EMAILS_MAX, SHARED_FOLDERS_MAX,
+import { guestLaunchInput, machineGuests, normalizeEmails, normalizeFolders, ownerFolderProblem, readPolicy, sameSharedPath, withinSharedPath, SHARE_EMAILS_MAX, SHARED_FOLDERS_MAX,
   SHARED_MACHINES_REQUESTS, startSharedMachines, stillShared, trustedKeys } from './sharedMachines.js'
 
-// The real guests reach the machine (the helper, sudo, the owner's sign-ins, a loopback relay): never in a test. The
+// The real guests reach the machine (the helper, sudo): never in a test. The
 // defaults are proven against these fakes, which say what they were asked.
-const machine = vi.hoisted(() => ({ state: 'missing' as string, relayLog: null as ((line: string) => void) | null }))
+const machine = vi.hoisted(() => ({ state: 'missing' as string }))
 vi.mock('../lib/guestHelperInstall.js', () => ({
   guestHelperStatus: vi.fn(async () => ({ state: machine.state, version: null })),
   installGuestHelper: vi.fn(async () => ({ ok: false, code: 'CANCELLED', message: 'cancelled' })),
@@ -21,19 +21,28 @@ vi.mock('../lib/guestAccounts.js', async (actual) => ({
   ...await actual<typeof import('../lib/guestAccounts.js')>(),
   createGuestAccounts: () => ({ ensureGuest: async () => ({ user: 'hg_0123456789ab', home: '/g', workspace: '/g/work' }) }),
 }))
-vi.mock('../lib/ownerSubscriptions.js', () => ({ createOwnerSubscriptions: () => ({}) }))
-vi.mock('../lib/subscriptionRelay.js', async (actual) => ({
-  ...await actual<typeof import('../lib/subscriptionRelay.js')>(),
-  startSubscriptionRelay: vi.fn(async (deps: { log: (line: string) => void }) => {
-    machine.relayLog = deps.log
-    return { port: 1, url: 'http://127.0.0.1:1', mintToken: () => 'token', revoke: () => {}, close: async () => {} }
-  }),
-}))
+
+// Pass-through, recording each call that opens, writes or renames a file by its name.
+const disk = vi.hoisted(() => ({ events: [] as string[][] }))
+vi.mock('node:fs', async (original) => {
+  const actual = await original<typeof import('node:fs')>()
+  return { ...actual,
+    openSync: (...args: Parameters<typeof actual.openSync>) => { disk.events.push(['open', String(args[0])]); return actual.openSync(...args) },
+    writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => { disk.events.push(['write', String(args[0])]); return actual.writeFileSync(...args) },
+    renameSync: (...args: Parameters<typeof actual.renameSync>) => { disk.events.push(['rename', String(args[0]), String(args[1])]); return actual.renameSync(...args) },
+  }
+})
+/** The calls that named [file] itself; a fresh temporary name beside it (`<file>.<pid>.<uuid>.tmp`) shown as `<tmp>`. */
+const touching = (file: string) => disk.events.filter((event) => event.includes(file)).map((event) => event.map((name) =>
+  name.startsWith(`${file}.${process.pid}.`) && /^[0-9a-f-]{36}\.tmp$/.test(name.slice(`${file}.${process.pid}.`.length)) ? '<tmp>' : name))
 
 const owner: Asker = { local: true, owner: true }
 const key = (n: number) => Buffer.alloc(32, n).toString('base64')
 const M = 'ab'.repeat(16)
-const down: PortFailure = { failed: { status: 502, code: 'BACKEND_UNREACHABLE', message: 'Could not reach the Harness backend.' } }
+const down: PortFailure = { failed: { status: 502, code: 'BACKEND_UNREACHABLE' } }
+/** Another program's words, long and odd, with markup and a stack line: they must reach no answer, file or log (#5366). */
+const OUTSIDE = 'OUTSIDE-WORDS-5366 <img src=x onerror=alert(1)> "q"\n    at handler (/srv/api/handler.js:42:13)\n'.repeat(30).slice(0, 2000)
+const UNREACHABLE = 'The Harness backend could not be reached. Try again in a moment.'
 
 function policy(patch: Partial<SharePolicy> = {}): SharePolicy {
   return { emails: [], sameDomain: false, domain: 'acme.io', members: [], ...patch }
@@ -76,7 +85,7 @@ describe('shared machines', () => {
     file = join(dir, 'shared-machines.json')
     timers = []
     log.mockReset()
-    guests = { launch: vi.fn(async () => ({ ok: true, workspace: '/g/work', argv: ['sh'], env: {} })), sync: vi.fn(async () => {}), stop: vi.fn(async () => {}) }
+    guests = { launch: vi.fn(async () => ({ ok: true, workspace: '/g/work', argv: ['sh'], env: {} })), sync: vi.fn(async () => {}) }
     guestAccess = vi.fn(async () => 'ready' as const)
     enableGuests = vi.fn(async () => ({ ok: true }))
   })
@@ -123,7 +132,7 @@ describe('shared machines', () => {
     })
 
     it('refuses what is not a list of addresses, and says why the backend did', async () => {
-      const port = fakePort({ publish: vi.fn(async () => ({ failed: { status: 400, code: 'PUBLIC_DOMAIN', message: 'It is a public email domain.' } })) })
+      const port = fakePort({ publish: vi.fn(async () => ({ failed: { status: 400, code: 'PUBLIC_DOMAIN' } })) })
       const handle = start(port)
       // An address the backend would refuse is named, never sent: a whole save once failed on `name@!gmail.com`.
       expect(await handle({ action: 'set', emails: ['ann@gmail.com', 'bitcoinbuilder.ai@!gmail.com'], sameDomain: false }, owner))
@@ -132,14 +141,14 @@ describe('shared machines', () => {
         { emails: Array.from({ length: SHARE_EMAILS_MAX + 1 }, (_, i) => `p${i}@acme.io`), sameDomain: false }]) {
         expect(await handle({ action: 'set', ...payload }, owner)).toMatchObject({ error: 'BAD_REQUEST' })
       }
-      expect(await handle({ action: 'set', emails: [], sameDomain: true }, owner)).toEqual({ error: 'PUBLIC_DOMAIN', message: 'It is a public email domain.' })
+      expect(await handle({ action: 'set', emails: [], sameDomain: true }, owner)).toEqual({ error: 'PUBLIC_DOMAIN', message: 'Sharing with a public email domain isn\'t offered.' })
       expect(readPolicy(file)).toEqual({ emails: [], sameDomain: false, folders: [] })
     })
 
     it('reads as kept here when the backend cannot say, and signed out', async () => {
       writeFileSync(file, JSON.stringify({ emails: ['ann@gmail.com'], sameDomain: true }))
       expect(await start(fakePort({ policy: vi.fn(async () => down) }))({ action: 'get' }, owner)).toEqual({
-        emails: ['ann@gmail.com'], sameDomain: true, folders: [], domain: null, members: [], error: 'BACKEND_UNREACHABLE', message: down.failed.message })
+        emails: ['ann@gmail.com'], sameDomain: true, folders: [], domain: null, members: [], error: 'BACKEND_UNREACHABLE', message: UNREACHABLE })
       const before = timers.length
       const signedOut = start(null)
       expect(await signedOut({ action: 'get' }, owner)).toMatchObject({ emails: ['ann@gmail.com'], error: 'NOT_SIGNED_IN' })
@@ -154,6 +163,45 @@ describe('shared machines', () => {
       const port = fakePort({ policy: vi.fn(async () => policy({ domain: null })) })
       expect(await start(port)({ action: 'get' }, owner)).toMatchObject({ sameDomain: false, domain: null })
     })
+
+    // The port answers the backend's code, or UNAVAILABLE, never its words (lib/sharedMachinesPort.ts); the code picks
+    // a fixed line, and is shown, saved or logged only when it has a code's shape.
+    describe.each(['get', 'set', 'add', 'remove'] as const)('a refusal to %s shows a fixed line by its code, never the backend\'s words (#5366)', (action) => {
+      const request = { get: { action }, set: { action, emails: ['ann@gmail.com'], sameDomain: false },
+        add: { action, machineId: M }, remove: { action, machineId: M } }[action]
+      const method = { get: 'policy', set: 'publish', add: 'add', remove: 'remove' }[action]
+      it.each([
+        [{ status: 400, code: 'PUBLIC_DOMAIN' }, { error: 'PUBLIC_DOMAIN', message: 'Sharing with a public email domain isn\'t offered.' }, 'refused: 400 PUBLIC_DOMAIN'],
+        [{ status: 404, code: 'NOT_SHARED' }, { error: 'NOT_SHARED', message: 'This machine is not shared with you.' }, 'refused: 404 NOT_SHARED'],
+        [{ status: 404, code: 'NOT_FOUND' }, { error: 'NOT_FOUND', message: 'Machine not found.' }, 'refused: 404 NOT_FOUND'],
+        [{ status: 502, code: 'BACKEND_UNREACHABLE' }, { error: 'BACKEND_UNREACHABLE', message: UNREACHABLE }, 'refused: 502 BACKEND_UNREACHABLE'],
+        [{ status: 409, code: 'SOMETHING_NEW' }, { error: 'SOMETHING_NEW', message: 'Harness refused it (409). Try again in a moment.' }, 'refused: 409 SOMETHING_NEW'],
+        [{ status: 504, code: 'BACKEND_TIMEOUT' }, { error: 'BACKEND_TIMEOUT', message: UNREACHABLE }, 'refused: 504 BACKEND_TIMEOUT'],
+        // The service's backstop: a code slot holding words, which the port no longer answers, still becomes
+        // UNAVAILABLE here, or REFUSED.
+        [{ status: 502, code: OUTSIDE }, { error: 'UNAVAILABLE', message: UNREACHABLE }, 'refused: 502 text(2000)'],
+        [{ status: 409, code: OUTSIDE }, { error: 'REFUSED', message: 'Harness refused it (409). Try again in a moment.' }, 'refused: 409 text(2000)'],
+      ])('%#', async (failure, answer, line) => {
+        writeFileSync(file, JSON.stringify({ emails: ['kim@acme.io'], sameDomain: false }))
+        const port = fakePort({ [method]: vi.fn(async () => ({ failed: failure })) })
+        const said = await start(port)(request, owner)
+        // `get` still carries this machine's own policy, as kept here.
+        expect(said).toEqual(action === 'get' ? { emails: ['kim@acme.io'], sameDomain: false, folders: [], domain: null, members: [], ...answer } : answer)
+        expect(log.mock.calls).toEqual([[line]])
+        expect(JSON.stringify([said, log.mock.calls, readFileSync(file, 'utf-8')])).not.toContain('OUTSIDE-WORDS-5366')
+      })
+    })
+  })
+
+  // The service's link to the core failing, or the core's op throwing words, is answered `{ error: 'UNAVAILABLE' }`
+  // (services/sharedMachinesProcess.ts, lib/sharedMachinesPort.ts): through the real port it is a 502 that says the
+  // backend could not be reached, as it did before (#5366).
+  it('says a thrown port error could not be reached (#5366)', async () => {
+    writeFileSync(file, JSON.stringify({ emails: [], sameDomain: false }))
+    const port = sharedMachinesPortOf(async () => ({ error: 'UNAVAILABLE' }))
+    const said = await start(port as unknown as ReturnType<typeof fakePort>)({ action: 'add', machineId: M }, owner)
+    expect(said).toEqual({ error: 'UNAVAILABLE', message: UNREACHABLE })
+    expect(log.mock.calls).toEqual([['refused: 502 UNAVAILABLE']])
   })
 
   describe('machines shared with this account', () => {
@@ -171,7 +219,7 @@ describe('shared machines', () => {
     })
 
     it('takes one back out, and says why it could not', async () => {
-      const port = fakePort({ remove: vi.fn(async () => ({ failed: { status: 404, code: 'NOT_SHARED', message: 'This machine is not shared with you.' } })) })
+      const port = fakePort({ remove: vi.fn(async () => ({ failed: { status: 404, code: 'NOT_SHARED' } })) })
       const handle = start(port)
       expect(await handle({ action: 'remove', machineId: M }, owner)).toEqual({ error: 'NOT_SHARED', message: 'This machine is not shared with you.' })
       expect(await handle({ action: 'remove' }, owner)).toEqual({ error: 'BAD_REQUEST' })
@@ -190,6 +238,9 @@ describe('shared machines', () => {
       expect(port.trust).toHaveBeenCalledWith({ pins: [], keys: [] })
       expect(live().map((t) => t.ms)).toEqual([15 * 60_000])
       notices[0]({ type: 'desk_changed', revision: 1 } as BackendNotice)
+      expect(live().map((t) => t.ms)).toEqual([15 * 60_000])
+      // A harness shared or taken back changes no machine's sharing: every member's daemon read it again a second after each.
+      notices[0]({ type: 'machines_changed', reason: 'harness_shares' })
       expect(live().map((t) => t.ms)).toEqual([15 * 60_000])
       notices[0]({ type: 'machines_changed', reason: 'updated' })
       expect(live().map((t) => t.ms)).toEqual([1_000])
@@ -211,6 +262,27 @@ describe('shared machines', () => {
       await fire()
       expect(port.publish).not.toHaveBeenCalled()
       expect(port.trust).toHaveBeenLastCalledWith({ pins: [], keys: [{ ...ann.machines[0], label: 'Machine · ann@gmail.com', email: 'ann@gmail.com' }] })
+    })
+
+    it('keeps what the backend holds after telling it again, so an address it drops is written once and then left alone', async () => {
+      // The backend never holds the owner's own address. Kept here, it read back as a different policy at every
+      // read, so the daemon wrote it again every two minutes and each write told every member's apps to re-read.
+      writeFileSync(file, JSON.stringify({ emails: ['dee@acme.io', 'ann@gmail.com'], sameDomain: false }))
+      let held: string[] = []
+      const port = fakePort({
+        policy: vi.fn(async () => policy({ emails: held })),
+        publish: vi.fn(async (emails: string[], sameDomain: boolean) => {
+          held = emails.filter((e) => e !== 'dee@acme.io')
+          return policy({ emails: held, sameDomain })
+        }),
+      })
+      start(port)
+      await fire()
+      expect(port.publish).toHaveBeenCalledExactlyOnceWith(['dee@acme.io', 'ann@gmail.com'], false)
+      expect(readPolicy(file).emails).toEqual(['ann@gmail.com'])
+      await fire()
+      await fire()
+      expect(port.publish).toHaveBeenCalledOnce()
     })
 
     it('changes only what it could read, and nothing when it read nothing', async () => {
@@ -238,13 +310,13 @@ describe('shared machines', () => {
       const port = fakePort({ trust: vi.fn(async () => down) })
       start(port)
       await fire()
-      expect(log).toHaveBeenCalledWith(expect.stringContaining('could not update the trust stores'))
+      expect(log).toHaveBeenCalledWith('could not update the trust stores: BACKEND_UNREACHABLE')
       port.shared.mockRejectedValueOnce(new Error('boom'))
       await fire()
-      expect(log).toHaveBeenCalledWith('read failed: boom')
+      expect(log).toHaveBeenCalledWith('read failed: Error')
       port.shared.mockRejectedValueOnce('odd')
       await fire()
-      expect(log).toHaveBeenCalledWith('read failed: odd')
+      expect(log).toHaveBeenCalledWith('read failed: string')
     })
 
     it('runs one read at a time, and one asked for meanwhile right after', async () => {
@@ -265,12 +337,68 @@ describe('shared machines', () => {
 
   it('reads a policy file that is missing, broken or holds what is not an address as off', () => {
     expect(readPolicy(join(dir, 'missing.json'))).toEqual({ emails: [], sameDomain: false, folders: [] })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     writeFileSync(file, '{')
     expect(readPolicy(file)).toEqual({ emails: [], sameDomain: false, folders: [] })
     writeFileSync(file, JSON.stringify({ emails: ['nope'], sameDomain: 'yes' }))
     expect(readPolicy(file)).toEqual({ emails: [], sameDomain: false, folders: [] })
     expect(normalizeEmails([7])).toBeNull()
     expect(normalizeEmails([`${'x'.repeat(250)}@a.io`])).toBeNull()
+    warn.mockRestore()
+  })
+
+  it('a torn shared-machines.json is set aside, not written over', async () => {
+    writeFileSync(file, '{"')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    await start(null)({ action: 'set_folders', folders: [{ path: '/Users/dee/docs', write: false }] }, owner)
+    expect(readFileSync(`${file}.unreadable`, 'utf8')).toBe('{"')
+    expect(readPolicy(file)).toEqual({ emails: [], sameDomain: false, folders: [{ path: '/Users/dee/docs', write: false }] })
+    expect(warn).toHaveBeenCalledWith('[state] shared-machines.json could not be read (not valid JSON); kept as shared-machines.json.unreadable, starting empty.')
+    warn.mockRestore()
+  })
+
+  // Read as off, a change of folders would write every address shared with over.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('a shared-machines.json this account cannot read is not written over', async () => {
+    const before = JSON.stringify({ emails: ['a@b.io'], sameDomain: false, folders: [] })
+    writeFileSync(file, before)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    chmodSync(file, 0o000)
+    try {
+      await expect(start(null)({ action: 'set_folders', folders: [{ path: '/Users/dee/docs', write: false }] }, owner))
+        .rejects.toThrow('shared-machines.json could not be read (EACCES)')
+    } finally { chmodSync(file, 0o600) }
+    expect(readFileSync(file, 'utf8')).toBe(before)
+  })
+
+  // Read as off, a refresh would tell the backend to stop sharing, write the file over and take the guests' folders.
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('a refresh that cannot read the policy tells and writes nothing', async () => {
+    const before = JSON.stringify({ emails: ['ann@gmail.com'], sameDomain: false, folders: [] })
+    writeFileSync(file, before)
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const port = fakePort({ policy: vi.fn(async () => policy({ emails: ['ann@gmail.com'], members: [ann] })) })
+    chmodSync(file, 0o000)
+    try {
+      start(port)
+      await fire()
+    } finally { chmodSync(file, 0o600) }
+    expect(port.publish).not.toHaveBeenCalled()
+    expect(port.trust).not.toHaveBeenCalled()
+    expect(readFileSync(file, 'utf8')).toBe(before)
+    expect(log).toHaveBeenCalledWith('read failed: StateFileUnreadable')
+  })
+
+  it('the save goes through a temporary file renamed onto the target', async () => {
+    const handle = start(null)
+    disk.events = []
+    await handle({ action: 'set_folders', folders: [{ path: '/Users/dee/docs', write: false }] }, owner)
+    expect(touching(file)).toEqual([['rename', '<tmp>', file]])
+  })
+
+  it('a file at the old temporary name is left alone', async () => {
+    const old = `${file}.${process.pid}.tmp`
+    writeFileSync(old, 'not ours')
+    await start(null)({ action: 'set_folders', folders: [{ path: '/Users/dee/docs', write: false }] }, owner)
+    expect(readFileSync(old, 'utf8')).toBe('not ours')
   })
 
   it('trusts only the members its own policy names', () => {
@@ -280,8 +408,8 @@ describe('shared machines', () => {
   })
 
   describe('guests', () => {
-    // A guest's harness runs as their own OS account, on the owner's subscription
-    // (docs/plans/2026-10-19-guest-machine-sharing-plan.md).
+    // A guest's harness runs as their own OS account, on their own sign-in
+    // (docs/plans/2026-10-19-guest-machine-sharing-plan.md; no owner subscription relay, task #4137).
     const input = { email: 'kim@acme.io', engine: 'claude', bypassPermission: true }
 
     it('says whether guest access is on, and turns it on behind the owner\'s one admin prompt', async () => {
@@ -299,7 +427,7 @@ describe('shared machines', () => {
       expect(await handle({ action: 'enable_guests' }, owner)).toEqual({ ok: true, guestAccess: 'missing' })
     })
 
-    it('builds a guest\'s harness for the core, and stops its relay and its reads when the service stops', async () => {
+    it('builds a guest\'s harness for the core, and stops its reads when the service stops', async () => {
       const ports = emptyPorts()
       start(fakePort(), undefined, ports)
       expect(await ports.sharedMachines!.guestLaunch(input)).toEqual({ ok: true, workspace: '/g/work', argv: ['sh'], env: {} })
@@ -307,7 +435,6 @@ describe('shared machines', () => {
       expect(live()).toHaveLength(1)
       await ports.sharedMachines!.stop()
       expect(live()).toHaveLength(0)
-      expect(guests.stop).toHaveBeenCalledTimes(1)
       // Stopped before its first read was scheduled: nothing to cancel.
       const early = emptyPorts()
       const core = fakeCore({ dataDir: dir })
@@ -388,6 +515,16 @@ describe('shared machines', () => {
         expect(readPolicy(file).folders).toEqual([])
       })
 
+      it('treats one Windows folder spelled two ways as one folder, and POSIX paths as exact', () => {
+        expect(sameSharedPath('c:\\ProgramData\\HarnessGuests', 'C:\\ProgramData\\HarnessGuests', 'win32')).toBe(true)
+        expect(sameSharedPath('C:\\Users\\DELL', 'C:\\Users\\Dell', 'win32')).toBe(true)
+        expect(sameSharedPath('/Users/dee', '/users/dee', 'darwin')).toBe(false)
+        expect(sameSharedPath('/Users/dee', '/Users/dee', 'darwin')).toBe(true)
+        expect(withinSharedPath('C:\\ProgramData\\HarnessGuests\\requests', 'c:\\programdata\\harnessguests', 'win32')).toBe(true)
+        expect(withinSharedPath('/Users/Shared/HarnessGuests/hg_x', '/Users/Shared/HarnessGuests', 'darwin')).toBe(true)
+        expect(withinSharedPath('/Users/Shared/HarnessGuestsX', '/Users/Shared/HarnessGuests', 'darwin')).toBe(false)
+      })
+
       it('says in words why a folder cannot be shared, before the helper would', () => {
         const home = mkdtempSync(join(tmpdir(), 'owner-home-'))
         try {
@@ -408,6 +545,12 @@ describe('shared machines', () => {
           expect(ownerFolderProblem(join(home, 'missing'))).toMatch(/^No such folder/)
         } finally { rmSync(home, { recursive: true, force: true }) }
       })
+    })
+
+    it('builds the real guests from the setup task on Windows, and the helper elsewhere', () => {
+      // Only their construction: the accounts' own contracts are tested beside them (the setup client, the helper).
+      expect(typeof machineGuests(() => {}, file, 'win32').launch).toBe('function')
+      expect(typeof machineGuests(() => {}, file, 'darwin').launch).toBe('function')
     })
 
     it('reads a launch the core asked for, and nothing else as one', () => {
@@ -434,7 +577,7 @@ describe('shared machines', () => {
     })
   })
 
-  it('keeps its own guests, helper check and install by default, on the machine\'s helper and the owner\'s sign-ins', async () => {
+  it('keeps its own guests, helper check and install by default, on the machine\'s helper', async () => {
     const said = vi.spyOn(console, 'log').mockImplementation(() => {})
     vi.stubEnv('LANG', 'vi_VN.UTF-8')
     try {
@@ -450,9 +593,7 @@ describe('shared machines', () => {
       machine.state = 'ready'
       expect(await ports.sharedMachines!.guestLaunch({ email: 'kim@acme.io', engine: 'claude', bypassPermission: true }))
         .toMatchObject({ ok: true, workspace: '/g/work', env: expect.objectContaining({ LANG: 'vi_VN.UTF-8' }) })
-      machine.relayLog!('claude · 200')
       expect(said).toHaveBeenCalledWith('[shared-machines] guest launch · claude · hg_0123456789ab')
-      expect(said).toHaveBeenCalledWith('[shared-machines] relay · claude · 200')
       await ports.sharedMachines!.stop()
     } finally { said.mockRestore(); vi.unstubAllEnvs() }
   })

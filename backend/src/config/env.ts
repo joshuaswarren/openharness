@@ -17,11 +17,36 @@ const envSchema = z.object({
   // Same MongoDB (and database) as the agent-manager — backend owns `users` +
   // `machines`; reads `managers`/`machine_nodes` via raw queries when needed.
   DATABASE_URL: z.string().default('mongodb://localhost:27017/harness?replicaSet=rs0'),
+  // The reads that tolerate a few seconds of lag (older history pages, costs, search, usage totals) go to the secondaries
+  // through a second client on DATABASE_URL (lib/prisma.ts prismaSecondary, task #2970). 'off' sends them back to the
+  // primary at the next start, with no code change.
+  DATABASE_SECONDARY_READS: z.enum(['on', 'off']).default('on'),
 
   // Redis for the cross-instance data bus. Behind a load balancer an agent's web socket and its
   // manager socket may land on different backend instances; Redis pub/sub bridges them
   // (channels up:{machineId} / down:{machineId}) plus an agent→manager presence key. See lib/bus.ts.
   REDIS_URL: z.string().default('redis://localhost:6379'),
+  // The longest one Redis command may take on the shared command connection (lib/bus.ts). Redis answers in well under a
+  // millisecond; past this it is stuck, and a request should not wait on it (Stability 3.5).
+  REDIS_COMMAND_TIMEOUT_MS: z.coerce.number().int().positive().default(1_000),
+  // Signed-in requests per route, across every pod (middlewares/routeRateLimit.ts). Far above what a working client
+  // sends, so only a loop meets them. 0 turns one off. Revisit with per-route counts from the ingress logs.
+  // Per caller and second: the agent or machine the route names (with its person), else the person.
+  ROUTE_RATE_LIMIT_PER_CALLER_SECOND: z.coerce.number().int().min(0).default(50),
+  // Per person and minute, whatever agents or machines the calls name. The busiest working client is an older CLI's
+  // delivery poll, one call a second per running agent. A late poll can land in the next minute, so a minute can see an
+  // agent 61 times: 200 agents are 12200. 15000 leaves room above that.
+  ROUTE_RATE_LIMIT_PER_PERSON_MINUTE: z.coerce.number().int().min(0).default(15_000),
+  // Per person and second, whatever agents or machines the calls name, so made-up ids cannot spend the minute's budget
+  // at once. 200 agents polling once a second can land up to 400 in one second when polls arrive late: 500 is above it.
+  ROUTE_RATE_LIMIT_PER_PERSON_SECOND: z.coerce.number().int().min(0).default(500),
+  // A frame an adapter sends for one viewer goes to the process holding that viewer (lib/terminalRoute.ts), found by its
+  // record in Redis, instead of to every process with a viewer of the machine. 'off' is the kill switch: such frames go
+  // through the machine's channels again; a viewer on the adapter's own process is still served directly.
+  TERMINAL_POD_ROUTES: z.enum(['on', 'off']).default('on'),
+  // `__clients` tells each daemon it may hold a machine's live events while no app views it (lib/hub.ts). 'off' is the
+  // kill switch: the frame stops saying so, and daemons send every event again with no release of their own.
+  RELAY_UI_GATE: z.enum(['on', 'off']).default('on'),
 
   // This backend instance's stable id (used to route manager-command replies via Redis in a
   // multi-instance deploy). Defaults to the pm2 instance index or a per-process fallback.
@@ -38,6 +63,18 @@ const envSchema = z.object({
   MESH_HOST: z.string().default('127.0.0.1'),
   // Base internal port; each worker binds MESH_PORT_BASE + NODE_APP_INSTANCE (distinct per worker).
   MESH_PORT_BASE: z.string().default('8095').transform(Number),
+
+  // On SIGTERM the API answers /api/ready with 503 at once, then keeps serving this long before it closes its
+  // listeners, so the load balancer stops sending new connections first. 0 (the default) closes at once, as before;
+  // Kubernetes sets it, with probes and grace period, as backend/README.md describes.
+  DRAIN_DELAY_MS: z.coerce.number().int().min(0).max(60_000).default(0),
+
+  // Prometheus /metrics on an internal listener of its own (lib/metrics.ts), never the public PORT. Always
+  // on; each pm2 worker binds METRICS_PORT_BASE + NODE_APP_INSTANCE. Loopback by default: a pod whose
+  // scraper reads the pod IP sets METRICS_HOST=0.0.0.0 and does NOT list the port on its Service. 0: a port the system
+  // picks (lib/metrics.ts metricsAddress), for backends side by side.
+  METRICS_PORT_BASE: z.coerce.number().int().min(0).max(65535).default(9464),
+  METRICS_HOST: z.string().default('127.0.0.1'),
 
   // Remote-terminal WebRTC is STUN-only: successful ICE bypasses the backend data relay; failed ICE
   // keeps using the existing WebSocket route. Enabled by default; percentage 0 is the kill switch.
@@ -116,6 +153,11 @@ const envSchema = z.object({
   // How long a token the profile API just accepted is trusted without asking again (0 = ask every
   // time). This is also the longest a token revoked at the SSO keeps working here.
   SSO_PROFILE_CACHE_TTL_MS: z.coerce.number().int().min(0).default(60_000),
+  // While the profile service cannot answer (down, slow, circuit open), a token this process validated up to this long
+  // past its TTL keeps working, so an SSO outage does not sign out people who are working (lib/ssoProfileCache.ts).
+  // Never past the token's own expiry, never for a token the service rejected. The cost: during an outage a token revoked
+  // at the SSO keeps working this long. Off (0) until the owner decides; 600000 (10 min) is the value it was built for.
+  SSO_PROFILE_STALE_GRACE_MS: z.coerce.number().int().min(0).default(0),
   // Forces the SSO account picker so users can switch accounts (not silently auto-login the last one).
   // Set to '' to disable, or 'login' to force re-entering credentials.
   SSO_PROMPT: z.string().default('select_account'),
@@ -219,11 +261,20 @@ const envSchema = z.object({
   // Harness's own OpenRouter key, spent on ⌘B's Jev decisions for people with no key of their own
   // (routes/jevRoute.ts). Optional here, but the route fails CLOSED without it. Give it its own key with
   // a credit limit on OpenRouter: that limit is the budget, the route's per-account caps only spread it.
+  // It also pays the voice route's STT fallback (lib/fallbackStt.ts, #5574), which is off without it.
   JEV_OPENROUTER_API_KEY: z.string().optional(),
   // Decisions a day across every account, on top of each account's own cap: at an average ⌘B (~$0.00017),
   // the default is about $34 a day. A decision at the route's size bounds costs several times that, so the
   // key's OpenRouter credit limit stays the hard cap. Past it ⌘B says Harness's Jev budget has run out until the next UTC day.
   JEV_DAILY_DECISIONS: z.coerce.number().int().positive().default(200_000),
+
+  // Where the Swarm stored its files, read only by the removal of its data (lib/db/swarmDataRemoval.ts), and gone with it: the
+  // attachments bucket and its chat folder, the base64 of the service account JSON key that writes to it (empty: application
+  // default credentials, as Workload Identity), and the avatars' own bucket where there was one.
+  SUPER_TAB_ATTACHMENTS_BUCKET: z.string().default(''),
+  SUPER_TAB_ATTACHMENTS_CREDENTIALS: z.string().default(''),
+  SUPER_TAB_ATTACHMENTS_PREFIX: z.string().default('super-tabs'),
+  SUPER_TAB_AVATARS_BUCKET: z.string().default(''),
 
   // TTL for the in-memory subdomain→machineId cache on the public app-proxy hot path
   // (avoids a Mongo lookup per request). Bounds staleness after a cross-instance app teardown.

@@ -1,10 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import { deriveTerminalBinaryKey, openTerminalBinary, sealTerminalBinary } from './e2ee/terminalSeal.js'
 import {
+  BROWSER_CHUNK_BYTES,
+  browserLocalFrame,
+  decodeTerminalHop,
   decodeTerminalLocal,
+  encodeTerminalHop,
   encodeTerminalLocal,
+  maxCiphertextBytesFor,
   parseTerminalBinaryEnvelope,
+  terminalBinaryAadLabel,
   TerminalBinaryKind,
+  TerminalHopDirection,
   TERMINAL_BINARY_IMAGE_PASTE_MAX_CIPHERTEXT_BYTES,
   TERMINAL_BINARY_MAX_CIPHERTEXT_BYTES,
   TERMINAL_BINARY_PASTE_FILE_MAX_CIPHERTEXT_BYTES,
@@ -223,6 +230,63 @@ describe('terminal binary protocol v3', () => {
     expect(parseTerminalBinaryEnvelope(sealed.subarray(0, sealed.length - 1))).toBeNull()
     const badFlags = sealed.slice(); badFlags[6] = 0x80
     expect(openTerminalBinary(key, badFlags)).toBeNull()
+  })
+
+  it('browser kind round-trips plain, local and hop encodings', () => {
+    const frame = { kind: TerminalBinaryKind.browser, streamId, seq: 1, bytes: Buffer.from('RFB'), compressed: false }
+    const clear = { ...frame, bytes: new Uint8Array(frame.bytes) }
+    const local = encodeTerminalLocal(frame)!
+    // Golden: desktop/test/terminal_binary_test.dart decodes these same bytes.
+    expect(Buffer.from(local).toString('hex')).toBe(
+      '4854524c010800000000001b' +
+      '00112233445566778899aabbccddeeff' +
+      '0000000000000001' +
+      '524642',
+    )
+    expect(decodeTerminalLocal(local)).toEqual(clear)
+    const sealed = sealTerminalBinary(key, 40, frame)!
+    expect(openTerminalBinary(key, sealed)?.frame).toEqual(clear)
+    const hop = decodeTerminalHop(encodeTerminalHop(TerminalHopDirection.up, streamId, sealed)!)!
+    expect(openTerminalBinary(key, hop.clientFrame)?.frame).toEqual(clear)
+    expect(new TextDecoder().decode(terminalBinaryAadLabel(TerminalBinaryKind.browser))).toBe('HTRM|3|agent_browser_data')
+    // VNC is already compressed, and the socat on the far side reads raw bytes: nothing inflates a browser frame.
+    expect(encodeTerminalLocal({ ...frame, compressed: true })).toBeNull()
+    expect(sealTerminalBinary(key, 41, { ...frame, compressed: true })).toBeNull()
+  })
+
+  // The core sends a browser stream's screen frame on as the agent browser framed it (core/browserStreams.ts).
+  it('a browser frame is read in place: what decodeTerminalLocal reads, its bytes a view, and nothing else', () => {
+    const chunk = { kind: TerminalBinaryKind.browser, streamId, seq: 9, bytes: new Uint8Array(BROWSER_CHUNK_BYTES).fill(7), compressed: false }
+    const local = encodeTerminalLocal(chunk)!
+    const read = browserLocalFrame(local)!
+    const decoded = decodeTerminalLocal(local)!
+    expect(read).toEqual({ streamId: decoded.streamId, seq: decoded.seq, bytes: decoded.bytes })
+    expect(read.bytes.buffer).toBe(local.buffer)
+    // Part of a larger buffer, as a socket hands it.
+    const held = new Uint8Array(local.length + 9)
+    held.set(local, 5)
+    expect(browserLocalFrame(held.subarray(5, 5 + local.length))).toEqual(read)
+    const changed = (at: number, value: number) => { const copy = Uint8Array.from(local); copy[at] = value; return copy }
+    for (const wrong of [
+      encodeTerminalLocal({ ...chunk, kind: TerminalBinaryKind.output })!, encodeTerminalLocal({ ...chunk, kind: TerminalBinaryKind.input, bytes: Uint8Array.of(1) })!,
+      changed(0, 0x49), changed(4, 2), changed(6, 1), changed(6, 2), changed(7, 1), local.subarray(0, local.length - 1), Uint8Array.from([...local, 0]),
+      local.subarray(0, 35), new Uint8Array(0),
+    ]) {
+      expect(browserLocalFrame(wrong)).toBeNull()
+    }
+    const far = Uint8Array.from(local)
+    new DataView(far.buffer).setBigUint64(12 + 16, 2n ** 60n, false)
+    expect(browserLocalFrame(far)).toBeNull()
+    expect(decodeTerminalLocal(far)).toBeNull()
+  })
+
+  it('a full browser chunk fits under the output ceiling', () => {
+    const chunk = { kind: TerminalBinaryKind.browser, streamId, seq: 2, bytes: new Uint8Array(BROWSER_CHUNK_BYTES).fill(7), compressed: false }
+    const sealed = sealTerminalBinary(key, 42, chunk)!
+    expect(maxCiphertextBytesFor(TerminalBinaryKind.browser)).toBe(TERMINAL_BINARY_MAX_CIPHERTEXT_BYTES)
+    expect(sealed.length).toBeLessThan(TERMINAL_BINARY_MAX_CIPHERTEXT_BYTES)
+    expect(openTerminalBinary(key, sealed)?.frame.bytes).toEqual(chunk.bytes)
+    expect(decodeTerminalLocal(encodeTerminalLocal(chunk)!)?.bytes).toEqual(chunk.bytes)
   })
 })
 

@@ -8,7 +8,7 @@ import { locateKiloQuestion, parseKiloQuestionPane } from '../engines/kilo/askQu
 import { parseCursorPermissionPane } from '../engines/cursor/askQuestion.js'
 import { locateDevinPermission, locateDevinQuestion } from '../engines/devin/askQuestion.js'
 import { parseGrokQuestionPane } from '../engines/grok/askQuestion.js'
-import { locateAgyQuestion } from '../engines/agy/askQuestion.js'
+import { parseAgyQuestionPane } from '../engines/agy/askQuestion.js'
 import { withCopilotSubject } from '../engines/copilot/askQuestion.js'
 function permissionView(view: PaneView): PaneView {
   return view?.kind === 'question' ? { ...view, permission: true } : view
@@ -37,8 +37,10 @@ function lowest(...found: Array<FoundDialog | null>): PaneView {
  *
  * Claude and Command Code share one shape (see parseQuestionPane); devin draws a different one and gets
  * its own parser rather than more branches in here.
+ *
+ * [waiting]: the commands the engine's own record says wait for the person, once it was asked.
  */
-export function parseEngineQuestionPane(engine: AgentEngine, capture: string): PaneView {
+export function parseEngineQuestionPane(engine: AgentEngine, capture: string, waiting?: readonly string[] | null): PaneView {
   if (engine === 'claude' || engine === 'codex') throw new Error('Native screen reader must be injected')
   // Devin's two dialogs are told apart by one word in the footer (`↵ select` vs `↵ confirm`), so they can
   // never both match the same dialog; but an answered one of either kind can sit above the live one.
@@ -59,19 +61,17 @@ export function parseEngineQuestionPane(engine: AgentEngine, capture: string): P
   if (engine === 'kilo') return permissionView(parseKiloQuestionPane(capture))
   // Grok tells its approval from its questionnaire itself, by the live dialog's own footer.
   if (engine === 'grok') return parseGrokQuestionPane(capture)
-  // agy's ask-the-user dialog anchors on `Question N/M:` under an `↑/↓ Navigate` footer, which the
-  // shared parser cannot see. Its PERMISSION prompt is numbered rows under `Do you want to proceed?`
-  // and the shared parser reads that one exactly, so it is read by both and the lower wins.
-  if (engine === 'agy') return lowest(locateAgyQuestion(capture), locateQuestionPane(capture))
+  // agy reads all its dialogs itself: the shared parser takes one row of a command and offers a plain yes to it (#6060).
+  if (engine === 'agy') return parseAgyQuestionPane(capture, waiting)
   // Hermes, OpenCode and Copilot paint the dialog inside a box; peel the border and the shared parser
   // fits. Measured on Copilot: framed it returns null, unframed it reads the question, the three
   // options AND spots `4. Other (type your answer)` as the free-text row rather than an option.
-  if (engine === 'hermes') return parseQuestionPane(unframe(capture))
+  if (engine === 'hermes') return parseQuestionPane(questionText(engine, capture))
   // Copilot boxes its dialog the same way, but names the SUBJECT of a permission prompt above the
   // question — "attempting to access the following URL:" over a boxed value. Without it the device
   // shows "Do you want to allow this access?" and a bare "Yes", with nothing to judge.
   if (engine === 'copilot') {
-    const found = locateQuestionPane(unframe(capture))
+    const found = locateQuestionPane(questionText(engine, capture))
     return found ? withCopilotSubject(found.view, capture, found.at) : null
   }
   if (engine === 'opencode') {
@@ -81,7 +81,7 @@ export function parseEngineQuestionPane(engine: AgentEngine, capture: string): P
     // than copied. Listed FIRST because that dialog numbers nothing: on its own dialog the shared parser
     // still matches the `enter confirm` footer and walks up into whatever numbered rows are above, and
     // the tie goes to kilo's reader.
-    const plain = unframe(capture)
+    const plain = questionText(engine, capture)
     return lowest(asPermission(locateKiloQuestion(capture)), locateOpencodeReview(plain), locateQuestionPane(plain))
   }
   return parseQuestionPane(capture)
@@ -98,6 +98,15 @@ function locateOpencodeReview(plain: string): FoundDialog | null {
     if (/^\s*review\s*$/i.test(lines[i])) { sawReview = true; break }
   }
   return sawReview ? { view: { kind: 'review', submitRow: 'Enter' }, at: footer } : null
+}
+
+/** The engines that paint their dialog inside a box, read with its border peeled. */
+const BOXED: ReadonlySet<AgentEngine> = new Set(['hermes', 'copilot', 'opencode'])
+
+/** The text `engine`'s dialog is read from (`parseEngineQuestionPane`): the capture, unframed for a boxed engine. Its
+ *  masking reads the same text (lib/paneQuestionMask.ts), so it finds the lines an option was read from. */
+export function questionText(engine: AgentEngine, capture: string): string {
+  return BOXED.has(engine) ? unframe(capture) : capture
 }
 
 function unframe(capture: string): string {

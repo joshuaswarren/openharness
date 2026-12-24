@@ -25,6 +25,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { TerminalBinaryKind } from '../src/lib/terminalBinary.js'
+import { localDaemonFetch, notYet } from '../src/testing/localDaemon.js'
 import { LocalClient, type Frame } from './harness/client.js'
 import { CLI_ROOT, IsolatedDaemon, until } from './harness/daemon.js'
 import { FakeBackend, type FakeMachine } from './harness/fakeBackend.js'
@@ -51,7 +52,8 @@ describe.skipIf(!FROM)('a release rehearsal: the update from a published release
   const bundles = new Map<'from' | 'next', { cli: Buffer; notify: Buffer; version: string }>()
   const cliDir = () => join(scratch, 'cli')
   const status = async (): Promise<Row | null> =>
-    fetch(`http://127.0.0.1:${daemon!.port}/api/status`).then((response) => response.json() as Promise<Row>).catch(() => null)
+    localDaemonFetch(daemon!.dataDir, daemon!.configuredPort)(`http://127.0.0.1:${daemon!.port}/api/status`)
+      .then((response) => response.json() as Promise<Row>).catch((error) => notYet(error) || null)
   const rows = async (client: LocalClient): Promise<Row[]> =>
     (await client.request<{ agents: Row[] }>('agents_list', { includeStopped: true }, 30_000)).agents
   const isTurn = (type: string, agentId: string) => (frame: Frame) => frame.type === type && frame.agentId === agentId
@@ -88,8 +90,9 @@ describe.skipIf(!FROM)('a release rehearsal: the update from a published release
     return streamId
   }
   /**
-   * harnessd's processes as their master logs them (never by title: the master and its services rename
-   * themselves): the master this test started, its latest core, and each service's latest process, alive.
+   * harnessd's processes as their master logs them (never by what ps shows: an older release's master and services
+   * rename themselves, this build's do not): the master this test started, its latest core, and each service's latest
+   * process, alive.
    */
   const harnessdProcesses = (): Array<{ role: string; pid: number }> => {
     const text = logs()
@@ -194,11 +197,6 @@ describe.skipIf(!FROM)('a release rehearsal: the update from a published release
         ADAPTER_GRID_RUNTIME_METADATA_URL: `${local}/grid/metadata.json`,
       },
     })
-    // Nothing beyond this machine: the runner's environment may name a registry or a proxy.
-    for (const [key, value] of Object.entries(daemon.env)) {
-      const host = typeof value === 'string' && /^(https?|wss?):\/\//i.test(value) ? new URL(value).hostname : null
-      if (host && host !== '127.0.0.1' && host !== 'localhost') delete daemon.env[key]
-    }
     if (backend) {
       // Signed in, as `harness login` leaves a computer: a session for its machine on this account.
       writeFileSync(join(daemon.root, 'auth', 'session.json'), JSON.stringify({

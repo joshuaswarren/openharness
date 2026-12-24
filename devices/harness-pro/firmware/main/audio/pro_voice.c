@@ -52,8 +52,12 @@ bool pro_voice_init(void)
 
 bool pro_voice_open(void) { return atomic_load(&s_open); }
 bool pro_voice_waiting(void) { return atomic_load(&s_waiting); }
-// Begun but the recorder has not opened the microphone yet.
-bool pro_voice_start_pending(void) { return atomic_load(&s_open) && !atomic_load(&s_waiting) && !pro_rec_mic_tried(); }
+// Begun but the recorder has not opened the microphone yet. While STARTING the recorder's mic_tried is still the last
+// clip's (pro_rec_start clears it), so a begin being assembled is pending whatever it says.
+bool pro_voice_start_pending(void)
+{
+    return atomic_load(&s_open) && !atomic_load(&s_waiting) && (atomic_load(&s_starting) || !pro_rec_mic_tried());
+}
 
 #ifdef PRO_VOICE_TEST_HOOK
 // Host replay only: runs between the steps of pro_voice_begin so a test can interleave the render task's tick.
@@ -63,41 +67,49 @@ extern void pro_voice_test_step(int step);
 #define TEST_STEP(n) ((void)0)
 #endif
 
-void pro_voice_begin(const char *agent_id)
+void pro_voice_begin(const char *agent_id, const char *reply_id, const char *upload_id)
 {
     bool expected = false;
     if (!atomic_compare_exchange_strong(&s_starting, &expected, true)) return;   // another begin is mid-flight
     last_words_phase(LW_VOICE, "voice.begin");
     TEST_STEP(1);
     expected = false;
-    // Open at once so the Talk frame is never judged "no recording behind it"; STARTING keeps the tick away.
-    if (!atomic_compare_exchange_strong(&s_open, &expected, true)) {   // a recording or a send is in flight
+    // Open at once so the Talk frame is never judged "no recording behind it"; STARTING keeps the tick away. The last
+    // clip's upload id goes in the same step: a discard before this one's id is written cancels nothing.
+    portENTER_CRITICAL(&s_mux);
+    const bool claimed = atomic_compare_exchange_strong(&s_open, &expected, true);
+    if (claimed) s_upload[0] = 0;
+    portEXIT_CRITICAL(&s_mux);
+    if (!claimed) {   // a recording or a send is in flight
         atomic_store(&s_starting, false);
         return;
     }
     TEST_STEP(2);
     char lang[CFG_VLANG_MAX];
-    config_load_voicelang(lang, sizeof lang);   // NVS: may block, which is why the tick must not run meanwhile
+    config_load_voicelang(lang, sizeof lang);   // held in RAM, but under config_store's lock, which a commit holds (#5477)
     TEST_STEP(3);
     char upload[24];
-    snprintf(upload, sizeof upload, "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
+    if (upload_id && upload_id[0]) snprintf(upload, sizeof upload, "%s", upload_id);
+    else snprintf(upload, sizeof upload, "%08lx%08lx", (unsigned long)esp_random(), (unsigned long)esp_random());
     portENTER_CRITICAL(&s_mux);
     snprintf(s_upload, sizeof s_upload, "%s", upload);
     s_started_ms = ms();
     portEXIT_CRITICAL(&s_mux);
     atomic_store(&s_waiting, false);
     TEST_STEP(4);
-    const bool started = pro_rec_start(agent_id, lang, upload);   // unavailable, or the last clip is still finishing
+    // False: unavailable, or the last clip is still finishing.
+    const bool started = pro_rec_start(agent_id, lang, upload, reply_id);
     TEST_STEP(5);
     if (!started) atomic_store(&s_open, false);
     atomic_store(&s_starting, false);
-    // A link drop or a discard that landed while the recorder was starting found nothing to stop: do it now, quietly,
-    // so the microphone is never left streaming for a recording that is no longer open.
-    if (started && !atomic_load(&s_open)) pro_rec_abort(true);
+    // A link drop or a discard that landed while the recorder was starting found nothing to stop: do it now, so the
+    // microphone is never left streaming for a recording that is no longer open. The sender's voice.begin may be out:
+    // its voice.abort follows unless the cable is dead (pro_cable ends its session before the link drop reaches here).
+    if (started && !atomic_load(&s_open)) pro_rec_abort(!pro_cable_connected());
 }
 
-// Discard the utterance and tell the daemon (A_VOICE_ABORT): stop the recorder, close the state, and cancel the
-// host's work, which the recorder's own abort cannot reach once the clip has been sent.
+// Discard the utterance and tell the daemon once (A_VOICE_ABORT): the recorder sends voice.abort, also after the clip
+// was sent, and nothing for a begin that has no upload id yet.
 static void discard(void)
 {
     char upload[24];
@@ -106,8 +118,7 @@ static void discard(void)
     portEXIT_CRITICAL(&s_mux);
     atomic_store(&s_open, false);
     atomic_store(&s_waiting, false);
-    pro_rec_abort(false);
-    (void)pro_cable_voice_cancel(upload);
+    pro_rec_cancel(upload);
 }
 
 void pro_voice_end(bool send)

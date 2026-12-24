@@ -8,13 +8,13 @@
  * SERVICE_UNAVAILABLE at once (a create on a grid model, GRID_UNAVAILABLE), and the master brings it back
  * (or parks it, when it keeps crashing), every service in it connected again.
  */
-import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, onTestFailed } from 'vitest'
+import { afterEach, describe, expect, it, onTestFailed, onTestFinished } from 'vitest'
 import { LocalClient, type Frame } from './harness/client.js'
 import { IsolatedDaemon, until } from './harness/daemon.js'
+import { Ledger, ledgerPath } from '../src/agentClient/ledger.js'
 import { fakeJwt, installFakeGrid } from '../src/lib/__fixtures__/fakeGrid.js'
 
 type Engine = 'claude' | 'codex'
@@ -38,16 +38,9 @@ async function turn(client: LocalClient, agentId: string, content: string): Prom
   client.send('message', { agentId, content })
   await ended
 }
-/**
- * This daemon's search service processes: titled `harnessd search` AND started by its own master, by
- * the pid the master logged. The title alone matched every daemon's search on the machine — another
- * file's in a parallel run, another checkout's — and the tests below stop and kill what it returns.
- */
+/** This daemon's search service processes: started by its own master, by the pid it logged, and still its child. */
 function searchPids(d: IsolatedDaemon): number[] {
-  const ours = new Set([...d.log().matchAll(/\[harnessd\] service search started \(pid (\d+)\)/g)].map((match) => Number(match[1])))
-  const table = execFileSync('ps', ['-A', '-o', 'pid=,command=']).toString().trim().split('\n')
-  return table.map((line) => line.trim().match(/^(\d+)\s+(.*)$/)).filter((match): match is RegExpMatchArray => !!match)
-    .filter(([, pid, command]) => command.trim() === 'harnessd-search' && ours.has(Number(pid))).map(([, pid]) => Number(pid))
+  return d.servicePids('search')
 }
 const finds = async (client: LocalClient, word: string, sessionId: string): Promise<boolean> =>
   JSON.stringify(await client.request('session_search', { query: word }, 30_000)).includes(sessionId)
@@ -179,12 +172,9 @@ describe('services in their own processes', () => {
   })
 })
 
-/** This daemon's edge host: titled `harnessd-edge` AND started by its own master, by the pid it logged. */
+/** This daemon's edge host: started by its own master, by the pid it logged, and still its child. */
 function edgePids(d: IsolatedDaemon): number[] {
-  const ours = new Set([...d.log().matchAll(/\[harnessd\] service edge started \(pid (\d+)\)/g)].map((match) => Number(match[1])))
-  const table = execFileSync('ps', ['-A', '-o', 'pid=,command=']).toString().trim().split('\n')
-  return table.map((line) => line.trim().match(/^(\d+)\s+(.*)$/)).filter((match): match is RegExpMatchArray => !!match)
-    .filter(([, pid, command]) => command.trim() === 'harnessd-edge' && ours.has(Number(pid))).map(([, pid]) => Number(pid))
+  return d.servicePids('edge')
 }
 /** The services the edge host runs, each on its own link to the core. */
 const EDGE = ['workspaces', 'usage', 'monitor', 'projects', 'handoff', 'recaps']
@@ -257,6 +247,85 @@ describe('the edge host: several services in one process of their own', () => {
     client.close()
   })
 
+  // The probe of this machine's engines left the core's process for this one (the audit of 2026-11-12): a full
+  // probe starts up to sixteen login shells.
+  it('names the engines here, and a probe asked while it is down waits for it to be back', async () => {
+    // Absent at first, so the probe connects; there before the kill, so the restarted host's probe stays off the core
+    // until the test lets it go, and the probe asked meanwhile is held for as long as that takes.
+    const holdDir = mkdtempSync(join(tmpdir(), 'probe-hold-'))
+    const hold = join(holdDir, 'hold')
+    onTestFinished(() => rmSync(holdDir, { recursive: true, force: true }))
+    const d = await fresh({ HARNESSD_TEST_HOLD_CONNECT: `engineProbe:${hold}` })
+    const client = await LocalClient.connect(d)
+    const connected = () => d.log().split('[services] engineProbe connected').length - 1
+    // The others too: one killed before it ever connected would never be seen to connect again.
+    await until('the engine probe and every edge service to connect to the core', () => (connected() >= 1 && edgeConnections(d) >= 1) || null, 30_000, 200)
+    const probe = () => client.request('engines_probe', { engines: ['claude', 'codex'] }, 60_000)
+    const installed = (answer: Record<string, any>) => {
+      expect(answer.error, JSON.stringify(answer)).toBeUndefined()
+      return answer.engines.map((entry: Record<string, any>) => [entry.engine, entry.installed, entry.signedIn])
+    }
+    expect(installed(await probe())).toEqual([['claude', true, true], ['codex', true, true]])
+    // A caller told nothing would take it for no engine here: asked while the host is gone, the answer waits for the one
+    // the master starts.
+    writeFileSync(hold, '')
+    const before = edgePids(d)
+    expect(before).toHaveLength(1)
+    for (const pid of before) process.kill(pid, 'SIGKILL')
+    // Down as the core sees the probe itself. Another service's answer is no sign: in CI runs 47359556439 and
+    // 48219911340 the projects reader had not connected yet, so fs_list_dir was refused while the host was still up,
+    // and the probe went out on the dying connection. The core answers such a request SERVICE_UNAVAILABLE as that
+    // connection closes, by design: one already sent is never sent again, so a command never does its work twice.
+    await until('the core to see the engine probe gone', () => d.log().includes('[services] engineProbe disconnected') || null, 30_000, 50)
+    const asked = probe()
+    // The host back with every other service, the probe still held: the ask waits for the probe itself. Released at the
+    // master's restart, the hold was gone before the new host first dialed, and held nothing.
+    await until('the restarted edge host\'s other services to connect', () => edgeConnections(d) >= 2 || null, 30_000, 200)
+    expect(connected()).toBe(1)
+    rmSync(hold)
+    expect(installed(await asked)).toEqual([['claude', true, true], ['codex', true, true]])
+    expect(connected()).toBe(2)
+    expect(edgePids(d).some((pid) => !before.includes(pid))).toBe(true)
+    expect(d.coresStarted()).toBe(1)
+    client.close()
+  })
+
+  // A delete erases the opening words of what the harness was told (`harness tell`), kept in the agent ledger. The
+  // agent cleanup does it here (the audit of 2026-11-12): the core never reads that file, nor waits on its lock.
+  it('a delete erases what the harness was told through the agent cleanup, and is refused with nothing deleted while it cannot', async () => {
+    const d = await fresh()
+    const client = await LocalClient.connect(d)
+    const agent = await create(d, client, 'claude', 'delete-told')
+    await turn(client, agent.id, 'a turn to delete')
+    await until('every edge service to connect', () => edgeConnections(d) >= 1 && d.log().includes('[services] agentCleanup connected') || null, 30_000, 200)
+    const ledger = new Ledger(ledgerPath(d.dataDir))
+    const told = (agentId: string, probe: string) => ledger.append({ at: Date.now(), by: { machineId: 'm', agentId: 'lead' }, told: { machineId: 'm', agentId }, probe })
+    told(agent.id, 'the words of a tell')
+    told('another', 'what another harness was told')
+    const target = { agentId: agent.id, sessionId: agent.sessionId, createdAt: Date.parse(agent.createdAt) }
+    const remove = async () => {
+      const review = await client.request('agent_purge', { ...target, mode: 'inspect' }, 60_000)
+      return client.request('agent_purge', { ...target, mode: 'delete', reviewId: review.reviewId }, 90_000)
+    }
+    // Held still: the core waits its ten seconds for the erase, asked before anything is deleted, and refuses the
+    // delete in words the person can act on. The conversation is still there.
+    const held = edgePids(d)
+    expect(held).toHaveLength(1)
+    for (const pid of held) process.kill(pid, 'SIGSTOP')
+    const refused = await remove()
+    expect(refused, JSON.stringify(refused)).toMatchObject({ error: 'DELETE_REFUSED', sessionDeleted: false,
+      detail: 'Harness could not erase what this harness was told, so nothing was deleted. The harness is stopped; refresh before trying again.' })
+    expect((await row(client, agent.id))?.sessionId).toBe(agent.sessionId)
+    for (const pid of held) { try { process.kill(pid, 'SIGCONT') } catch { /* the master's watch had killed it already */ } }
+    // Asked again once the cleanup answers: erased, with every other line kept, and the harness is gone.
+    await until('the delete to go through', async () => (await remove()).deleted === true || null, 90_000, 1_000)
+    const kept = readFileSync(ledgerPath(d.dataDir), 'utf8')
+    expect(kept).not.toContain('the words of a tell')
+    expect(kept).toContain('what another harness was told')
+    expect(d.coresStarted()).toBe(1)
+    client.close()
+  })
+
   it('hung, it is killed by the master\'s heartbeat watch and started again; the core goes on', async () => {
     const d = await fresh({ HARNESSD_SERVICE_HEARTBEAT_TIMEOUT_MS: '2000' })
     const client = await LocalClient.connect(d)
@@ -299,12 +368,9 @@ describe('the edge host: several services in one process of their own', () => {
   })
 })
 
-/** This daemon's models process: titled `harnessd-models` AND started by its own master, by the pid it logged. */
+/** This daemon's models process: started by its own master, by the pid it logged, and still its child. */
 function modelsPids(d: IsolatedDaemon): number[] {
-  const ours = new Set([...d.log().matchAll(/\[harnessd\] service models started \(pid (\d+)\)/g)].map((match) => Number(match[1])))
-  const table = execFileSync('ps', ['-A', '-o', 'pid=,command=']).toString().trim().split('\n')
-  return table.map((line) => line.trim().match(/^(\d+)\s+(.*)$/)).filter((match): match is RegExpMatchArray => !!match)
-    .filter(([, pid, command]) => command.trim() === 'harnessd-models' && ours.has(Number(pid))).map(([, pid]) => Number(pid))
+  return d.servicePids('models')
 }
 /** A create on a grid the desktop already resolved (`grid`), bound to its conversation like any other. */
 async function createOn(daemon: IsolatedDaemon, client: LocalClient, engine: Engine, folder: string, grid: Record<string, unknown>): Promise<Record<string, any>> {
@@ -395,7 +461,7 @@ describe('models in its own process', () => {
     client.close()
   })
 
-  it('models killed during discovery: existing assignments stay, new marked processes bind without waiting, and later learn their grid', async () => {
+  it('models killed during discovery: existing assignments stay, new processes bind without waiting, and a Codex\'s argv later gives its grid', async () => {
     const holdDir = mkdtempSync(join(tmpdir(), 'assignment-hold-'))
     const hold = join(holdDir, 'hold')
     try {
@@ -403,11 +469,9 @@ describe('models in its own process', () => {
       const client = await LocalClient.connect(d)
       const grid = { networkId: 'assignment-e2e', networkName: 'Assignment', baseUrl: 'https://fixture.invalid/g/assignment/relay/v1', apiKey: 'fixture-key', model: 'Small-Q4' }
       const known = await createOn(d, client, 'claude', 'assignment-known', grid)
-      const knownAssignment = { baseUrl: grid.baseUrl.replace(/\/v1$/, ''), model: grid.model }
-      await until('the existing Claude assignment to reflect its real endpoint', async () => {
-        const now = await row(client, known.id)
-        return now?.grid?.baseUrl === knownAssignment.baseUrl ? now : null
-      }, 15_000, 200)
+      // The launch record's grid, as the app sent it.
+      const knownAssignment = { baseUrl: grid.baseUrl, model: grid.model }
+      expect((await row(client, known.id))?.grid).toMatchObject(knownAssignment)
       writeFileSync(hold, '')
       for (const pid of modelsPids(d)) process.kill(pid, 'SIGKILL')
       await until('models disconnected', () => d.log().includes('[services] models disconnected') || null, 15_000, 100)
@@ -437,10 +501,13 @@ describe('models in its own process', () => {
       expect((await row(client, known.id))?.grid).toMatchObject(knownAssignment)
       for (const agent of discovered) expect((await row(client, agent.id))?.grid ?? null).toBeNull()
       rmSync(hold)
-      for (const agent of discovered) await until(`${agent.engine} classified after models returns`, async () => {
-        const now = await row(client, agent.id)
-        return now?.sessionId === agent.sessionId && now.grid?.baseUrl === grid.baseUrl && now.grid?.model === grid.model ? now : null
+      const [claude, codex] = discovered
+      await until('codex classified from its argv after models returns', async () => {
+        const now = await row(client, codex.id)
+        return now && now.sessionId === codex.sessionId && now.grid?.baseUrl === grid.baseUrl && now.grid?.model === grid.model ? now : null
       }, 45_000, 250)
+      // Its endpoint is in its environment alone, which the daemon never reads.
+      expect((await row(client, claude.id))?.grid ?? null).toBeNull()
       expect(d.coresStarted()).toBe(1)
       client.close()
     } finally { rmSync(holdDir, { recursive: true, force: true }) }

@@ -7,9 +7,10 @@
  * Moved verbatim out of `runForeground` (the core boundary, step 6: docs/design/2026-10-03-harnessd.md).
  * The socket's two handlers stay bound there: `answer` (question_response) and `monitorActivity`.
  */
-import { AskQuestionController, QuestionWatcher, type QuestionAnswerPayload, type QuestionAnswerResult } from '../lib/questionController.js'
+import { AskQuestionController, QuestionWatcher, type HookQuestion, type QuestionAnswerPayload, type QuestionAnswerResult, type QueuedQuestion } from '../lib/questionController.js'
 import type { AutonomousDeviceInput } from './deviceInput.js'
-import { preview, sid } from '../lib/log.js'
+import { sid } from '../lib/log.js'
+import { DIALOG_LINES } from '../lib/dialogLines.js'
 import type { RegisteredSession } from '../lib/registry.js'
 import type { TerminalControl } from './terminals/control.js'
 
@@ -17,22 +18,30 @@ type Frame = { type: string; agentId?: string; dbSessionId?: string; payload: Re
 
 export interface QuestionDeps {
   questionControlFor: import('../lib/questionControl.js').QuestionControlFor
-  readQuestion: import('../lib/questionController.js').QuestionWatcherDeps['readQuestion']
+  /** One read of the pane: the answer drive takes its question, the watcher the dialog too (#5479). */
+  readQuestion: import('../lib/questionController.js').QuestionWatcherDeps['readPane']
   resolve: (id: string) => RegisteredSession | undefined
   terminal: Pick<TerminalControl, 'captureTerminal' | 'submitTerminal' | 'keyTerminal'>
   /** Holds a pane, queue and terminal both, for the whole multi-step answer (Input.acquireTerminalControl). */
   acquireTerminalControl: (id: string, opts?: { forAnswer?: boolean }) => (() => void) | null
-  /** The dial (`sendCommander`) and the window on this computer (`sendLocal`). */
-  clients: { sendCommander(frame: Frame): void; sendLocal(frame: Frame): void }
+  /** The dial (`sendCommander`), the windows on this computer (`sendLocal`) and the owner's apps away from
+   *  this desk, over the relay (`sendRemote`: every one, or the one named). */
+  clients: { sendCommander(frame: Frame): void; sendLocal(frame: Frame): void; sendRemote(frame: Frame, connId?: string): void }
   agentIdFor: (sessionId: string) => string
   sessionTurnOpen: (sessionId: string) => boolean
-  /** Whether anyone could answer right now: a device watching, or a window on this computer. */
+  /** Whether anyone could answer right now: a device watching, a window on this computer, or an app away. */
   someoneCanAnswer: () => boolean
+  /** Whether an agent's `harness wait` or `watch` follows [agentId] by what is pushed it (core/toolWatches.ts). */
+  followedByTool: (agentId: string) => boolean
   deviceInput: Pick<AutonomousDeviceInput, 'setUserAction'>
+  /** The person is no longer waited on there: a question closed, or the pane read clear after a wait hook
+   *  (core/turns/turnHooks.ts). */
+  waitOver: (sessionId: string) => void
 }
 
 export function createQuestions({
-  questionControlFor, readQuestion, resolve, terminal, acquireTerminalControl, clients, agentIdFor, sessionTurnOpen, someoneCanAnswer, deviceInput,
+  questionControlFor, readQuestion, resolve, terminal, acquireTerminalControl, clients, agentIdFor, sessionTurnOpen, someoneCanAnswer, followedByTool, deviceInput,
+  waitOver,
 }: QuestionDeps) {
   const { captureTerminal, submitTerminal, keyTerminal } = terminal
   // AskUserQuestion bridge: mirrors the question to the device's question screen, and keys the device's
@@ -41,10 +50,23 @@ export function createQuestions({
     questionControlFor,
     getSession: (id) => resolve(id),
     capture: captureTerminal,
-    readQuestion,
+    readQuestion: async (session, capture) => (await readQuestion(session, capture)).question,
     sendText: submitTerminal,
     sendKey: keyTerminal,
     acquireControl: acquireTerminalControl,
+    // The watcher keeps a question's id while its words stay, so an answer is checked against that id too.
+    // Read when an answer comes, by when the watcher exists.
+    heldRequestId: (sessionId, view): string | undefined => questionWatcher.heldRequestId(sessionId, view),
+    // A cut Claude Code dialog is answered with the words its hook sent, which the watcher keeps (#4874). Read as
+    // heldRequestId is.
+    hookQuestions: (sessionId): readonly HookQuestion[] | undefined => questionWatcher.hookQuestions(sessionId),
+    // What lets a turn's end close a dialog answered here but still drawn, and leave one still waiting open.
+    onAnswered: (sessionId, requestId) => questionWatcher.noteAnswered(sessionId, requestId),
+    // A question queued while the turn goes on (#5520) is typed behind the pane's queued part, for the question the
+    // watcher holds, which the drive's answer then drops. Read as heldRequestId is.
+    readPane: readQuestion,
+    queuedQuestion: (sessionId, requestId): QueuedQuestion | undefined => questionWatcher.queuedQuestion(sessionId, requestId),
+    queuedAnswered: (sessionId, requestId): void => questionWatcher.queuedAnswered(sessionId, requestId),
   })
   // Command Code ENDS its turn in order to ask (its Stop hook fires, the dialog goes up, and the answer
   // opens a NEW turn). With the turn closed the device tile falls back to the PREVIOUS task's recap — so
@@ -70,6 +92,18 @@ export function createQuestions({
   }
   // What is still being asked, by session — handed to a window that connects later (openQuestions below).
   const openQuestions = new Map<string, Record<string, unknown>>()
+  // The AskUserQuestions open by session, and when each was seen open: what lets the input close one for a person's message
+  // (core/input.ts `beforeTeamWrite`). A permission prompt is not one.
+  const pending = new Map<string, { openedAt: number; text: string }>()
+  const pendingQuestion = (sessionId: string): { openedAt: number; text: string } | null => pending.get(sessionId) ?? null
+  // The same, of the questions this module asked, for an app away from this desk that connects later: the
+  // cloud agents' questions share `openQuestions` (core/agents/cloud.ts) and never go over the relay.
+  const askedRemotely = new Map<string, Frame>()
+  /** The id of the question [agentId] has open, by its session, or by its agent id before its conversation is bound. */
+  const openRequestId = (agentId: string): string | null => {
+    const asked = openQuestions.get(resolve(agentId)?.sessionId || agentId)
+    return (asked?.payload as { requestId: string } | undefined)?.requestId ?? null
+  }
   const monitorActivity = (sessionId: string): 'needsInput' | 'working' | 'idle' => openQuestions.has(sessionId)
     ? 'needsInput' : sessionTurnOpen(sessionId) ? 'working' : 'idle'
   // Who hears that a question was asked or answered: the recaps, which do not announce a turn waiting on
@@ -79,12 +113,17 @@ export function createQuestions({
   const questionWatcher = new QuestionWatcher({
     getSession: (id) => resolve(id),
     capture: captureTerminal,
-    readQuestion,
-    hasDevice: () => someoneCanAnswer(),
+    readPane: readQuestion,
+    // A tool cannot answer, but the agent waiting on this harness tells the person: with no window, dial or app here
+    // the question was never looked for, and `harness wait` read the screen itself every 3 s to find it.
+    hasDevice: (sessionId) => someoneCanAnswer() || followedByTool(agentIdFor(sessionId)),
     isDriving: (sessionId) => questions.isDriving(sessionId),
     onQuestion: (sessionId, requestId, shaped, detail) => {
       deviceInput.setUserAction(agentIdFor(sessionId), true)
       questions.remember(requestId, sessionId)
+      // A queued question (#5520) is asked while the turn goes on: it does not stop the agent, so no message of the
+      // person's waits behind it.
+      if (!detail?.permission && !detail?.queued) pending.set(sessionId, { openedAt: Date.now(), text: shaped[0]?.q ?? '' })
       showAwaitingAnswer(sessionId)
       const asked = {
         type: 'commander_question',
@@ -94,49 +133,139 @@ export function createQuestions({
         // recaps keep to hold back the turn's own "done").
         payload: { requestId, questions: shaped, notification: { id: requestId, kind: 'needsYou' },
           // Robot clients need to distinguish a permission notice from an answerable question.
-          ...(detail?.permission ? { permission: { dialog: detail.dialog, resolution: 'desktop' } } : {}),
+          ...(detail?.permission ? { permission: { dialog: detail.dialog, resolution: 'desktop',
+            // A command's card (#6063): the command, masked as the card is, and whether the card is sure it is whole.
+            ...(detail.command !== undefined ? { command: detail.command, whole: detail.whole === true } : {}) } } : {}),
+          // Clients answer it as any question; the dial rings once for the agent's row, not for each next one (#5520).
+          ...(detail?.queued ? { queued: true } : {}),
         },
       }
       heard?.('asked', sessionId, requestId)
       clients.sendCommander(asked)
       // ...and to the window on this computer. `sendCommander` is `webEligible: false`, so until this
       // second call the app could not learn that an agent was blocked even though the question had
-      // already been shaped for the dial.
-      //
-      // `sendLocal`, not `send`: the question and its option labels are user content, and the only
-      // audience `send` would add beyond loopback is the cloud leg, where this frame would travel
-      // PLAINTEXT — `commander_question` is deliberately absent from ENCRYPTED_UP_TYPES, and putting it
-      // there means re-deriving an interop hash pinned by the browser client and the device firmware in
-      // two other repositories. Loopback needs no envelope, and it costs nothing that is reachable
-      // today: a remote machine's watcher is gated on ITS OWN audience, which a window attached over
-      // here is not part of either way.
+      // already been shaped for the dial. Loopback needs no envelope. `sendLocal`, not `send`: the tool
+      // connections (`hn`, scripts) were never sent a question, and still are not.
       clients.sendLocal(asked)
+      // ...and to the owner's apps away from this desk, over the relay (2026-10-21), so a phone hears an
+      // agent waiting on it. Sealed all the same: the gateway seals `commander_question` for the web
+      // audience as it does for the devices (lib/e2ee/manager.ts `SEALED_FOR_WEB`), without core.ts and
+      // its pinned hash, since every app opens by the envelope. Only the owner's apps, and a guest's for the
+      // guest's own harness (gateway.ts `broadcast`), can open it.
+      clients.sendRemote(asked)
       openQuestions.set(sessionId, asked)
-      console.log(`[question] ${sid(sessionId)} asking the user · "${preview(shaped[0]?.q ?? '')}" · req=${requestId}`)
+      askedRemotely.set(sessionId, asked)
+      console.log(`[question] ${sid(sessionId)} asking the user · ${detail?.queued ? 'queued question' : 'question'} ${(shaped[0]?.q ?? '').length} chars · req=${requestId}`)
     },
-    // Answered somewhere else — the app, or the pane by hand. Every client drawing it is told to stop
-    // waiting, down the SAME path the question itself took, so the dial and the WiFi device cannot
-    // disagree about whether a question is still open.
-    onQuestionGone: (sessionId, requestId) => {
-      heard?.('answered', sessionId, requestId)
-      deviceInput.setUserAction(agentIdFor(sessionId), false)
-      const closed = {
-        type: 'commander_question_close',
+    // A dialog only the person answers, in the terminal (#5479): said as a question with none to answer, by its kind,
+    // a code, and Harness's own fixed line for it (#5694), so an app shows a kind it has never heard of; never the
+    // screen's words, which can name the person's accounts. The log names the kind alone. Nothing is
+    // remembered to answer, it is no AskUserQuestion to hold a message behind, and the dial is not told the agent
+    // works: a dialog at a resume has no turn. It closes as a question does (onQuestionGone).
+    onDialog: (sessionId, requestId, dialog) => {
+      deviceInput.setUserAction(agentIdFor(sessionId), true)
+      const asked = {
+        type: 'commander_question',
         agentId: agentIdFor(sessionId),
         dbSessionId: sessionId,
-        payload: { requestId },
+        payload: { requestId, questions: [], dialog, line: DIALOG_LINES[dialog], notification: { id: requestId, kind: 'needsYou' } },
       }
-      clients.sendCommander(closed)
-      // Down the SAME two paths the question took, so no client is left drawing a dialog that another
-      // one already answered. This is the mechanism behind "answer anywhere": the dial is cabled to
-      // this very computer, so the dial and this window are always the same machine's audience.
-      clients.sendLocal(closed)
-      openQuestions.delete(sessionId)
-      console.log(`[question] ${sid(sessionId)} answered elsewhere · closing on every client · req=${requestId}`)
+      heard?.('asked', sessionId, requestId)
+      clients.sendCommander(asked)
+      clients.sendLocal(asked)
+      clients.sendRemote(asked)
+      openQuestions.set(sessionId, asked)
+      askedRemotely.set(sessionId, asked)
+      console.log(`[question] ${sid(sessionId)} asking the user · dialog ${dialog} · req=${requestId}`)
+    },
+    onQuestionGone: (sessionId, requestId) => questionGone(sessionId, requestId),
+    onClear: waitOver,
+    // A pane read from its launch rang under its agent id, and its conversation bound (#5650): what is held of its
+    // question is the session's now, so it reads open there and closes once, under the id it rang with. No frame goes:
+    // every client keys it by its agent id and request id, which stay. The recaps hear it move, so the session's first
+    // turn is not told done while it still waits (lib/agentNotifications.ts).
+    onRekey: (from, to) => {
+      const asked = openQuestions.get(from)
+      for (const held of [openQuestions, askedRemotely, pending] as Map<string, unknown>[]) {
+        const value = held.get(from)
+        held.delete(from)
+        if (value !== undefined) held.set(to, value)
+      }
+      const requestId = (asked?.payload as { requestId?: string } | undefined)?.requestId
+      if (requestId) { heard?.('answered', from, requestId); heard?.('asked', to, requestId) }
     },
   })
+  // Answered somewhere else — the app, or the pane by hand. Every client drawing it is told to stop
+  // waiting, down the SAME path the question itself took, so the dial and the WiFi device cannot
+  // disagree about whether a question is still open.
+  const questionGone = (sessionId: string, requestId: string): void => {
+    heard?.('answered', sessionId, requestId)
+    pending.delete(sessionId)
+    waitOver(sessionId)
+    deviceInput.setUserAction(agentIdFor(sessionId), false)
+    const closed = {
+      type: 'commander_question_close',
+      agentId: agentIdFor(sessionId),
+      dbSessionId: sessionId,
+      payload: { requestId },
+    }
+    clients.sendCommander(closed)
+    // Down the SAME two paths the question took, so no client is left drawing a dialog that another
+    // one already answered. This is the mechanism behind "answer anywhere": the dial is cabled to
+    // this very computer, so the dial and this window are always the same machine's audience.
+    clients.sendLocal(closed)
+    clients.sendRemote(closed)
+    openQuestions.delete(sessionId)
+    askedRemotely.delete(sessionId)
+    console.log(`[question] ${sid(sessionId)} answered elsewhere · closing on every client · req=${requestId}`)
+  }
+  /**
+   * An app away from this desk gained a session: it alone is told every question still open, then which are
+   * open at all, so one that was here before lets go of a question answered while it was away — as a window on
+   * this computer is when it attaches (localWsServer.ts). The apps already here were told each question as it
+   * opened and closed; telling them again at every join cost every app a list each time any session opened
+   * here, a machine's trust-group sync every 10 min among them (#5300).
+   */
+  const reannounceRemote = (connId: string): void => {
+    forgetGone()
+    for (const asked of askedRemotely.values()) clients.sendRemote(asked, connId)
+    const requestIds = [...askedRemotely.values()].map((asked) => (asked.payload as { requestId: string }).requestId)
+    clients.sendRemote({ type: 'commander_questions_open', payload: { requestIds } }, connId)
+  }
+  /**
+   * A question this module asked whose agent the registry no longer finds is never answered, and nothing
+   * else may close it: a `reset()` (a device joined) before the agent went left the watcher no id to close.
+   * Forgotten before a dial, a window or an app that attaches is handed it. A cloud agent's question, which
+   * the registry never knows, is not one of these: core/agents/cloud.ts closes it when its harness leaves.
+   *
+   * Closed, not only forgotten: a client that already shows it (a session that took a new id under a question
+   * kept past its turn, which no poll reads any more) would show it until it restarts. The watcher lets go of
+   * the session too, and closes it itself when it still held it.
+   */
+  const forgetGone = (): void => {
+    for (const [sessionId, asked] of askedRemotely) {
+      if (resolve(sessionId)) continue
+      const requestId = (asked.payload as { requestId: string }).requestId
+      questionWatcher.stop(sessionId)
+      if (askedRemotely.has(sessionId)) questionGone(sessionId, requestId)
+      console.log(`[question] ${sid(sessionId)} forgotten · its agent is gone · req=${requestId}`)
+    }
+  }
+  /**
+   * A window on this computer attached, `windows` with it (BackendSocket.onLocalClient). The first, from none, is a
+   * client come where none was, and the watcher reads again what no client was there to be told (clientCame). Another
+   * window, or a command on the local socket that is not a tool, finds one here already: nothing to read again.
+   */
+  const windowAttached = (windows: number): void => {
+    if (windows === 1) questionWatcher.clientCame()
+  }
+  /** The questions still open, to hand a dial or a window on this computer that attaches. */
+  const openQuestionFrames = (): Record<string, unknown>[] => {
+    forgetGone()
+    return [...openQuestions.values()]
+  }
   const questionResponse = createQuestionResponse(answer)
-  return { questions, showAwaitingAnswer, answer, questionResponse, openQuestions, monitorActivity, hearQuestions, questionWatcher }
+  return { questions, showAwaitingAnswer, answer, questionResponse, openQuestions, openQuestionFrames, openRequestId, pendingQuestion, monitorActivity, hearQuestions, questionWatcher, reannounceRemote, windowAttached }
 }
 
 /**

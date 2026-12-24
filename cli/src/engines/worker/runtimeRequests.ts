@@ -1,6 +1,7 @@
 import type { ServiceRequests } from '../../core/api.js'
 import type { EngineRuntime } from '../facets/runtime.js'
-import { type ReaderEngine } from './protocol.js'
+import { fillConfiguredEffort } from '../kit/runtime.js'
+import { EngineReadError, type ReaderEngine, type ReaderErrorCode } from './protocol.js'
 import { runtimeContext, runtimeOperation, RUNTIME_CAPABILITIES, RUNTIME_IN_FLIGHT, RUNTIME_READ,
   RUNTIME_REPLY_BYTES, RUNTIME_REQUEST_BYTES, RUNTIME_VERSION, RUNTIME_WAIT_MS, type RuntimeAnswer } from './runtimeProtocol.js'
 
@@ -18,8 +19,7 @@ export interface RuntimeRequestDeps {
 export function engineRuntimeRequests(engine: ReaderEngine, deps: RuntimeRequestDeps = {}): ServiceRequests {
   let loaded: Promise<EngineRuntime> | null = null
   let pending = 0
-  const failure = (error: string) => ({ version: RUNTIME_VERSION, error,
-    retryable: error !== 'ENGINE_INVALID_REQUEST' && error !== 'ENGINE_REPLY_TOO_LARGE' })
+  const failure = (error: ReaderErrorCode) => ({ version: RUNTIME_VERSION, error, retryable: new EngineReadError(error).retryable })
   const handler = (type: string): ServiceRequests[string] => async (payload, asker, closed) => {
     if (!asker.owner || !asker.local || asker.connection !== undefined || payload.version !== RUNTIME_VERSION) return failure('ENGINE_INVALID_REQUEST')
     if (closed?.aborted) return failure('ENGINE_UNAVAILABLE')
@@ -40,10 +40,8 @@ export function engineRuntimeRequests(engine: ReaderEngine, deps: RuntimeRequest
         const extra: Partial<RuntimeAnswer> = {}
         if (operation.kind === 'records') for (const evidence of operation.records) adapter.reduce(context, evidence)
         else if (operation.kind === 'pane') adapter.pane(context, operation.text)
-        else if (operation.kind === 'config' && adapter.configuredEffort) {
-          state.effort = await adapter.configuredEffort(session)
-          state.observedAt = Date.now()
-        } else if (operation.kind === 'models') extra.models = await adapter.models(session, state)
+        else if (operation.kind === 'config' && adapter.configuredEffort) fillConfiguredEffort(state, await adapter.configuredEffort(session))
+        else if (operation.kind === 'models') extra.models = await adapter.models(session, state)
         else if (operation.kind === 'catalog') extra.catalog = await adapter.catalog?.(session) ?? []
         else if (operation.kind === 'effort') extra.effortAllowed = adapter.effortAllowed?.(operation.model, operation.effort, operation.listed) ?? false
         if (closed?.aborted) return failure('ENGINE_UNAVAILABLE')

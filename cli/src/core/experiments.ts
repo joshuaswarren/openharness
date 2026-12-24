@@ -10,20 +10,26 @@
  */
 import { readdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { AGENT_SETTING_EXPERIMENTS, agentSettingsFromAnswer, ownsAgentSettings, readAgentSettings, saveAgentSettings, type AgentSettings } from '../lib/agentSettings.js'
+import { AGENT_SETTING_EXPERIMENTS, AGENT_SETTING_NAMES, agentSettingsFromAnswer, ownsAgentSettings, readAgentSettings, saveAgentSettings, type AgentSettings } from '../lib/agentSettings.js'
 import type { AuthSession } from '../lib/authSession.js'
+import { codeOrLength, errorKind } from '../lib/log.js'
 import type { BackendNotice } from './api.js'
 
 type Experiments = Readonly<Record<string, { state: readonly string[] }>>
 
-/** Whether any of `state` is in `dataDir`: a path under it, or `dir/*.ext` for a file of that kind in that folder. */
+/** Whether any of `state` is in `dataDir`: a path under it, or `dir/prefix*suffix` for a file of that kind in that folder.
+ *  The star was only read after a slash, so `folder/name-*.json` was looked up as that literal file name and never found:
+ *  an experiment with saved state was not woken at a start, and after the master re-executed (every update) it stayed off
+ *  until some request started it (remote-deepseek, 3 hours offline, 2026-10-22). */
 export function stateIsThere(dataDir: string, state: readonly string[]): boolean {
   return state.some((entry) => {
-    const star = entry.lastIndexOf('/*')
+    const slash = entry.lastIndexOf('/')
+    const star = entry.indexOf('*', slash + 1)
     if (star < 0) return existsSync(join(dataDir, entry))
-    const suffix = entry.slice(star + 2)
+    const prefix = entry.slice(slash + 1, star)
+    const suffix = entry.slice(star + 1)
     try {
-      return readdirSync(join(dataDir, entry.slice(0, star))).some((name) => name.endsWith(suffix))
+      return readdirSync(join(dataDir, entry.slice(0, slash))).some((name) => name.startsWith(prefix) && name.endsWith(suffix))
     } catch {
       return false
     }
@@ -53,12 +59,13 @@ type Answer = { status: number; body: Record<string, unknown> }
 
 /** What `harness settings` and an older window's Settings ▸ Agents are told while this computer is signed out. */
 export const AGENT_SETTINGS_SIGNED_OUT = 'Sign in to Harness to change this: what agents may do is an experiment of your account (Settings ▸ Experimental).'
-const ACCOUNT_UNAVAILABLE = 'Harness could not reach your account to change this. Try again in a moment.'
+const GRANTABLE: ReadonlySet<string> = new Set(Object.values(AGENT_SETTING_NAMES))
+const ACCOUNT_UNAVAILABLE = 'Harness could not reach your account. Try again in a moment, or sign in again with harness login.'
 
 /**
  * The account's three agent experiments (lib/agentSettings.ts), kept for this computer: the copy in the data folder is
  * what every launch, `harness new` and Agent Messages read, and this is its only writer. It reads the account's
- * experiments as the core starts, at every `desk_changed` (a change to them publishes one: backend
+ * experiments as the core starts, at a `desk_changed` of revision 0 (a change to them publishes one: backend
  * routes/experimentalSettings.ts), every AGENT_SETTINGS_SYNC_MS besides, and in every answer the windows get through
  * this daemon (`/api/experimental-settings`), so a switch turned here holds here at once. Signed out it reads nothing,
  * and the copy reads as the defaults.
@@ -96,7 +103,7 @@ export function createAgentSettingsSync(deps: {
     if (!ownsAgentSettings(owner, now)) return answer
     const before = readAgentSettings(deps.dataDir, now)
     try { saveAgentSettings(deps.dataDir, owner, said.settings) } catch (error) {
-      log(`[experiments] the agents' settings could not be kept · ${String(error)}`)
+      log(`[experiments] the agents' settings could not be kept · ${errorKind(error)}`)
       return answer
     }
     if (said.settings.agentMessages !== before.agentMessages) deps.messagesChanged()
@@ -107,7 +114,7 @@ export function createAgentSettingsSync(deps: {
     const asked = deps.session()
     if (!asked?.machineId) return
     try { heard(await deps.backend('GET', EXPERIMENTAL_SETTINGS), asked) } catch (error) {
-      log(`[experiments] the account's experiments could not be read · ${error instanceof Error ? error.message : String(error)}`)
+      log(`[experiments] the account's experiments could not be read · ${errorKind(error)}`)
     }
   }
 
@@ -119,15 +126,24 @@ export function createAgentSettingsSync(deps: {
     return running
   }
 
+  /** The account's message is outside text, so the windows get this daemon's own line and the log only its code (#5366).
+   *  Reads come here too, and so does a 2xx with no account in it, so the line says only that the answer was no. */
   const failed = (answer: Answer): Answer => {
-    const error = answer.body.error as { message?: unknown } | undefined
-    return { status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: typeof error?.message === 'string' && error.message ? error.message : ACCOUNT_UNAVAILABLE } } }
+    const error = answer.body.error
+    log(`[experiments] the account answered no · ${codeOrLength(error && typeof error === 'object' ? (error as { code?: unknown }).code : error)}`)
+    return { status: 502, body: { error: { code: 'ACCOUNT_UNAVAILABLE', message: ACCOUNT_UNAVAILABLE } } }
   }
+  /** A 2xx is the experiments' data and goes on as it came; any other answer is a failure, the account's refusal or a
+   *  gateway's (a 502, 503 or 504 means the account was never reached). */
+  const passed = (answer: Answer): Answer => answer.status >= 200 && answer.status < 300 ? answer : failed(answer)
 
   return {
     start(): void {
       if (timer) return
-      unsubscribe = deps.onNotice((notice) => { if (notice.type === 'desk_changed') void request() })
+      // Only the experiments' own change, which publishes revision 0 (backend routes/experimentalSettings.ts): a desk operation
+      // publishes the desk's revision, and every one of them made every daemon read these again (spec 2026-11-02-poll-cost
+      // Part 4.5, 127 reads a minute in prod).
+      unsubscribe = deps.onNotice((notice) => { if (notice.type === 'desk_changed' && notice.revision === 0) void request() })
       timer = setInterval(() => { void request() }, deps.everyMs ?? AGENT_SETTINGS_SYNC_MS)
       timer.unref()
       void request()
@@ -140,15 +156,16 @@ export function createAgentSettingsSync(deps: {
     },
     /** Reads the account's experiments now; resolves once read (or not). */
     sync: request,
-    /** GET /api/experimental-settings for the windows, through this daemon: the answer is kept too. */
+    /** GET /api/experimental-settings for the windows, through this daemon: the answer is kept too, and a refusal
+     *  says this daemon's own line (`failed`): the windows read any failure alike, by none of its status or words. */
     async experimentalRead(): Promise<Answer> {
       const asked = deps.session()
-      return heard(await deps.backend('GET', EXPERIMENTAL_SETTINGS), asked)
+      return passed(heard(await deps.backend('GET', EXPERIMENTAL_SETTINGS), asked))
     },
     /** PATCH /api/experimental-settings from the windows: the account's answer is kept, so it holds here at once. */
     async experimentalWrite(body: unknown): Promise<Answer> {
       const asked = deps.session()
-      return heard(await deps.backend('PATCH', EXPERIMENTAL_SETTINGS, body), asked)
+      return passed(heard(await deps.backend('PATCH', EXPERIMENTAL_SETTINGS, body), asked))
     },
     /** GET /api/agent-settings: the settings as this computer reads them, and whether it is signed in. */
     async settingsRead(): Promise<Answer> {
@@ -160,10 +177,11 @@ export function createAgentSettingsSync(deps: {
      * Agents, written through to the account's experiments. Signed out there is no account to write to.
      */
     async settingsWrite(body: unknown): Promise<Answer> {
+      // Only the settings `harness settings` names.
       const changes = body && typeof body === 'object'
-        ? Object.entries(body as Record<string, unknown>).filter(([key, value]) => key in AGENT_SETTING_EXPERIMENTS && typeof value === 'boolean')
+        ? Object.entries(body as Record<string, unknown>).filter(([key, value]) => GRANTABLE.has(key) && typeof value === 'boolean')
         : []
-      if (!changes.length) return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'Nothing to change: send {"agentsStartAgents": true|false}, {"pullRequestLine": true|false}, {"agentMessages": true|false} or {"agentMessagesHideSummary": true|false}.' } } }
+      if (!changes.length) return { status: 400, body: { error: { code: 'BAD_REQUEST', message: 'Nothing to change: send {"agentsStartAgents": true|false}, {"pullRequestLine": true|false}, {"agentMessages": true|false}, {"agentMessagesHideSummary": true|false}, {"agentsTellAgents": true|false} or {"programsReply": true|false}.' } } }
       const asked = deps.session()
       if (!asked?.machineId) return { status: 409, body: { error: { code: 'SIGNED_OUT', message: AGENT_SETTINGS_SIGNED_OUT } } }
       const read = heard(await deps.backend('GET', EXPERIMENTAL_SETTINGS), asked)
@@ -173,6 +191,12 @@ export function createAgentSettingsSync(deps: {
         const feature = AGENT_SETTING_EXPERIMENTS[key as keyof AgentSettings]
         const written = heard(await deps.backend('PATCH', EXPERIMENTAL_SETTINGS, { accountId, feature, enabled }), asked)
         if (!agentSettingsFromAnswer(written)) return failed(written)
+      }
+      // Turned on by an agent on the person's yes (agentClient/settings.ts): Harness has only its word for that yes.
+      // Its name is the person's words, so the log says only that an agent did.
+      const byAgent = (body as Record<string, unknown>).byAgent
+      if (typeof byAgent === 'string' && byAgent.trim()) {
+        log(`[settings] ${changes.map(([key, enabled]) => `${key} ${enabled ? 'on' : 'off'}`).join(', ')} by an agent, which says the person said yes`)
       }
       return { status: 200, body: { ...readAgentSettings(deps.dataDir, deps.session()), signedIn: true } }
     },
@@ -193,7 +217,7 @@ export function createAccountNotices(tell: (notice: BackendNotice) => void, log:
     },
     notice(notice: BackendNotice): void {
       for (const listener of listeners) {
-        try { listener(notice) } catch (error) { log(`[experiments] a notice's listener failed · ${error instanceof Error ? error.message : String(error)}`) }
+        try { listener(notice) } catch (error) { log(`[experiments] a notice's listener failed · ${errorKind(error)}`) }
       }
       tell(notice)
     },

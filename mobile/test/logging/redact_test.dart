@@ -58,6 +58,15 @@ void main() {
       expect(line, '{sdp: ${'v' * 120}…}');
     });
 
+    test('a code is logged as itself only when it is a token', () {
+      expect(logToken('SIGN_IN_EXPIRED'), 'SIGN_IN_EXPIRED');
+      // A computer's line, or a page's words, in place of a code.
+      expect(logToken('Claude did not take it'), '<22 chars>');
+      expect(logToken('A' * 64), 'A' * 64);
+      expect(logToken('A' * 65), '<65 chars>');
+      expect(logToken(null), '<4 chars>');
+    });
+
     test('the whole line has a budget of its own', () {
       final frame = {for (var i = 0; i < 40; i++) 'field$i': 'x' * 100};
       final line = summariseForLog(frame, maxLength: 300);
@@ -128,6 +137,47 @@ void main() {
     test('ordinary text is left alone', () {
       const line = 'GET https://h.invalid/api/machines → 200 (118ms)';
       expect(redactSecretsInText(line), line);
+    });
+  });
+
+  group('a join link, by its text', () {
+    final token = 'Ab3_' * 10 + 'xyz';
+
+    /// An answer carrying a join link, as `WsConn.request` logs it.
+    Map<String, dynamic> answer(String tabId) => {
+      'value': {
+        'revision': 3,
+        'access': {'mode': 'link', 'role': 'viewer'},
+        'joinUrl': 'https://h.invalid/join/$tabId?token=$token',
+      },
+    };
+
+    test(
+      'its token never reaches the line, under a field not named for it',
+      () {
+        final line = '← share ${summariseForLog(answer('tab-1'))}';
+        expect(line, isNot(contains(token)));
+        expect(line, isNot(contains(token.substring(0, 8))));
+        expect(
+          line,
+          contains('joinUrl: https://h.invalid/join/tab-1?token=<redacted>'),
+        );
+      },
+    );
+
+    test('a long id: the clipped link keeps none of its token', () {
+      // The token starts just before the 120th character, where a value is
+      // clipped.
+      final line = summariseForLog(answer('a' * 78));
+      expect(line, isNot(contains(token.substring(0, 6))));
+      expect(line, contains('?token=<redacted>'));
+    });
+
+    test('a value is blanked before it is clipped', () {
+      // Clipped first, this token would keep two characters, fewer than the
+      // `Bearer` rule needs to recognise it, and they would be written.
+      final line = redactValue({'detail': '${'x' * 111}Bearer ab3defghijk'});
+      expect(line, isNot(contains('Bearer ab')));
     });
   });
 }

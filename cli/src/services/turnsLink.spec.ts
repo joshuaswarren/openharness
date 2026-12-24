@@ -23,6 +23,18 @@ describe('delivered turns from a service in its own process', () => {
     expect(heard).toEqual([])
   })
 
+  it('sends quiet with the delivery', async () => {
+    const query = vi.fn(async () => ({}))
+    const link = turnsLink(query)
+    link.turns.deliver('agent-1', 'hello', 'd1')
+    link.turns.deliver('agent-1', 'ready', 'd2', { quiet: true })
+    await flush()
+    expect(query.mock.calls).toEqual([
+      ['deliver', { agentId: 'agent-1', text: 'hello', deliveryId: 'd1' }],
+      ['deliver', { agentId: 'agent-1', text: 'ready', deliveryId: 'd2', quiet: true }],
+    ])
+  })
+
   it('reads a cancel the core could not make, or never answered, as not taken back', async () => {
     expect(await turnsLink(async () => ({ cancelled: false })).cancel('d1')).toBe(false)
     expect(await turnsLink(async () => { throw new Error('gone') }).cancel('d1')).toBe(false)
@@ -62,8 +74,8 @@ describe('delivered turns from a service in its own process', () => {
     link.turns.onDelivery(after)
     link.heard({ kind: 'delivery', event: { deliveryId: 'd1', sessionId: 'a', state: 'queued' } })
     expect(after).toHaveBeenCalledOnce()
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('boom'))
-    expect(log).toHaveBeenCalledWith(expect.stringContaining('not an error'))
+    expect(log).toHaveBeenCalledWith('[deliveries] a listener failed on d1 · Error')
+    expect(log).toHaveBeenCalledWith('[deliveries] a listener failed on d1 · string')
   })
 
   it('logs to the console when given no log of its own', () => {
@@ -72,7 +84,7 @@ describe('delivered turns from a service in its own process', () => {
       const link = turnsLink(async () => ({}))
       link.turns.onDelivery(() => { throw new Error('boom') })
       link.heard({ kind: 'delivery', event: { deliveryId: 'd1', sessionId: 'a', state: 'queued' } })
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'))
+      expect(warn).toHaveBeenCalledWith('[deliveries] a listener failed on d1 · Error')
     } finally {
       warn.mockRestore()
     }

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { CodexNormalizer, codexMessagesToEvents, codexTaskError, lastCodexTurnText, windowCodexLines } from './normalizer.js'
+import { CodexNormalizer, codexMessagesToEvents, codexTaskError, codexTurnMark, lastCodexTurnText, windowCodexLines } from './normalizer.js'
 import type { CodexSubagentResolver } from './subagent.js'
 
 const line = (type: string, payload: Record<string, unknown>) => JSON.stringify({ type, payload })
@@ -624,6 +624,20 @@ describe('Codex rollout normalizer — the 0.147 TUI vocabulary', () => {
     expect(events.map((e) => (e.payload as { content: string }).content)).toEqual([
       'Looking at the tests first.', 'No phase here', 'Done.',
     ])
+    // The commentary says so, for whoever needs the answer alone (core/turns/ends.ts): the engine reader leaves it out of a turn's text.
+    expect(events.map((e) => e.payload)).toEqual([
+      { content: 'Looking at the tests first.', commentary: true }, { content: 'No phase here' }, { content: 'Done.' },
+    ])
+  })
+
+  it('says commentary of the old vocabulary, flat in its message, as well', () => {
+    const normalizer = new CodexNormalizer('live')
+    normalizer.ingest(line('event_msg', { type: 'user_message', message: 'go' }))
+    const events = [
+      line('event_msg', { type: 'agent_message', phase: 'commentary', message: 'Working on it.' }),
+      line('event_msg', { type: 'agent_message', phase: 'final_answer', message: 'Done.' }),
+    ].flatMap((raw) => normalizer.ingest(raw))
+    expect(events.map((e) => e.payload)).toEqual([{ content: 'Working on it.', commentary: true }, { content: 'Done.' }])
   })
 
   it('replays to the same history shape as the old vocabulary', () => {
@@ -855,5 +869,53 @@ describe('Codex tool_end outputTail', () => {
   it('is the output itself when it is 600 characters or fewer', () => {
     const done = end('Tests: 44 passed')
     expect(done.outputTail).toBe(done.output)
+  })
+})
+
+describe('Codex: a turn the person stopped', () => {
+  const say = (normalizer: CodexNormalizer, payload: object) => normalizer.ingest(JSON.stringify({ type: 'event_msg', payload }))
+
+  // Codex writes `reason` on every turn_aborted, in snake case (TurnAbortReason, 0.144 and 0.169). Only Interrupted is
+  // the person stopping the turn; a replaced turn, a review's end or a spent budget is the turn's plain end.
+  it('a turn the person stopped ends as aborted, a finished one does not', () => {
+    const normalizer = new CodexNormalizer('live')
+    say(normalizer, { type: 'user_message', message: 'go' })
+    expect(say(normalizer, { type: 'turn_aborted', reason: 'interrupted' }).at(-1)).toEqual({ type: 'turn_ended', payload: { aborted: true } })
+    say(normalizer, { type: 'user_message', message: 'again' })
+    expect(say(normalizer, { type: 'task_complete' }).at(-1)).toEqual({ type: 'turn_ended', payload: {} })
+  })
+
+  it.each([['replaced', 'replaced'], ['review_ended', 'review_ended'], ['budget_limited', 'budget_limited'], ['no reason', undefined]])(
+    'a turn Codex ended for %s ends plainly', (_, reason) => {
+      const normalizer = new CodexNormalizer('live')
+      say(normalizer, { type: 'user_message', message: 'go' })
+      expect(say(normalizer, { type: 'turn_aborted', reason }).at(-1)).toEqual({ type: 'turn_ended', payload: {} })
+    })
+
+  it('an abort with no turn open, or on a replay, ends nothing', () => {
+    expect(say(new CodexNormalizer('live'), { type: 'turn_aborted' })).toEqual([])
+    const replay = new CodexNormalizer('replay')
+    say(replay, { type: 'user_message', message: 'go' })
+    expect(say(replay, { type: 'turn_aborted' }).filter((event) => event.type === 'turn_ended')).toEqual([])
+  })
+})
+
+// The devices read a rollout newest first when Codex died, to tell a turn it left open from one it ended (#5545): the
+// newest record with a word is the task's state (lastAnswer.spec.ts readTurnOpen).
+describe('codexTurnMark', () => {
+  it('task_started opens a task', () => {
+    expect(codexTurnMark(line('event_msg', { type: 'task_started', turn_id: 'turn-1' }))).toBe(true)
+  })
+
+  it('task_complete and turn_aborted end it', () => {
+    expect(codexTurnMark(line('event_msg', { type: 'task_complete', turn_id: 'turn-1' }))).toBe(false)
+    expect(codexTurnMark(line('event_msg', { type: 'turn_aborted', reason: 'interrupted' }))).toBe(false)
+  })
+
+  it('a message whose text names task_complete, a response item of that type, or a line that is not JSON: nothing', () => {
+    expect(codexTurnMark(line('event_msg', { type: 'agent_message', message: '{"type":"task_complete"}' }))).toBeNull()
+    expect(codexTurnMark(line('response_item', { type: 'task_complete' }))).toBeNull()
+    expect(codexTurnMark(line('event_msg', { type: 'agent_message', message: 'working' }))).toBeNull()
+    expect(codexTurnMark('not json')).toBeNull()
   })
 })

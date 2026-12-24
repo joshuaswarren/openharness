@@ -31,7 +31,9 @@ it('keeps the actual update exit when a status reply reaches a core whose IPC ha
 if (process.argv[2] === '__run' && process.env.HARNESSD_RESTARTS === '0') {
   const fs = await import('node:fs');
   const wait = async (name) => { while (!fs.existsSync(${JSON.stringify(daemon.root)} + '/' + name)) await new Promise(r => setTimeout(r, 10)); };
-  fs.writeFileSync(${JSON.stringify(file('first-core'))}, String(process.pid));
+  // Written aside and moved into place whole: the test reads the pid the moment the file exists.
+  fs.writeFileSync(${JSON.stringify(file('first-core.tmp'))}, String(process.pid));
+  fs.renameSync(${JSON.stringify(file('first-core.tmp'))}, ${JSON.stringify(file('first-core'))});
   await wait('send');
   await new Promise(r => process.send({type:'harnessd:bound',protocol:2,port:1}, r));
   await new Promise(r => process.send({type:'harnessd:ready'}, r));
@@ -57,7 +59,7 @@ if (process.argv[2] === '__run' && process.env.HARNESSD_RESTARTS === '0') {
     await until('the master to receive the queued bind', () => daemon.log().includes(`core bound (pid ${firstCore},`))
     writeFileSync(file('exit'), '')
     await until('the next core to be ready', () => daemon.log().includes('[cli] ready'), 60_000)
-    const status = await fetch(`http://127.0.0.1:${daemon.port}/api/status`).then(response => response.json()) as any
+    const status = await fetch(`http://127.0.0.1:${daemon.port}/api/status`, { headers: daemon.localHeaders() }).then(response => response.json()) as any
     expect(status.harnessd).toMatchObject({ state: 'running', restarts: 1, lastExit: 'code 75', lastExitReason: 'update', masterPid: master })
     await until('the update to be kept', () => daemon.log().includes('the update stayed up — keeping it'))
     expect(daemon.coresStarted()).toBe(2)

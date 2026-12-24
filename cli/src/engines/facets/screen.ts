@@ -1,4 +1,5 @@
 /** A read-only interpretation of one captured terminal screen. */
+import type { QueuedKey } from './questionControl.js'
 /** Device-facing question shape — byte-for-byte the hosted runtime’s `commanderQuestions()` output. */
 export interface ShapedQuestion {
   key: string
@@ -24,6 +25,12 @@ export interface QuestionRow {
    * would send digits into a dialog that numbers nothing and select nothing at all.
    */
   walk?: 'right' | 'down'
+  /**
+   * Set only on a row whose answer installs software or changes a lasting setting (#5640): offered on every client with
+   * "answer on the computer", and never keyed from one. Only a one-session allow or a decline is answered from a dial;
+   * the person answers this row in the agent's terminal.
+   */
+  onComputer?: true
 }
 
 export interface QuestionView {
@@ -36,6 +43,21 @@ export interface QuestionView {
    * dialog is STILL OPEN — the watcher must not close it — and not enough to announce as a question.
    */
   partial?: boolean
+  /** An approval of Claude Code or Codex the reader doesn't know (kit/questionPane.ts `placeApproval`): its yes is the
+   *  computer's, and the core counts it by engine so we see what people lose (#6063). */
+  unplaced?: true
+  /**
+   * A command's permission card (#6063): the command as the reader has it, never the model's description, and whether
+   * the reader is sure that is all of it (both ends of its box on the screen, or the hook's whole command). The question
+   * is then `permissionCard`'s line; the dial shows `command` alone.
+   */
+  command?: string
+  whole?: boolean
+  /**
+   * An approval's mark of its exact words and rows, before any masking (kit/requestMark.ts, lib/paneQuestionMask.ts). Two can
+   * read alike masked, or in what `dialog` keeps, and an answer to one must not go into the other: its id rests on this too.
+   */
+  mark?: string
   /** The footer says a digit only highlights and Enter commits (`enter to submit answer` — Codex's
    *  request_user_input). Absent where one digit selects and submits, which is every other dialog. */
   enterSubmits?: boolean
@@ -69,11 +91,51 @@ export interface PaneInspection {
 
 
 export type ComposerState = 'ready' | 'popup' | 'absent'
-export type PaneTakeover = 'rewind' | 'transcript' | 'search' | 'trust' | 'update' | 'model' | 'sign_in'
+export type PaneTakeover = 'rewind' | 'transcript' | 'search' | 'trust' | 'update' | 'model' | 'sign_in' | 'account'
+  | 'bypass' | 'api_key' | 'org_settings' | 'held_message' | 'mcp_input' | 'resume' | 'credits' | 'auto_mode' | 'renderer'
+  // Codex's own screens that wait on the person (#5623).
+  | 'daemon' | 'sandbox' | 'verify'
+  // Codex's safety stops (#5653).
+  | 'safety'
+  // Codex's refusals of the conversation it was asked to open (#5900).
+  | 'open_elsewhere' | 'other_account'
+/** A dialog the engine waits on the person to answer in its terminal (#5479, Claude Code's own screens #5622): a code,
+ *  never its words. */
+export type PersonDialog = 'account' | 'trust' | 'sign_in' | 'update' | 'model'
+  | 'bypass' | 'api_key' | 'org_settings' | 'held_message' | 'mcp_input' | 'resume' | 'credits' | 'auto_mode' | 'renderer'
+  // Codex's own screens that wait on the person (#5623).
+  | 'daemon' | 'sandbox' | 'verify'
+  // Codex's safety stops (#5653).
+  | 'safety'
+  // Codex's refusals of the conversation it was asked to open (#5900).
+  | 'open_elsewhere' | 'other_account'
 export type PaneModal = PaneTakeover | 'permission' | 'menu' | null
 export type MessageHold = 'permission_open' | 'question_open' | 'menu_open' | 'rewind_picker_open' | 'transcript_open'
   | 'search_open' | 'trust_open' | 'update_prompt_open' | 'model_prompt_open' | 'sign_in_open' | 'popup_open'
-  | 'prompt_hidden' | 'screen_unreadable'
+  | 'prompt_hidden' | 'screen_unreadable' | 'account_open'
+  | 'bypass_open' | 'api_key_open' | 'org_settings_open' | 'held_message_open' | 'mcp_input_open' | 'resume_open' | 'credits_open'
+  | 'auto_mode_open' | 'renderer_open'
+  // Codex's own screens that wait on the person (#5623).
+  | 'daemon_open' | 'sandbox_open' | 'verify_open'
+  // Codex's safety stops (#5653).
+  | 'safety_open'
+  // Codex's refusals of the conversation it was asked to open (#5900).
+  | 'open_elsewhere_open' | 'other_account_open'
+/** A question queued under the working line while the turn goes on (#5520), as an engine's reader sees the pane. */
+export interface QueuedReading {
+  /** `? N question(s)` with its own `<key> to answer` hint; key null when Harness cannot name it. */
+  line: { key: QueuedKey | null } | null
+  /** A queued message's `edit last queued message` hint: the same key would edit the message. */
+  message: boolean
+  /** The opened question view: its title, its numbered rows (the engine's added row included), `k of N` when drawn,
+   *  and the footer's `main prompt` key (null when the footer has none, or one Harness cannot name). */
+  view: { title: string; options: string[]; of: { k: number; n: number } | null; mainPrompt: QueuedKey | null } | null
+  /** The question titles waiting under `Messages to be submitted…`, oldest first. */
+  submitted: string[]
+  /** The question titles whose answers the pane shows sent to the model at once this turn, oldest first, as many of
+   *  the newest as the core takes: what tells an answer that went in at once from one that went nowhere. */
+  sent: string[]
+}
 export interface FoundDialog { view: QuestionView | ReviewView; at: number }
 export interface ScreenReading {
   activity: { label: string; indicator: string } | null
@@ -83,7 +145,29 @@ export interface ScreenReading {
   question: PaneView
   messageHold: MessageHold | null
   teamHold: string | null
+  /** The dialog on screen that waits on the person; null under a question, which is answered as one. */
+  dialog: PersonDialog | null
+  /** Present, and `true`, only beside a dialog of a kind the engine draws before it takes a first prompt (#5640): the
+   *  core closes or deletes an unused chat held there by this flag alone, and names no kind. Absent otherwise. */
+  beforeConversation?: boolean
+  /** Present, and `true`, only beside a dialog by which the engine refused to open its conversation here (#5900): no work
+   *  runs there, so a restart into another home may stop it, by this flag alone, naming no kind. Absent otherwise. */
+  refusesConversation?: boolean
+  /** A queued question's part of the pane; absent when none of it shows, and for an engine that queues none (#5520). */
+  queued?: QueuedReading
+  /** Present, and `true`, while messages wait under the working line for the turn's next step (Codex's `Messages to be
+   *  submitted after next tool call`): a Stop presses its [StopPolicy.waitingKey] then (#6069). Absent otherwise. */
+  waiting?: true
+  /** How many commands the engine runs in the background, as it counts them, the command the turn waits on among them
+   *  (Codex's `1 background terminal running`): what a Stop leaves running (#6069). Absent when it shows none. */
+  background?: number
+  /** Present, and `true`, while the turn waits on a command it runs, drawn as the engine draws a command's cell: with
+   *  [background] 1, the one a Stop leaves running is this turn's (#6069). Absent otherwise. */
+  commandRunning?: true
 }
+/** What the question watcher reads of a pane: a question to answer, a dialog the person answers in the terminal, or
+ *  a question queued while the turn goes on (#5520). */
+export type PaneAsk = Pick<ScreenReading, 'question' | 'dialog' | 'queued'>
 export interface EngineScreen {
   inspect(capture: string): ScreenReading
 }

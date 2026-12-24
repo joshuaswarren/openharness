@@ -7,9 +7,8 @@
 import { join } from 'node:path'
 import { externalEvidenceActive, externalReadFailed } from '../../lib/sessionSearch/evidence.js'
 
-import { agentCommandOwnershipSnapshot } from '../../lib/engineBin.js'
-import { absoluteFolder, entries, fileStamp, firstLine, parseLine, readHead, readJson, readTail, readText, record, text } from '../../lib/sessionSearch/externals/support.js'
-import { argvTokens, engineProcessMatch, resumeSessionId } from '../../lib/tmux.js'
+import { absoluteFolder, entries, fileStamp, firstLine, ownershipOf, parseLine, readHead, readJson, readTail, readText, record, text } from '../../lib/sessionSearch/externals/support.js'
+import { argvTokens, commandOf, engineProcessMatch, resumeSessionId } from '../../lib/processTable.js'
 import {
   type ExternalEngine, type ExternalOrigin, type ExternalProvider, type ExternalSession, type OwnerClaim, type Ownership, type ProcessView,
   type RunningProcess, type ScanContext, UNSETTLED,
@@ -42,7 +41,9 @@ function originOf(fields: Record<string, unknown>, origin: Head['origin']): Exte
   const value = fields[origin.field]
   if (typeof value !== 'string' || !Object.hasOwn(origin.values, value)) return null
   const rule = origin.values[value]
-  return typeof rule === 'string' ? rule : fields[rule.field] === rule.is ? rule.then : rule.otherwise
+  if (typeof rule === 'string') return rule
+  const second = fields[rule.field]
+  return typeof second === 'string' && Object.hasOwn(rule.values, second) ? rule.values[second] : rule.otherwise
 }
 
 /** What a head record says: its conversation, folder and author, or null when it is not a person's. */
@@ -123,9 +124,14 @@ export async function walkFiles(dir: string, files: Extract<AdoptionContract['fi
 /** Whether a process serves other clients rather than a person's terminal. */
 export function servesOthers(row: RunningProcess | undefined, servers: Extract<Owners, { open: unknown }>['open']['servers']): boolean {
   if (!row) return false
-  if (servers.executable.test(row.executable) || servers.args.test(row.args)) return true
+  const command = commandOf(row)
+  if (servers.executable.test(command) || servers.args.test(row.args)) return true
+  // `args` is split at a space, so under `…/Application Support/…` its second word is a piece of the path: the
+  // arguments are what follows the whole command path when `args` starts with it.
+  const rest = row.args.startsWith(command) ? row.args.slice(command.length) : null
+  const args = rest !== null && (rest === '' || /^\s/.test(rest)) ? argvTokens(rest) : argvTokens(row.args).slice(1)
   // The subcommand: the first argument that is not an option.
-  const subcommand = argvTokens(row.args).slice(1).find((token) => !token.startsWith('-'))
+  const subcommand = args.find((token) => !token.startsWith('-'))
   return !!subcommand && servers.subcommands.includes(subcommand)
 }
 
@@ -167,7 +173,7 @@ async function recordOwners(engine: ExternalEngine, owners: Extract<Owners, { re
     const records = (await entries(dir)).filter((file) => file.isFile() && file.name.endsWith(owners.suffix))
     if (!records.length) continue
     const processes = new Map((await view.list()).map((process): [number, RunningProcess] => [process.pid, process]))
-    const ownership = agentCommandOwnershipSnapshot()
+    const ownership = await ownershipOf(view)
     for (const file of records) {
       const path = join(dir, file.name)
       const row = record(await readJson(path))
@@ -193,7 +199,7 @@ async function recordOwners(engine: ExternalEngine, owners: Extract<Owners, { re
   }
   const unresolved: Array<{ pid: number; named?: string }> = []
   if (externalEvidenceActive()) {
-    const ownership = agentCommandOwnershipSnapshot()
+    const ownership = await ownershipOf(view)
     for (const process of await view.list()) {
       if (!view.alive(process.pid) || engineProcessMatch(process, engine as never, ownership).score <= 0) continue
       const ids = new Set(claims.filter(claim => claim.pid === process.pid).map(claim => claim.sessionId))
@@ -220,7 +226,7 @@ async function openFileOwners(engine: ExternalEngine, open: Extract<Owners, { op
   const held = await view.openFilesOf(open.commands)
   if (!held.size) return claims
   const processes = new Map((await view.list()).map((row): [number, RunningProcess] => [row.pid, row]))
-  const ownership = agentCommandOwnershipSnapshot()
+  const ownership = await ownershipOf(view)
   for (const [pid, files] of held) {
     const records = files.filter(path => open.id.test(path) && path.includes(open.contains))
     if (!records.length) continue

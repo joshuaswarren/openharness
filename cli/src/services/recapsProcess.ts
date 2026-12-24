@@ -38,7 +38,8 @@ export interface RecapsCoreWays {
 }
 
 /** The core API the recaps run on in their own process: the light services' (processCoreApi.ts), with
- *  the three ways the recaps reach the core. */
+ *  the ways the recaps reach the core. None of the account's backend: it answers as every light service's does
+ *  (the tier has asked no model since #2540, and its review found Jev's route left behind). */
 export function recapsCoreApi(dataDir: string, ways: RecapsCoreWays): CoreApi {
   const api = processCoreApi(dataDir, 'recaps')
   return {
@@ -80,7 +81,7 @@ export function runRecapsService(options: RecapsServiceOptions): ServiceProcess 
   }), { changed: tell })
 
   const run = options.run ?? runServiceProcess
-  return run({
+  const link = run({
     name: 'recaps',
     socketPath: options.socketPath,
     machineId: options.machineId,
@@ -98,4 +99,7 @@ export function runRecapsService(options: RecapsServiceOptions): ServiceProcess 
     },
     onDisconnected: () => { core = null },
   })
+  // A stop, an update and a handover all stop this process through its host (services/process.ts `hostServices`):
+  // the recaps' saves are not flushed, so the last one is, before the process goes.
+  return { stop: () => { recaps.mirror.saveBeforeStop(); return link.stop() } }
 }

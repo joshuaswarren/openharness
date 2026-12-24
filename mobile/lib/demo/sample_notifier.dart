@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:dio/dio.dart' show CancelToken;
 import 'package:harness_mobile/api/api_client.dart';
 import 'package:harness_mobile/auth/auth_session.dart';
 import 'package:harness_mobile/core/config.dart';
@@ -7,6 +8,7 @@ import 'package:harness_mobile/core/local_key_value_store.dart';
 import 'package:harness_mobile/core/models.dart';
 import 'package:harness_mobile/core/snapshot_store.dart';
 import 'package:harness_mobile/notify/system_notices.dart';
+import 'package:harness_mobile/phone/voice_stream.dart';
 import 'package:harness_mobile/state/app_state.dart';
 import 'package:harness_mobile/stats/harness_stats.dart';
 import 'package:harness_mobile/viewer/viewer_key_store.dart';
@@ -67,12 +69,12 @@ class SampleApiClient extends ApiClient {
   final List<Machine> Function() machinesOnFile;
 
   /// What a voice take said — see `sample_voice.dart`.
-  final Future<String> Function() transcribe;
+  final Future<({String transcript, bool fallback})> Function() transcribe;
 
   @override
   Future<Map<String, dynamic>?> me() async => null;
 
-  /// Set up a device, in the sample: a ticket no backend ever sees (the device is a stand-in too).
+  /// Set up Intern 3, in the sample: a ticket no backend ever sees (the device is a stand-in too).
   @override
   Future<Map<String, dynamic>> boxTicket() async => {
     'ticket': 'sample-ticket',
@@ -81,6 +83,10 @@ class SampleApiClient extends ApiClient {
 
   @override
   Future<List<Machine>> machines() async => machinesOnFile();
+
+  /// No other account shares a harness with the sample's.
+  @override
+  Future<List<Machine>> harnessShares() async => const [];
 
   @override
   Future<String?> renameMachine({
@@ -101,8 +107,12 @@ class SampleApiClient extends ApiClient {
       null;
 
   @override
-  Future<String> transcribeVoice(Uint8List wav, {required String lang}) =>
-      transcribe();
+  Future<({String transcript, bool fallback})> transcribeVoice(
+    Uint8List wav, {
+    required String lang,
+    bool fallback = false,
+    CancelToken? cancel,
+  }) => transcribe();
 }
 
 /// The app's state for sample mode: the ordinary [AppNotifier], fed by machines that answer
@@ -118,6 +128,7 @@ class SampleNotifier extends AppNotifier {
     required AuthSession session,
     required ViewerServices viewer,
     required WsConn Function(String machineId) connections,
+    required this._voiceStream,
   }) : super(
          config: sampleConfig,
          authSession: session,
@@ -130,7 +141,8 @@ class SampleNotifier extends AppNotifier {
   factory SampleNotifier({
     required WsConn Function(String machineId) connections,
     required List<Machine> Function() machinesOnFile,
-    required Future<String> Function() transcribe,
+    required Future<({String transcript, bool fallback})> Function() transcribe,
+    required VoiceStreamDial Function() voiceStream,
   }) {
     final storage = SampleMemoryStore();
     final session = AuthSession(storage: storage);
@@ -142,6 +154,7 @@ class SampleNotifier extends AppNotifier {
         keys: ViewerKeyStore(storage: storage),
       ),
       connections: connections,
+      voiceStream: voiceStream,
     );
     notifier.api = SampleApiClient(
       session: session,
@@ -150,6 +163,12 @@ class SampleNotifier extends AppNotifier {
     );
     return notifier;
   }
+
+  final VoiceStreamDial Function() _voiceStream;
+
+  /// The sample's takes stream its scripted words: there is no backend to hear them.
+  @override
+  VoiceStreamDial get voiceStream => _voiceStream();
 
   /// The sample's own counters — see [AppNotifier.stats].
   final HarnessStats _stats = HarnessStats(store: _MemorySnapshot());

@@ -1,3 +1,7 @@
+import '../core/runtime_platform.dart';
+import '../core/harness_home.dart';
+import '../core/home_dir.dart';
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -55,15 +59,32 @@ class AgentPrefetch {
     String? Function()? markerDir,
     bool? warmOpenCode,
     String shell = '/bin/bash',
+    bool? isWindows,
   }) : _warm = warmOpenCode ?? !kUnderTest,
        _shell = shell,
        _markerDir =
            markerDir ??
-           (() => kUnderTest || _home == null ? null : '$_home/.harness/run'),
+           (() => kUnderTest || _home == null
+               ? null
+               : HarnessHome.of(
+                   _home!,
+                   join: separatorJoin('/'),
+                 ).path(HarnessEntry.run)),
        _start =
            start ??
-           ((executable, arguments) => Process.start(executable, arguments)),
-       _skip = skip ?? (() => alreadyHasAnAgent(_home)),
+           ((executable, arguments) => Process.start(
+             executable,
+             arguments,
+             environment: RuntimePlatform.environment,
+             includeParentEnvironment: false,
+           )),
+       // These downloads use POSIX shell recipes; Windows installs an agent when one is
+       // first started (cli engines/kit/windowsInstall.ts).
+       _skip =
+           skip ??
+           (() =>
+               (isWindows ?? RuntimePlatform.isWindows) ||
+               alreadyHasAnAgent(_home)),
        _installed = installed ?? _agentInPlace,
        _managedNode = managedNode ?? _managedNodePath,
        _curl = curl ?? (kUnderTest ? (() => true) : _hasCurl),
@@ -415,7 +436,7 @@ class AgentPrefetch {
 
   static String _quote(String text) => "'${text.replaceAll("'", "'\\''")}'";
 
-  static String? get _home => Platform.environment['HOME'];
+  static String? get _home => maybeHomeDir();
 
   static bool _agentInPlace(String engine) {
     final home = _home;
@@ -434,9 +455,9 @@ class AgentPrefetch {
     final home = _home;
     if (home == null) return null;
     try {
-      final node = File('$home/.harness/runtime/current-node')
-          .readAsStringSync()
-          .trim();
+      final node = File(
+        '${HarnessHome.of(home, join: separatorJoin('/')).path(HarnessEntry.runtime)}/current-node',
+      ).readAsStringSync().trim();
       return node.isNotEmpty && File(node).existsSync() ? node : null;
     } on FileSystemException {
       return null;
@@ -448,10 +469,12 @@ class AgentPrefetch {
   /// yet. So Claude Code or Codex installed counts even if never signed in or run: their folders,
   /// their programs where their installers and Homebrew put them, and npm installs under nvm.
   /// OpenCode counts anywhere it installs to or has kept its data in. A false "new" costs a download,
-  /// so this errs towards skipping.
+  /// so this errs towards skipping. [look] is for tests: Harness's folder is
+  /// found by it, this computer's by default.
   static bool alreadyHasAnAgent(
     String? home, {
     List<String> prefixes = const ['/opt/homebrew/bin', '/usr/local/bin'],
+    HomeLook? look,
   }) {
     if (home == null) return true;
     final programs = [
@@ -462,7 +485,11 @@ class AgentPrefetch {
       ],
     ];
     return [
-      '$home/.harness/cli',
+      HarnessHome.of(
+        home,
+        join: separatorJoin('/'),
+        look: look,
+      ).path(HarnessEntry.cli),
       '$home/.claude',
       '$home/.codex',
       '$home/.claude/local/claude',

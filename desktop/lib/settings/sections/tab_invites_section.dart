@@ -10,7 +10,6 @@ import '../../shared/theme/app_theme.dart';
 import '../../shared/widgets/section_scaffold.dart';
 import '../../shared/widgets/setting_row.dart';
 import '../../state/app_state.dart';
-import '../../super_tabs/model.dart';
 
 /// Settings ▸ Tab invites: the invitations to shared tabs waiting for an
 /// answer, and the tabs whose owner's computer has a new key.
@@ -24,85 +23,11 @@ class TabInvitesSection extends StatefulWidget {
 }
 
 class _TabInvitesSectionState extends State<TabInvitesSection> {
-  List<Map<String, dynamic>> _superInvites = [], _superTabs = [];
-  String? _superError, _accepting;
-  bool _loadingSuper = true;
-  Timer? _refreshTimer;
-  int _read = 0;
   @override
   void initState() {
     super.initState();
     // Read when the panel opens, so an invitation that arrived a moment ago is here.
     unawaited(widget.notifier.sharedTabs.refresh());
-    unawaited(_refreshSuper());
-    _refreshTimer = Timer.periodic(
-      const Duration(seconds: 15),
-      (_) => unawaited(_refreshSuper()),
-    );
-  }
-
-  @override
-  void dispose() {
-    _refreshTimer?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _refreshSuper() async {
-    final read = ++_read;
-    try {
-      final client = widget.notifier.superTabs;
-      final answers = await Future.wait([
-        client.request('GET', '/api/super-tabs/invitations'),
-        client.request('GET', '/api/super-tabs'),
-      ]);
-      if (!mounted || read != _read) return;
-      setState(() {
-        _superInvites = (answers[0] as List).map(superTabMap).toList();
-        _superTabs = (superTabMap(answers[1])['tabs'] as List)
-            .map(superTabMap)
-            .toList();
-        _superError = null;
-        _loadingSuper = false;
-      });
-    } catch (failure) {
-      if (mounted && read == _read) {
-        setState(() {
-          _superError = failure.toString();
-          _loadingSuper = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _acceptSuper(Map<String, dynamic> invite) async {
-    if (_accepting != null) return;
-    setState(() => _accepting = invite['inviteId'] as String);
-    try {
-      final app = widget.notifier;
-      final reply = await app.superTabs.map(
-        'POST',
-        '/api/super-tabs/${invite['tabId']}/commands',
-        body: {
-          'operationId': 'accept-${invite['inviteId']}',
-          'command': {'type': 'invite.accept', 'inviteId': invite['inviteId']},
-        },
-      );
-      final tabId = invite['tabId'] as String;
-      final controller = await app.superTabs.open(tabId);
-      await controller.refresh();
-      final result = superTabMap(reply['result']);
-      if (result['conversationId'] is String) {
-        controller.select(result['conversationId'] as String);
-      }
-      if (!mounted) return;
-      app.openSuperTab(tabId, invite['name'] as String);
-      await _refreshSuper();
-      if (mounted) await Navigator.of(context).maybePop();
-    } catch (failure) {
-      if (mounted) setState(() => _superError = failure.toString());
-    } finally {
-      if (mounted) setState(() => _accepting = null);
-    }
   }
 
   static String _expires(String iso) {
@@ -121,51 +46,7 @@ class _TabInvitesSectionState extends State<TabInvitesSection> {
       child: SingleChildScrollView(
         child: ListenableBuilder(
           listenable: widget.notifier.sharedTabs,
-          builder: (context, _) => Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (_loadingSuper) const LinearProgressIndicator(),
-              if (_superError != null)
-                SettingRow(
-                  title: 'Could not load Swarms',
-                  detail: _superError,
-                  control: TextButton(
-                    onPressed: _refreshSuper,
-                    child: const Text('Retry'),
-                  ),
-                ),
-              for (final invite in _superInvites)
-                SettingRow(
-                  title: invite['name'] as String,
-                  detail:
-                      'Swarm · ${invite['role'] == 'viewer' ? 'Can view' : 'Can collaborate'}',
-                  control: FilledButton(
-                    onPressed: _accepting == null
-                        ? () => _acceptSuper(invite)
-                        : null,
-                    child: Text(
-                      _accepting == invite['inviteId'] ? 'Joining…' : 'Accept',
-                    ),
-                  ),
-                ),
-              for (final tab in _superTabs)
-                SettingRow(
-                  title: tab['name'] as String,
-                  detail: 'Swarm',
-                  control: TextButton(
-                    onPressed: () {
-                      widget.notifier.openSuperTab(
-                        tab['id'] as String,
-                        tab['name'] as String,
-                      );
-                      Navigator.of(context).maybePop();
-                    },
-                    child: const Text('Open'),
-                  ),
-                ),
-              _body(context),
-            ],
-          ),
+          builder: (context, _) => _body(context),
         ),
       ),
     );
@@ -178,9 +59,7 @@ class _TabInvitesSectionState extends State<TabInvitesSection> {
       case SharedTabsState.unknown:
         return const _Skeleton();
       case SharedTabsState.off:
-        return _superInvites.isEmpty && !_loadingSuper && _superError == null
-            ? const Text('No invitations.')
-            : const SizedBox.shrink();
+        return const Text('No invitations.');
       case SharedTabsState.tooOld:
         return UpdateHarnessLine(widget.notifier);
       case SharedTabsState.unsupported:
@@ -191,9 +70,7 @@ class _TabInvitesSectionState extends State<TabInvitesSection> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Text(
-              'Harness could not reach this computer. Check that it is online, then try again.',
-            ),
+            Text(unreachableComputer),
             TextButton(
               onPressed: () => unawaited(shares.refresh()),
               child: const Text('Try again'),

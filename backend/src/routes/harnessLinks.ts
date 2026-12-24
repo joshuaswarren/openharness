@@ -21,10 +21,15 @@ export async function recipientLink(id: string, user: AuthUser | null, autonomou
   if (!link || user && user.autonomousEnv !== autonomousEnv) return null
   if (link.visibility !== 'public') {
     if (!user) return null
-    if (user.sub !== link.ownerId && !await prisma.harnessShare.findFirst({ where: {
-      machineId: link.machineId, agentId: link.agentId, ownerId: link.ownerId, autonomousEnv,
-      recipientEmail: user.email.trim().toLowerCase(), revokedAt: null, expiresAt: { gt: new Date() },
-    } })) return null
+    if (user.sub !== link.ownerId) {
+      // One share at most for an agent and a recipient (its unique index). One an older daemon made for a Swarm is no invitation:
+      // Swarms are gone (routes/harnessShares.ts recipientShare).
+      const invitation = await prisma.harnessShare.findFirst({ where: {
+        machineId: link.machineId, agentId: link.agentId, ownerId: link.ownerId, autonomousEnv,
+        recipientEmail: user.email.trim().toLowerCase(), revokedAt: null, expiresAt: { gt: new Date() },
+      } })
+      if (!invitation || invitation.superTabId) return null
+    }
   }
   const machine = await prisma.machine.findFirst({ where: {
     machineId: link.machineId, userId: link.ownerId, autonomousEnv, ...machineAlive,

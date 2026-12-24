@@ -13,11 +13,21 @@ import { isAbsolute } from 'node:path'
 import type { EngineLaunch, StartupRetry } from '../facets/launch.js'
 import { shellSingleQuote } from '../../lib/shellQuote.js'
 
-type Launch = Pick<EngineLaunch, 'startup' | 'sharedServer'> | undefined
+type Launch = Pick<EngineLaunch, 'startup' | 'sharedServer' | 'runEnvironment'> | undefined
 
 /** The flag the probe asks the engine's help about, when the contract declares the probe. */
 function probedFlag(launch: Launch): string | null {
   return launch?.startup?.ownedFlag && launch.sharedServer ? launch.sharedServer.ownedFlag : null
+}
+
+/**
+ * The owned-process flag the contract has probed before each run, and what to say when no probe can answer; null
+ * when it declares none. On Windows, which has no launch script, the daemon probes it itself (engines/nativeLaunch.ts)
+ * and the flag goes in the engine's argv (lib/windows/engineStart.ts).
+ */
+export function startupOwnedFlag(launch: Launch): { flag: string; unverified: string } | null {
+  const flag = probedFlag(launch)
+  return flag ? { flag, unverified: launch!.startup!.ownedFlag!.unverified } : null
 }
 
 /** The variable that carries the probe's answer to each run, named after the flag (`harness_codex_no_daemon`). */
@@ -53,10 +63,14 @@ export function startupFunctions(engine: string, launch: Launch, tmuxBinary: str
  *
  * `... || harness_status=$?` rather than `...; harness_status=$?`: a rc file that turned on `set -e` would
  * end the script on the engine's non-zero exit before the fallback ran.
+ *
+ * The contract's `runEnvironment` is assigned on the engine's own run, never exported: the shell the pane becomes has
+ * the person's own values of its variables, or none.
  */
 export function startupRuns(engine: string, launch: Launch, tmuxBinary: string | null): string {
   const flag = probedFlag(launch)
-  const run = `"$harness_engine_bin"${flag ? ` \${${flagVariable(engine, flag)}:+${flag}}` : ''} "$@"`
+  const assigned = Object.entries(launch?.runEnvironment ?? {}).map(([name, value]) => `${name}=${shellSingleQuote(value)} `).join('')
+  const run = `${assigned}"$harness_engine_bin"${flag ? ` \${${flagVariable(engine, flag)}:+${flag}}` : ''} "$@"`
   const retry = startupRetries(launch, tmuxBinary)
   if (!retry) {
     return [
@@ -83,6 +97,12 @@ export function startupRuns(engine: string, launch: Launch, tmuxBinary: string |
     ...Array.from({ length: runs }, () => attempt).flat(),
     'harness_after',
   ].join('\n')
+}
+
+/** The contract's `runEnvironment` as an `/usr/bin/env` prefix, for an engine run with no script; none when there is none. */
+export function runEnvPrefix(launch: Launch): string[] {
+  const variables = Object.entries(launch?.runEnvironment ?? {}).map(([name, value]) => `${name}=${value}`)
+  return variables.length ? ['/usr/bin/env', ...variables] : []
 }
 
 /**

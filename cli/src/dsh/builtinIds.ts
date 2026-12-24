@@ -16,7 +16,8 @@ export const MEMORIES_BUILTIN_SOURCE = 'builtin:memories'
 
 /** Built-ins opened through their own product entry points, absent from the public picker. */
 export function isHiddenBuiltin(record: { source?: string | null }): boolean {
-  return record.source === 'builtin:pair' || record.source === DEVICES_BUILTIN_SOURCE
+  // An installed Hachi stays hidden: nothing uninstalls it (#5466).
+  return record.source === 'builtin:pair' || record.source === DEVICES_BUILTIN_SOURCE || record.source === 'builtin:hachi'
 }
 
 /** The harnesses a release bundles, under the names its build gives their files (./bundledFiles.ts), and what the

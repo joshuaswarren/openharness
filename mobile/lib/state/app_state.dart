@@ -1,4 +1,12 @@
+import '../accounts/account_lines.dart';
+import '../accounts/accounts_controller.dart';
+import '../accounts/accounts_models.dart';
+import '../accounts/automatic_setting.dart';
+import '../chat/chat_transcript.dart';
+import '../core/agent_command.dart';
+import '../core/agent_model_choice.dart';
 import '../core/app_version.dart';
+import '../core/client_build.dart';
 import '../core/install_source.dart';
 import '../core/test_run.dart';
 import '../measurement/launch_measurement.dart';
@@ -9,13 +17,19 @@ import '../measurement/product_resumes.dart';
 import '../measurement/setup_transport.dart';
 
 import 'dart:async';
-import 'dart:math' show Random;
+import 'dart:convert' show jsonDecode, jsonEncode;
+import 'dart:math' show Random, min;
 
 import 'package:dio/dio.dart';
 import 'package:xterm/xterm.dart' show RemoteScrollMemory, Terminal;
 import 'package:flutter/foundation.dart';
 // The 80-character limit on a fork's name counts what a person sees, as the desktop's does.
-import 'package:flutter/widgets.dart' show StringCharacters;
+import 'package:flutter/widgets.dart'
+    show
+        AppLifecycleState,
+        StringCharacters,
+        WidgetsBinding,
+        WidgetsBindingObserver;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../api/api_client.dart';
@@ -36,7 +50,6 @@ import '../core/agent_git_context.dart';
 import '../core/agent_preference.dart';
 import '../core/engine_availability.dart';
 import '../core/device_name.dart';
-import '../core/agent_handoff.dart';
 import '../core/permission_modes.dart';
 import '../core/last_opened_agent.dart';
 import '../core/phone_search_history.dart';
@@ -56,12 +69,16 @@ import '../stats/harness_stats.dart';
 import '../terminal/terminal_session.dart';
 import '../terminal/remote_media_download.dart';
 import '../widgets/engine_identity.dart' show allEngines, engineIdentity;
+import 'close_children.dart';
 import 'dial_status.dart';
 import 'kept_screens.dart';
 import 'retarget_refusal.dart';
+import 'shared_agents.dart';
+import '../sharing/shared_window.dart';
 import 'pane_layout_store.dart';
 import 'session_preview.dart';
 import 'terminal_pane.dart';
+import 'clone_follow.dart';
 import 'desk_sync.dart';
 import 'machine_profile.dart';
 import 'phone_desk.dart';
@@ -74,11 +91,14 @@ import '../ws/ws_conn.dart';
 import '../ws/ws_pool.dart';
 import 'pending_question.dart';
 import 'search_when.dart';
+import 'sent_messages.dart';
 import 'session_content_search.dart';
 import '../usage/remote_usage.dart';
 import '../usage/usage_accounts.dart';
 import '../usage/usage_summary.dart';
 import '../phone/phone_name_store.dart';
+import '../phone/voice_input_controller.dart';
+import '../phone/voice_stream.dart';
 import '../viewer/device_log.dart';
 import '../viewer/device_history.dart';
 import '../viewer/device_log_sync.dart';
@@ -114,6 +134,21 @@ class AgentChangeResult {
 
   const AgentChangeResult({this.error, this.agentId, this.notice});
 }
+
+/// What became of a Delete Harness ([AppNotifier.purgeAgent]) — the desktop's `PurgeOutcome`.
+///
+/// `error` is a sentence to show as it is, and then `kept` is empty. Without it the harness is
+/// deleted, and `kept` holds the machine's sentences for what it kept instead of erasing.
+typedef PurgeOutcome = ({String? error, List<String> kept});
+
+/// The machine's `kept[].reason` sentences, at most three: anything else in the reply (not a list,
+/// an entry with no reason) is no reason, so the phone never shows a raw map.
+List<String> _keptReasons(Object? kept) => [
+  if (kept is List)
+    for (final entry in kept)
+      if (entry case {'reason': final String reason} when reason.isNotEmpty)
+        reason,
+].take(3).toList();
 
 /// What became of a Fork ([AppNotifier.forkAgent]) — the desktop's `ForkAgentResult`.
 ///
@@ -200,14 +235,26 @@ class AgentCreationAttempt {
   /// The agent opens a desk tab of its own once started — the `+` at the end of Find's tab chips.
   /// See [PhoneDesk.adopt].
   bool _newDeskTab = false;
+
+  /// Change agent's new harness, which takes the place of one the tab already
+  /// holds: a full tab never refuses it before it is made, as the old one has
+  /// been stopped by then ([PhoneDesk.refusalForNewAgent]).
+  bool _replacesAHarness = false;
   Map<String, dynamic>? _choices;
   Future<String?>? _inFlight;
   bool _awaitingConfirmation = false, _finished = false;
 
-  /// The Codex profile came off an agent the machine already runs on it (Clone), so the machine
-  /// is known to take one — the desktop's `_codexHomeTrusted`. The New form, which offers profiles
-  /// only from the machine's own engine list, leaves it false.
+  /// The Codex account's folder came off an agent the machine already runs in it (Clone), so the
+  /// machine is known to take one — the desktop's `_codexHomeTrusted`. The New form, which offers
+  /// accounts only from the machine's own engine list, leaves it false.
   bool _codexHomeTrusted = false;
+
+  /// Nobody picked an account for it, so it starts on the one in use on its computer.
+  bool _onAccountInUse = false;
+
+  /// Nothing started, as that account can't be told or its folder is gone.
+  bool get heldByAccount => _heldByAccount;
+  bool _heldByAccount = false;
 
   /// What the machine holds the request on — "Installing Kilo. The harness starts once it is
   /// installed." — from a `pending` answer that names one. Null when it holds nothing: then it is
@@ -234,6 +281,13 @@ class AgentCreationAttempt {
   /// list — a step nobody wants after naming a folder and an engine.
   String? get agentId => _agentId;
 
+  /// Why the started agent joined no tab — the tab it was for filled up while
+  /// it was being made ([PhoneDesk.tabFullText]; a tab full before is refused
+  /// first, [PhoneDesk.refusalForNewAgent]). The agent exists; the form says
+  /// this as it opens it.
+  String? get deskRefusal => _deskRefusal;
+  String? _deskRefusal;
+
   String? _complete(String? error) {
     _finished = true;
     _awaitingConfirmation = false;
@@ -245,11 +299,12 @@ class AgentCreationAttempt {
 /// One Change agent: the harness it moves off, the engine it moves to, and what it has done so far
 /// — the desktop's `_AgentChange`.
 ///
-/// ⚠️ **Kept across a retry, receipt and all.** The switch is several round trips (write the record,
-/// save and stop the old agent, start the new one), and any of them can lose its reply. Choosing
-/// the same agent again carries THIS switch on: the same [creation] asks `agent_create_status`
-/// about the harness it may already have started instead of starting a second, and the same
-/// [creation] id names the same handoff file. See [AppNotifier.changeAgent] for when it is let go.
+/// ⚠️ **Kept across a retry, receipt and all.** The switch is several round trips (convert the
+/// conversation, save and stop the old agent, resume the copy, delete the old one), and any of them
+/// can lose its reply. Choosing the same agent again carries THIS switch on: the same [creation]
+/// asks `agent_create_status` about the harness it may already have started instead of starting a
+/// second, and the same converted session is resumed. See [AppNotifier.changeAgent] for when it is
+/// let go.
 class _AgentChange {
   _AgentChange(this.source, this.engine, this.revision);
 
@@ -261,24 +316,15 @@ class _AgentChange {
   /// The account session the switch belongs to; signing out ends it.
   final int revision;
 
-  /// The new harness's creation receipt. Its id is also the handoff's `changeId`.
-  final AgentCreationAttempt creation = AgentCreationAttempt();
+  /// The new harness's creation receipt.
+  final AgentCreationAttempt creation = AgentCreationAttempt()
+    .._replacesAHarness = true;
   Future<AgentChangeResult>? pending;
 
-  /// The new agent's first message: the machine's record of the conversation, or, from an older
-  /// machine, the last requests and answer. Null when there was nothing to hand off.
-  String? handoff;
-
-  /// The handoff was settled (the record written, or confirmed empty), so a retry reads nothing.
-  bool contextLoaded = false;
-
-  /// The switch is held on the handoff, with the old agent still running: only the same engine
-  /// carries it on.
-  bool handoffHeld = false;
-
-  /// Settled with nothing to hand off, and whether that is because the reads failed rather than
-  /// because there was no conversation — which notice the switch ends on.
-  bool handoffEmpty = false, handoffFailed = false;
+  /// The conversation as the new engine's own session, written by the machine
+  /// (`agent_session_migrate`) before the old agent is stopped. A retry resumes this one rather than
+  /// converting again.
+  String? migratedSessionId;
 
   /// The old agent is being, or has been, saved and stopped: the switch must be finished, never
   /// dropped, or the person is left with neither agent.
@@ -301,6 +347,23 @@ class MachineState {
   // connect. The CLI owns E2EE entirely now; this is just "is trust established yet", not a
   // crypto/pairing state the app has any data for.
   bool needsLink = false;
+
+  /// When this machine was first refused while the account's device key log named no key for it:
+  /// a computer that signed in a moment ago and has not put its key in yet, not one to pair by
+  /// hand. Null otherwise ([AppNotifier] `_awaitMachineKey`).
+  DateTime? keyAwaitedSince;
+
+  /// How long a machine with no key in the log is shown as connecting before its password form.
+  static const keyAwaitLimit = Duration(minutes: 3);
+
+  /// Refused only because its key is not in the log yet, and not for long: the screen says it is
+  /// connecting, never "locked" (owner, 2026-11-03: Intern 3, set up from this very phone, sat on
+  /// Unlock with a QR and a password it never needed, while its slow Wi-Fi kept its key out).
+  bool get awaitingKey =>
+      needsLink &&
+      keyAwaitedSince != null &&
+      DateTime.now().difference(keyAwaitedSince!) < keyAwaitLimit;
+
   List<Agent> agents = [];
 
   /// True while [agents] came from the last run's cache rather than from this
@@ -320,6 +383,9 @@ class MachineState {
   /// first answer, and again once that socket drops, since the pushes that keep a list current
   /// went nowhere while it was down. What Find asks before asking again (`_listStillCurrent`).
   DateTime? agentsListedAt;
+
+  /// When it came back; null once its list of agents was read since ([AppNotifier._lookForSentMessages]).
+  DateTime? _backAt;
 
   AgentLoadStatus agentLoadStatus = AgentLoadStatus.idle;
   bool agentsRefreshing = false;
@@ -349,13 +415,17 @@ class MachineState {
   // Only consulted for a REMOTE pane; a local one pastes its own path directly and never needs this.
   bool terminalPasteFileAvailable = false;
   bool mediaPreviewAvailable = false;
+  // Whether this machine's CLI says what became of a message sent with a `messageId`
+  // (`message_outcome`). False: it takes no id, and the app shows nothing of what became of it.
+  bool messageOutcomeAvailable = false;
   // Whether this machine's CLI understands `projectSource` on agent_create — a folder it makes or
   // clones for itself, rather than one the client names with `cwd`.
   //
   // ⚠️ False is not "the feature is off", it is "this machine would MISREPORT the failure". An
-  // older CLI ignores the keys, finds no `cwd`, and refuses with INVALID_CWD — which reaches the
-  // person as "the project folder is unavailable, choose another folder", advice about a folder
-  // they never chose and that has nothing to do with what went wrong.
+  // older CLI ignores the keys, finds no `cwd`, and refuses with INVALID_CWD — which used to reach
+  // the person as "the project folder is unavailable, choose another folder", advice about a folder
+  // they never chose. `AppNotifier._creationFailureMessage` now names the update, but nothing should
+  // be offered that can only fail.
   bool projectFolderAvailable = false;
   // Whether this machine's CLI honours `takeover: false` on `terminal_open` — open only a terminal
   // no other app is driving, refused with CONTROL_LEASE_HELD otherwise. See
@@ -368,7 +438,7 @@ class MachineState {
   // Which engines this machine actually has, as this machine answered it. Kept
   // on MachineState rather than globally because that is the whole point: two
   // machines on one account hold different engines, and the Docker rig holds
-  // exactly one. See `engines_probe` in the CLI's backendSocket.
+  // exactly one. See `engines_probe` in the CLI (cli/src/services/engineProbe.ts).
   final MachineEngines engines = MachineEngines();
   // Adapter/manager presence for this machine, from `node_status` pushes —
   // distinct from `connectionStatus`, which only reflects OUR websocket to
@@ -394,6 +464,20 @@ class MachineState {
   /// At most one per agent: a pane shows one dialog at a time, and the daemon
   /// re-announces the same open question rather than queueing a second.
   final Map<String, PendingQuestion> blockedAgents = {};
+
+  /// Whether [agent] is stopped at its account's usage limit, and its person has still to say what to do.
+  bool asksAtLimit(Agent agent) =>
+      machine.isOwn &&
+      AccountEngine.of(agent.engine) != null &&
+      (agent.accountState?.asks ?? false) &&
+      limitsOver[agent.id] != agent.accountState;
+
+  /// What agents still say of a limit that an answer found to be over, until they say something else.
+  final Map<String, AgentAccountState> limitsOver = {};
+
+  /// Whether [agent] waits for the person: for an answer, or at a limit.
+  bool waitsForPerson(Agent agent) =>
+      blockedAgents.containsKey(agent.id) || asksAtLimit(agent);
   final Map<String, String> sessionAgentIds = {};
   // Turn events can arrive while the initial agents_list RPC is still in
   // flight. Retain session correlation until that snapshot binds the row.
@@ -429,11 +513,15 @@ const kAgentsListPayload = {'includeStopped': true};
 ///
 /// A terminal has ONE controller and an ordinary `terminal_open` wins it, so
 /// every attach has to say whether a person on THIS phone asked for it.
-/// [person] may take the terminal from whoever holds it; [automatic] never may
-/// — it opens as a watcher where the daemon supports that (`noTakeover`), and
-/// does not open at all where it does not. The dial turning, a reconnect, a
-/// desk another screen wrote, a push: all automatic.
-enum AttachIntent { person, automatic }
+/// [person] is somebody arriving on the agent (opening the app, a relaunch's
+/// restore, a swipe): it takes the terminal from whoever holds it but a guest
+/// of a write-shared harness (#5035). [takeControl] is a person's own gesture
+/// on the page (a tap, a scroll, a send): it takes the terminal from anyone, a
+/// guest included. [automatic] never takes it — it opens as a watcher where
+/// the daemon supports that (`noTakeover`), and does not open at all where it
+/// does not. The dial turning, a reconnect, a desk another screen wrote, a
+/// push: all automatic.
+enum AttachIntent { person, automatic, takeControl }
 
 class AppNotifier extends ChangeNotifier {
   final AuthSession session;
@@ -474,6 +562,9 @@ class AppNotifier extends ChangeNotifier {
   final Duration turnActivityTimeout;
   @visibleForTesting
   final WsConn Function(String machineId)? connectionForTest;
+
+  /// Stands in for [_dialShared] in a test: the connections another account's harness rides on.
+  final SharedWindowDial? _sharedWindowDialForTest;
   final Map<String, Timer> _turnActivityWatchdogs = {};
 
   /// What each agent was last asked and answered, as search matches it — the
@@ -504,6 +595,62 @@ class AppNotifier extends ChangeNotifier {
       timeout: const Duration(seconds: 6),
     ),
   );
+
+  /// The agents open as chat (`chat/chat_view.dart`): each one's history, read
+  /// a page at a time with `session_get` only when a chat is opened, and the
+  /// same live events [sessionPreviews] hears.
+  late final chatConversations = ChatConversations(
+    reader: (machineId, sessionId) => (before) async {
+      final reply = await _conn(machineId).request(
+        'session_get',
+        payload: {
+          'sessionId': sessionId,
+          'limit': ChatConversation.pageSize,
+          'before': ?before,
+        },
+        timeout: const Duration(seconds: 15),
+      );
+      final events = reply['events'];
+      if (reply['error'] != null || events is! List) {
+        throw StateError('session_get: ${reply['error'] ?? 'no events'}');
+      }
+      return (
+        events: events
+            .whereType<Map>()
+            .map((e) => e.cast<String, dynamic>())
+            .toList(),
+        hasMore: reply['hasMore'] == true,
+        oldestCursor: reply['oldestCursor'] as String?,
+      );
+    },
+  );
+
+  /// What became of each message sent from this phone, and the text that came back (#6057).
+  late final sentMessages = SentMessages(
+    answers: (machineId) =>
+        stateOf(machineId)?.messageOutcomeAvailable ?? false,
+    asking: (machineId, agentId) => questionFor(machineId, agentId) != null,
+    readEnd: _readConversationEnd,
+    now: () => syncClock(),
+  );
+
+  Future<ConversationEnd?> _readConversationEnd(
+    String machineId,
+    String agentId,
+  ) async {
+    final sessionId = stateOf(machineId)?.agents
+        .where((agent) => agent.id == agentId)
+        .firstOrNull
+        ?.sessionId;
+    if (sessionId == null) return null;
+    final reply = await _conn(machineId).request(
+      'session_tail',
+      // As much as it gives: a long answer would push the question looked for off the end.
+      payload: {'sessionId': sessionId, 'maxChars': 64000},
+      timeout: const Duration(seconds: 4),
+    );
+    return conversationEnd(reply, syncClock());
+  }
 
   /// What a finished turn or a question is worth — a tap, an unread mark, a
   /// system notice — decided by the dial's rules (`notify/`).
@@ -558,12 +705,23 @@ class AppNotifier extends ChangeNotifier {
 
   int _invalidateAuthWork() {
     _profileInFlight = null;
+    _profileAgain?.cancel();
+    _profileFailures = 0;
     _retryInFlight = null;
     machinesLoading = false;
     _registeringDevice = false;
     _deviceRegisteredAt = null;
     _awaitingVouched.clear();
     _vouchedRedials.clear();
+    // The shares are the account's: the client's answer, and a read of it still in flight, go too.
+    api.resetAccountCache();
+    _sharesAnswer = const [];
+    _sharedMachines = const [];
+    _sharedStates.clear();
+    _sharesFailing = false;
+    _forgetSharesChangeMinutes();
+    // And every window carrying one: its connection is this account's.
+    unawaited(_sharedAgents.closeAll());
     return ++_authRevision;
   }
 
@@ -583,6 +741,52 @@ class AppNotifier extends ChangeNotifier {
   CurrentUserProfile? currentUser;
   List<Machine> machines = [];
   final Map<String, MachineState> machineStates = {};
+
+  /// Other accounts' machines holding harnesses shared with this one, as `/api/harness-shares`
+  /// names them (#5592). Beside [machines], never in it: no computer list (Settings ▸ Computers,
+  /// Profile, New's chooser) and no disk store ([MachineCache]) holds another account's machine.
+  /// In memory only, and gone at sign-out. Their agents reach Find and Home ([listedMachines]).
+  List<Machine> get sharedMachines => _sharedMachines;
+  List<Machine> _sharedMachines = const [];
+
+  /// Each of [sharedMachines]' states, built from its grants ([_applySharedMachines]) and never
+  /// dialled ([_conn]). [stateOf] answers from here; [machineStates] never holds one.
+  final Map<String, MachineState> _sharedStates = {};
+
+  /// The last shares answer read for this sign-in, the account's own machines not yet taken out.
+  List<Machine> _sharesAnswer = const [];
+
+  /// The sign-in whose first shares read has ended, answered or failed.
+  int? _sharesSettledFor;
+
+  /// The sign-in whose own machine list has landed: a shared row is told apart from the account's
+  /// own machines only against it, so none of them is ever taken for another account's.
+  int? _ownListedFor;
+
+  /// The shares' last read failed: the next failure in a row goes unlogged.
+  bool _sharesFailing = false;
+
+  /// The account's machines, then the shared ones: what Find and Home list agents from.
+  List<Machine> get listedMachines =>
+      _sharedMachines.isEmpty ? machines : [...machines, ..._sharedMachines];
+
+  /// Whether [machineId] is another account's machine.
+  bool isSharedMachine(String machineId) =>
+      _sharedStates.containsKey(machineId);
+
+  /// The first shares read of this sign-in has ended, answered or failed: until then a shared tab
+  /// on the desk is empty because its machine is still on its way, not because its owner is away.
+  bool get sharesSettled => _sharesSettledFor == _authRevision;
+
+  /// Whether [pane]'s machine is still on its way, rather than gone or away: not known yet, while
+  /// this sign-in's first machine list or its first shares read has not ended. Another account's
+  /// machine is known only once both are in ([_applySharedMachines]), and nothing of it is kept on
+  /// disk, so after a cold start a shared tab is empty until then (#5592, Decision 3). Either read
+  /// failing ends the wait: the pane then reads as one that cannot be reached (Decision 6).
+  bool deskPaneComing(DeskPaneRef pane) =>
+      stateOf(pane.machineId) == null &&
+      (_machinesFetchedFor != _authRevision || !sharesSettled);
+
   final Set<String> expandedMachines = {};
   String? selectedMachineId;
 
@@ -597,7 +801,17 @@ class AppNotifier extends ChangeNotifier {
     read: () => api.desk(),
     write: (ops) => api.deskOps(ops),
     onChanged: notifyListeners,
+    // Read when it fires, not now: the shell that says so comes up later.
+    onRefused: () => onDeskWriteRefused?.call(),
+    // Every move of the pick is kept for the next launch, All included (which
+    // deletes the key) — sign-out's among them.
+    onPicked: (tabId) => lastOpenedAgent.rememberTab(tabId),
+    shows: (tabId) => profileDeskTabs.any((tab) => tab.id == tabId),
   );
+
+  /// Set by the phone shell: a tab change the desk refused for good was
+  /// dropped, and the tabs show the desk's state again.
+  VoidCallback? onDeskWriteRefused;
 
   // ── the zoo: the account's daemons and eggs ──────────────────────────────
   //
@@ -694,22 +908,21 @@ class AppNotifier extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// The tab this phone counts itself in, moved to the first one still shown when a profile hides it
-  /// — the desktop's `_ensureProfileFocus`, for the reason that matters most on a phone: a harness
-  /// made here joins that tab ([PhoneDesk.adopt]), and must not land in one the phone no longer
-  /// shows. Silent ([PhoneDesk.note]): the caller notifies.
+  /// The tab picked, moved to the first one still shown when a profile hides it — the desktop's
+  /// `_ensureProfileFocus`, for the reason that matters most on a phone: a harness made here joins
+  /// that tab ([PhoneDesk.adopt]), and must not land in one the phone no longer shows. Silent
+  /// ([PhoneDesk.note]): the caller notifies. Kept through [PhoneDesk.onPicked].
   void _keepActiveDeskTabShown() {
     final active = _desk.activeTabId;
     if (active == null) return;
-    // ⚠️ Nothing to judge before the desk has answered: the profile lands from disk long before the
-    // tabs do from the network, and an empty list would read as "the tab is hidden" and lose the
-    // tab the last run was in.
-    if (_desk.tabs.isEmpty) return;
+    // ⚠️ Only a tab the desk still has. Before the desk has answered there are none: the profile
+    // lands from disk long before the tabs do from the network, and an empty list would read as
+    // "the tab is hidden" and lose the tab the last run was in. And a tab closed elsewhere already
+    // reads as All ([activeDeskTabId]); reviving it as the first shown tab would pick one nobody did.
+    if (!_desk.tabs.any((tab) => tab.id == active)) return;
     final shown = profileDeskTabs;
     if (shown.any((tab) => tab.id == active)) return;
-    final first = shown.firstOrNull?.id;
-    _desk.note(first);
-    _rememberDeskTab(first);
+    _desk.note(shown.firstOrNull?.id);
   }
 
   /// The profile kept from the last run. Disk only, and off the launch's critical path: the screen
@@ -723,29 +936,150 @@ class AppNotifier extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// The tab the phone is in, or null for an agent no tab holds.
-  String? get activeDeskTabId => _desk.activeTabId;
+  /// The tab picked — Find's chip and Home's tab alike — or null for All.
+  ///
+  /// Once the desk has answered, a pick this phone does not show (closed on another computer, or
+  /// hidden by the profile) reads as All. Before that it stands: an empty desk is not yet an
+  /// answer, and the id the last run kept must survive the launch. Reading never writes — the kept
+  /// id is judged afresh by the next launch.
+  String? get activeDeskTabId {
+    final picked = _desk.activeTabId;
+    if (picked == null || !_desk.settled) return picked;
+    return profileDeskTabs.any((tab) => tab.id == picked) ? picked : null;
+  }
+
+  /// The shown tab holding [agent]: the pick when it holds it, else the first; null when none does.
+  /// Home's choice of group (`activeDeskGroup`), for code that has no groups — a harness made here
+  /// on All goes beside the one on screen, as the desktop places it.
+  String? deskTabHolding(AgentRef agent) {
+    final holding = profileDeskTabs.where(
+      (tab) => tab.panes.any(
+        (pane) =>
+            pane.machineId == agent.machineId && pane.agentId == agent.agentId,
+      ),
+    );
+    final picked = activeDeskTabId;
+    return (holding.where((tab) => tab.id == picked).firstOrNull ??
+            holding.firstOrNull)
+        ?.id;
+  }
 
   /// Whether the desk's first read has come back — see [PhoneDesk.settled].
   bool get deskSettled => _desk.settled;
 
-  /// A tab picked by hand, in the tabs panel — set as the agent chosen there
-  /// is opened, so the swipe walks that tab from then on.
-  void selectDeskTab(String? tabId) {
-    _desk.select(tabId);
-    _rememberDeskTab(tabId);
+  /// A tab picked by hand — Find's chip, or All — kept for the next launch.
+  void selectDeskTab(String? tabId) => _desk.select(tabId);
+
+  /// Home opened an agent and found it in tab [tabId] (null: no tab this phone shows holds it).
+  /// The pick follows it only out of a tab: on All, or inside the picked tab, nothing moves.
+  /// Silent ([PhoneDesk.note]): Home calls it from a build.
+  ///
+  /// False when there is nothing to judge by yet — the desk has not answered — so Home asks again
+  /// once it has. A pick the desk no longer shows reads as All, and so moves nothing either.
+  bool noteDeskTab(String? tabId) {
+    final picked = _desk.activeTabId;
+    if (picked == null) return true;
+    if (!_desk.settled || _desk.tabs.isEmpty) return false;
+    if (!profileDeskTabs.any((tab) => tab.id == picked)) return true;
+    if (picked != tabId) _desk.note(tabId);
+    return true;
   }
 
-  /// The tab the screen has worked out it is showing — see [PhoneDesk.note].
-  void noteDeskTab(String? tabId) {
-    _desk.note(tabId);
-    _rememberDeskTab(tabId);
+  /// The pick the last run kept, read back at launch — see [PhoneDesk.restore].
+  void restoreDeskTab(String tabId) => _desk.restore(tabId);
+
+  // ── clone tiles: a start from a repository on the desk (#5664) ─────────────
+
+  /// The most clone tiles this phone follows at once: 3 running and 16
+  /// waiting is the most one machine takes. A row past it shows its line
+  /// alone, and its Cancel still works, until one ends.
+  static const cloneFollowsMax = 19;
+
+  /// Each drawn clone tile's follow, by [DeskCloneRef.key], with how many
+  /// rows hold it. A row holds it while it is drawn, so a phone follows only
+  /// what is on screen.
+  final _cloneFollows = <String, (PhoneCloneFollow, int)>{};
+
+  /// The follow of [clone]'s start, for a row drawing it: waiting past
+  /// [cloneFollowsMax], null for a machine this phone does not dial. Every
+  /// hold is given back with [releaseClone].
+  PhoneCloneFollow? holdClone(DeskCloneRef clone) {
+    final held = _cloneFollows[clone.key];
+    if (held != null) {
+      _cloneFollows[clone.key] = (held.$1, held.$2 + 1);
+      return held.$1;
+    }
+    if (_disposed ||
+        isSharedMachine(clone.machineId) ||
+        (_pool == null && connectionForTest == null)) {
+      return null;
+    }
+    final follow = PhoneCloneFollow(
+      clone: clone,
+      request: (type, payload, timeout) =>
+          _conn(clone.machineId)
+              .request(type, payload: payload, timeout: timeout),
+      onCreated: (answer) => _cloneCreated(clone, answer),
+      onCancelled: () => _desk.dropClone(clone),
+    );
+    // A start that ended makes room, though its row is drawn still.
+    follow.addListener(_followWaitingClones);
+    _cloneFollows[clone.key] = (follow, 1);
+    _followWaitingClones();
+    return follow;
   }
 
-  /// Kept for the next launch to fall back on — see [LastOpenedAgent.rememberTab]. Only a real
-  /// tab: an agent opened from search, in none, leaves the last tab standing.
-  void _rememberDeskTab(String? tabId) {
-    if (tabId != null) lastOpenedAgent.rememberTab(tabId);
+  /// Follows the tiles that wait, in the order they were drawn, while fewer
+  /// than [cloneFollowsMax] are followed.
+  void _followWaitingClones() {
+    if (_disposed) return;
+    var following = _cloneFollows.values.where((f) => f.$1.following).length;
+    for (final (follow, _) in _cloneFollows.values) {
+      if (following >= cloneFollowsMax) return;
+      if (!follow.waiting) continue;
+      follow.start();
+      following++;
+    }
+  }
+
+  /// A row stops drawing [clone]: the last one ends its follow.
+  void releaseClone(DeskCloneRef clone) {
+    final held = _cloneFollows[clone.key];
+    if (held == null) return;
+    if (held.$2 > 1) {
+      _cloneFollows[clone.key] = (held.$1, held.$2 - 1);
+      return;
+    }
+    _cloneFollows.remove(clone.key);
+    held.$1.dispose();
+    _followWaitingClones();
+  }
+
+  /// A failed clone tile closed on the phone: it leaves the desk.
+  void closeClone(DeskCloneRef clone) => _desk.dropClone(clone);
+
+  /// [clone]'s agent is made: it joins its machine's list and takes the
+  /// tile's place on the desk.
+  void _cloneCreated(DeskCloneRef clone, Map<String, dynamic> answer) {
+    if (_disposed) return;
+    final machine = machineStates[clone.machineId];
+    Map<String, dynamic>? json;
+    Agent? agent;
+    try {
+      if (answer['agent'] case final Map raw) {
+        json = Map<String, dynamic>.from(raw);
+        agent = Agent.fromJson(json);
+      }
+    } catch (_) {}
+    // None this phone can place: the row says so, with Close, as the Desktop's
+    // tile does, never a row left on Cloning.
+    if (machine == null || agent == null) {
+      _cloneFollows[clone.key]?.$1.unusable();
+      return;
+    }
+    _upsertAgent(machine, agent, json: json);
+    unawaited(_desk.fillClone(clone, agent.id));
+    notifyListeners();
   }
 
   /// Whether the desk can be WRITTEN to — what the two `+`s on the tabs panel
@@ -754,13 +1088,18 @@ class AppNotifier extends ChangeNotifier {
   bool get deskWritable => _desk.enabled;
 
   /// An agent that already exists joins the tab the person picked — the `+` at
-  /// the foot of a tab's list. See [PhoneDesk.addToTab].
-  void addAgentToDeskTab(String tabId, AgentRef agent) =>
+  /// the foot of a tab's list. Returns why it was refused, for the screen to
+  /// say. See [PhoneDesk.addToTab].
+  String? addAgentToDeskTab(String tabId, AgentRef agent) =>
       _desk.addToTab(tabId, agent);
 
-  /// A tab renamed by hand, from a double tap on its name in the tabs panel.
+  /// A tab renamed by hand, from holding its chip in Find.
   /// See [PhoneDesk.renameTab].
   void renameDeskTab(String tabId, String name) => _desk.renameTab(tabId, name);
+
+  /// A tab closed by hand, from holding its chip in Find. Its harnesses keep
+  /// running. See [PhoneDesk.closeTab].
+  void closeDeskTab(String tabId) => _desk.closeTab(tabId);
 
   /// An agent that already exists opens a tab of its own — the `+` on the tab
   /// row. See [PhoneDesk.createTabFor].
@@ -815,7 +1154,7 @@ class AppNotifier extends ChangeNotifier {
     final target = swarms.where((s) => s.id == entry.swarmId).firstOrNull;
     return target == null
         ? swarms.length < maxSwarms
-        : target.panes.length < maxPanes ||
+        : target.panes.length < deskMaxPanes ||
               target.panes.any(
                 (p) =>
                     p.machineId == entry.machineId &&
@@ -835,7 +1174,7 @@ class AppNotifier extends ChangeNotifier {
         if (!present.contains((pane.machineId, pane.agentId)))
           (pane.machineId, pane.agentId),
     };
-    return target.panes.length + missing.length <= maxPanes;
+    return target.panes.length + missing.length <= deskMaxPanes;
   }
 
   void _rememberClosed(ClosedWork entry) {
@@ -1189,13 +1528,13 @@ class AppNotifier extends ChangeNotifier {
     String machineId,
     String agentId, {
     String? swarmId,
-    bool takeControl = false,
+    AttachIntent intent = AttachIntent.automatic,
   }) => assignAgentToPane(
     null,
     machineId,
     agentId,
     swarmId: swarmId,
-    takeControl: takeControl,
+    intent: intent,
   );
 
   /// Which tile the keyboard, the dial and the rail's highlight all mean.
@@ -1209,8 +1548,6 @@ class AppNotifier extends ChangeNotifier {
   set focusedPaneId(int? value) => activeSwarm.focusedPaneId = value;
 
   int _nextPaneId = 1;
-
-  static const maxPanes = 64;
 
   /// True from the moment a code is handed in — emailed or scanned — until the flow settles, one
   /// way or the other.
@@ -1251,6 +1588,7 @@ class AppNotifier extends ChangeNotifier {
     KeptScreenStore? keptScreenStore,
     GroupSync? groupSync,
     this.turnActivityTimeout = const Duration(seconds: 12),
+    this._sharedWindowDialForTest,
   }) : _paneLayout = paneLayoutStore,
        // On the machine cache's terms, below: a real app keeps screens (in memory), a test only
        // when it hands over a store of its own.
@@ -1293,6 +1631,9 @@ class AppNotifier extends ChangeNotifier {
     this.cliLogin = cliLogin ?? this.viewer.login;
     this.peerLinks = peerLinks ?? this.viewer.links;
     _groupSyncOverride = groupSync;
+    // A teammate's agent in a Harness Team account on this person's Mac is not their news.
+    agentNotices.inTeamAccount = (ref) =>
+        stateOf(ref.machineId)?.machine.sessionKind == 'team';
     _autonomousEnv = this.config.autonomousEnv;
     api = _newApiClient();
     this.productMeasurement =
@@ -1312,6 +1653,15 @@ class AppNotifier extends ChangeNotifier {
       launchMeasurement = LaunchMeasurement(this.productMeasurement);
       // The install's first launch, once: the step between a store's download and a sign-in.
       unawaited(this.productMeasurement.noteFirstOpen());
+    }
+    // From the state the app is in now: a launch into the background starts in a pocket. A launch
+    // in front, or not yet there (`inactive`), is only noted: it is not a change.
+    final lifecycle = _productLifecycle.attach();
+    if (lifecycle == AppLifecycleState.paused ||
+        lifecycle == AppLifecycleState.hidden) {
+      _productLifecycleChanged(lifecycle!);
+    } else {
+      _productLifecycleState = lifecycle;
     }
     addListener(_syncProductMeasurement);
     unawaited(_measurementContext());
@@ -1405,6 +1755,72 @@ class AppNotifier extends ChangeNotifier {
     }
   }
 
+  /// Product usage's own watch on the app's lifecycle, the whole run ([_productLifecycleChanged]).
+  late final _productLifecycle = _LifecycleWatch(_productLifecycleChanged);
+
+  /// Where the app was when product usage last heard; null until it first hears. A cold launch may
+  /// report `inactive` before its first `resumed`, which is not leaving the front.
+  AppLifecycleState? _productLifecycleState;
+
+  /// The app's lifecycle as product usage takes it, signed in or out: signed out, no screen passes
+  /// it on, and `PhoneShell`, which calls [handleAppPaused] and its pair, is up only signed in.
+  ///
+  /// - **`inactive` from the front**, the app switcher or a system sheet: the queued counts go
+  ///   ([_sendMeasurementBeforeBackground]). The switcher is where an app is closed, and closing it
+  ///   there need not pass through `paused` first. Not on the way back from a pocket, which Flutter
+  ///   reports as `hidden`, `inactive`, `resumed`: the return keeps the batch's time. Nor at a
+  ///   launch, with no `resumed` before it.
+  /// - **`paused`**, a pocket: what the phone was still waiting on ends, before the counts are sent
+  ///   ([_endOpenMeasurementsForBackground]): an app the OS suspends in its first seconds away
+  ///   never hears the socket's answer, and the dial or launch would stay without an outcome. From
+  ///   there product usage arms no batch until the return ([ProductMeasurement.pause]).
+  /// - **`resumed`**: a batch that came due in the pocket goes now ([ProductMeasurement.resume]).
+  void _productLifecycleChanged(AppLifecycleState state) {
+    final was = _productLifecycleState;
+    _productLifecycleState = state;
+    if (state == was || _disposed) return;
+    switch (state) {
+      case AppLifecycleState.inactive:
+        if (was == AppLifecycleState.resumed) {
+          _sendMeasurementBeforeBackground();
+        }
+      case AppLifecycleState.paused:
+        _endOpenMeasurementsForBackground();
+        _sendMeasurementBeforeBackground();
+        productMeasurement.pause();
+      case AppLifecycleState.resumed:
+        productMeasurement.resume();
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        break;
+    }
+  }
+
+  /// The app went to the background with dials or a launch still open. Every dial ends `cancelled` —
+  /// `remote_connect`'s ([_cancelMeasurementConnections]) and `connect_user`/`connect_auto`'s
+  /// ([ProductConnections.cancelOpen]) — and the launch, if no computer has answered, `unknown`
+  /// ([LaunchMeasurement.foreground]), as it does when the app is hidden. Only the background ends them: a
+  /// system sheet or the app switcher (`inactive`) is not leaving, and a dial after the app is back is a
+  /// new count.
+  void _endOpenMeasurementsForBackground() {
+    _cancelMeasurementConnections();
+    productConnections.cancelOpen();
+    launchMeasurement?.foreground(false);
+  }
+
+  /// Ends every dial still going as `cancelled`: the person left the screen before it had an answer,
+  /// which is neither a success nor a failure of the socket. Each count is dropped from
+  /// [_measurementConnections] as it ends, so the socket's own answer later finds none to end again
+  /// (no second outcome), and a dial after the app is back starts a fresh count.
+  void _cancelMeasurementConnections() {
+    if (_measurementConnections.isEmpty) return;
+    final open = _measurementConnections.values.toList();
+    _measurementConnections.clear();
+    for (final finish in open) {
+      finish(ProductOutcome.cancelled);
+    }
+  }
+
   /// Straight to the backend, signed with this app's own session.
   ApiClient _newApiClient() =>
       ApiClient(config: config, session: session, auth: viewer.auth);
@@ -1444,19 +1860,22 @@ class AppNotifier extends ChangeNotifier {
 
   String get autonomousEnv => _autonomousEnv;
 
+  /// How often an offline machine an agent waits on is asked after, in [machineReadsFastFor]'s
+  /// window; a minute after it.
   static const offlineRetryInterval = Duration(seconds: 5);
 
-  /// How often a connected machine's agent list is read again, under the pushes — see
-  /// [_syncAgentsIfChanged].
+  /// How often a connected machine's agent list is read again: the safety net under the pushes,
+  /// for one they missed — see [_syncAgentsIfChanged]. A relay session gone stale is the silence
+  /// watch's to find ([_checkSilence]), not this.
   ///
-  /// ⚠️ **Two minutes, not one.** The pushes keep the list live; this catches only what they miss,
-  /// and a relay session gone stale ([agentSyncStaleTicks] of these timing out in a row). And it is
-  /// not cheap where it lands: the machine reads every agent's git state and history to answer —
-  /// one to two seconds for 150 of them — and every keystroke sent to it meanwhile waits behind
-  /// that answer. Once a minute, on each machine, was a stall in somebody's typing every minute.
-  static const agentSyncInterval = Duration(seconds: 120);
+  /// ⚠️ **Five minutes, a net only.** The pushes keep the list live. And it is not cheap where it
+  /// lands: the machine reads every agent's git state and history to answer — one to two seconds
+  /// for 150 of them — and every keystroke sent to it meanwhile waits behind that answer. Once a
+  /// minute, on each machine, was a stall in somebody's typing every minute.
+  static const agentSyncInterval = Duration(minutes: 5);
 
-  MachineState? stateOf(String machineId) => machineStates[machineId];
+  MachineState? stateOf(String machineId) =>
+      machineStates[machineId] ?? _sharedStates[machineId];
 
   // ── the grid ────────────────────────────────────────────────────────────────────────────────────
 
@@ -1522,7 +1941,7 @@ class AppNotifier extends ChangeNotifier {
   /// instead; those are the transport-wide events, and they are marked.
   TerminalSession? get activeTerminal => focusedPane?.session;
 
-  bool get canAddPane => panes.length < maxPanes;
+  bool get canAddPane => panes.length < deskMaxPanes;
 
   Iterable<TerminalPane> panesFor(String machineId) =>
       allPanes.where((pane) => pane.machineId == machineId);
@@ -1766,6 +2185,7 @@ class AppNotifier extends ChangeNotifier {
     // Which computer's tabs to show (Settings ▸ Profile). Queued behind the record above on
     // purpose, and not awaited: nothing picks a tab before the desk's network read lands.
     unawaited(_loadMachineProfile());
+    unawaited(_loadHarnessOsComputers());
     // No screen from the last run: the agent that record names is drawn as the skeleton until its
     // keyframe lands — see [KeptScreenStore]. What an earlier build kept of it on disk goes. Only in
     // the app, on the store's terms: a test never reaches the real cache directory.
@@ -1834,8 +2254,9 @@ class AppNotifier extends ChangeNotifier {
     // file, and the log has to know the sign-in is fresh before anything waits.
     _registerDeviceLog(revision);
     // With no machine connected nothing is pushed to this phone: the machine list is read again now
-    // and then until one is ([_rereadMachinesWhileDeaf]).
+    // and then until one is ([_rereadMachinesWhileDeaf]), at its fast beat to begin with.
     _startDeafPoll();
+    _quickenMachineReads();
     // Signed in. Display-name/avatar metadata is independent of machine
     // discovery and must not delay work.
     unawaited(_loadProfile());
@@ -1873,13 +2294,38 @@ class AppNotifier extends ChangeNotifier {
     return load;
   }
 
+  /// Saves the signed-in person's own account name (Profile, task #2655) and shows it at once; answers why it was
+  /// refused, in one short line, or null once saved. As the desktop's (`setAccountName`, #2917).
+  Future<String?> setAccountName(String name) async {
+    final revision = _authRevision;
+    try {
+      final me = await api.updateMe(name: name);
+      if (me == null || !_authWorkCurrent(revision)) return null;
+      final profile = CurrentUserProfile.fromMe(me);
+      // Another account's answer is not this one's name: the next profile read settles it.
+      if (currentUser?.id != null && profile.id != currentUser?.id) return null;
+      currentUser = profile;
+      notifyListeners();
+      return null;
+    } on ApiException catch (error) {
+      // A backend from before the route.
+      if (error.status == 404) return 'Update Harness to change your name.';
+      return error.message;
+    } catch (_) {
+      return 'Your name was not saved. Try again.';
+    }
+  }
+
   Future<void> _readProfile(int revision) async {
     try {
       final me = await api.me();
       if (!_authWorkCurrent(revision) || status != AppStatus.authenticated) {
         return;
       }
-      if (me != null) {
+      if (me == null) {
+        _profileNotRead(revision, null);
+      } else {
+        _profileFailures = 0;
         currentUser = CurrentUserProfile.fromMe(me);
         // Made by a sign-in in this run, or coming back to it.
         onboardingMeasurement.accountCreated(currentUser?.createdAt);
@@ -1890,10 +2336,30 @@ class AppNotifier extends ChangeNotifier {
         notifyListeners();
       }
     } catch (error) {
-      if (_authWorkCurrent(revision)) {
-        debugPrint('bootstrap: profile unavailable: $error');
-      }
+      if (_authWorkCurrent(revision)) _profileNotRead(revision, error);
     }
+  }
+
+  Timer? _profileAgain;
+
+  /// Reads of the profile that failed in a row: the first goes in the log.
+  int _profileFailures = 0;
+
+  /// A read that brought no account: asked for again, less often each time,
+  /// from 5 seconds up to a minute. Nothing else asks while the machines are well.
+  void _profileNotRead(int revision, Object? error) {
+    if (_profileFailures == 0) {
+      appLog.warn('auth', 'Account not read', error: error);
+    }
+    final wait = min(60, 5 << min(_profileFailures, 4));
+    _profileFailures++;
+    _profileAgain?.cancel();
+    _profileAgain = Timer(Duration(seconds: wait), () {
+      if (_disposed || !_authWorkCurrent(revision) || currentUser != null) {
+        return;
+      }
+      unawaited(_loadProfile());
+    });
   }
 
   /// The session went away while the app was already running — send the user to the signed-out screen with a
@@ -1944,7 +2410,13 @@ class AppNotifier extends ChangeNotifier {
     machineStates.clear();
     unawaited(_machineCache?.clear());
     sessionPreviews.clear();
+    chatConversations.clear();
+    sentMessages.clear();
+    _modelChoices.clear();
+    _commands.clear();
     agentNotices.reset();
+    _accounts?.reset();
+    _automaticSwitch?.reset();
     // The Settings row's usage figure was this account's — see [lastUsageSummary].
     lastUsageSummary.value = null;
     expandedMachines.clear();
@@ -2238,6 +2710,8 @@ class AppNotifier extends ChangeNotifier {
     // sign-in code: held for the sign-in it asked for, not the one after this.
     pendingPairing = null;
     pendingComputerSignIn = null;
+    // A take's kept audio is this person's voice: it goes with the session (#5723, design §1).
+    VoiceInputController.forgetKeptTakes();
     // The Settings row's usage figure was this account's — see [lastUsageSummary]. Here, before the
     // awaits below: a sign-in started meanwhile ends this early, and must not inherit the figure.
     lastUsageSummary.value = null;
@@ -2279,7 +2753,13 @@ class AppNotifier extends ChangeNotifier {
     // The kept screens are this account's terminals — they go with it, as the cache does.
     _keptScreenStore?.clear();
     sessionPreviews.clear();
+    chatConversations.clear();
+    sentMessages.clear();
+    _modelChoices.clear();
+    _commands.clear();
     agentNotices.reset();
+    _accounts?.reset();
+    _automaticSwitch?.reset();
     // The account's device notices go with it: the next sign-in may be another account's, and what
     // is still pending comes back from its own log once it registers.
     _clearDeviceNotices();
@@ -2313,6 +2793,8 @@ class AppNotifier extends ChangeNotifier {
     _forgetAllTrustSettles();
     _stopDeafPoll();
     _groupSyncedAt.clear();
+    _keyWatch?.cancel();
+    _keyWatch = null;
   }
 
   void _onLocalFailure(String machineId, int code, String reason) {
@@ -2352,6 +2834,7 @@ class AppNotifier extends ChangeNotifier {
     machine.needsLink = true;
     machine.agentLoadStatus = AgentLoadStatus.needsLink;
     launchMeasurement?.waiting(LaunchWait.locked);
+    unawaited(_awaitMachineKey(machine));
     // …unless the log already vouches for it and this phone's key is new to it: then the machine
     // has only not read that key yet — see [_redialOnceVouched].
     unawaited(_redialOnceVouched(machine.machine.machineId));
@@ -2491,6 +2974,57 @@ class AppNotifier extends ChangeNotifier {
     }
   }
 
+  /// Re-reads the log while a machine waits for its key to land ([MachineState.awaitingKey]), in
+  /// case its `device_keys_changed` reaches nobody, and turns the machine to its password form once
+  /// the wait is over. Null while no machine waits.
+  Timer? _keyWatch;
+
+  @visibleForTesting
+  Duration keyWatchEvery = const Duration(seconds: 10);
+
+  /// A machine just refused for want of trust ([_markNeedsLink]) whose key the log does not hold:
+  /// most likely one that signed in a moment ago and has not put its key in yet (its daemon could
+  /// not reach the backend: Intern 3 on a slow Wi-Fi, 2026-11-03). It reads as connecting, and the
+  /// log is read again until the key lands ([_redialNewlyTrusted] dials it then) or
+  /// [MachineState.keyAwaitLimit] runs out. A machine whose key the log holds refused this phone
+  /// for another reason: its password form, as before.
+  Future<void> _awaitMachineKey(MachineState machine) async {
+    final machineId = machine.machine.machineId;
+    if (_deviceLog == null || await _holdsMachineKey(machineId)) return;
+    if (_disposed || !machine.needsLink) return;
+    // Kept across refusals: the wait is from the first, not reset by every redial.
+    machine.keyAwaitedSince ??= DateTime.now();
+    _armKeyWatch();
+    notifyListeners();
+  }
+
+  /// Starts [_keyWatch] unless it runs already — or the app is in a pocket, where nobody is looking
+  /// ([handleAppPaused]): [handleAppResumed] starts it then ([_resumeBackgroundPolls]).
+  void _armKeyWatch() {
+    if (_pausedAt != null) return;
+    _keyWatch ??= Timer.periodic(keyWatchEvery, (_) => _watchAwaitedKeys());
+  }
+
+  void _watchAwaitedKeys() {
+    var waiting = false;
+    for (final state in machineStates.values) {
+      if (state.keyAwaitedSince == null) continue;
+      if (!state.needsLink) {
+        state.keyAwaitedSince = null;
+        continue;
+      }
+      if (state.awaitingKey) waiting = true;
+    }
+    if (waiting) {
+      unawaited(_deviceLog?.refresh());
+    } else {
+      _keyWatch?.cancel();
+      _keyWatch = null;
+    }
+    // Every tick: the one past the limit is what turns a machine from connecting to locked.
+    if (!_disposed) notifyListeners();
+  }
+
   /// Dial [machineId] again from scratch: a refused connection is closed for good, so it is closed
   /// and replaced.
   void _redial(String machineId) {
@@ -2512,6 +3046,19 @@ class AppNotifier extends ChangeNotifier {
             test: (error) => error.signedOut,
           );
 
+  /// Where the phone's voice takes stream (#5723): this account's backend, signed as its sockets
+  /// are. The route is read at each take, so a changed server is the one the next take goes to.
+  VoiceStreamDial get voiceStream => _voiceStream;
+  late final VoiceStreamDial _voiceStream = (
+    url: (lang) => voiceStreamUrl(
+      wsBaseUrl: config.wsBaseUrl,
+      autonomousEnv: _autonomousEnv,
+      lang: lang,
+    ),
+    token: _socketToken,
+    connect: ioVoiceSocket,
+  );
+
   /// [_socketToken], for a test: the pool that asks for it dials for real.
   @visibleForTesting
   Future<String> socketTokenForTest({
@@ -2525,6 +3072,9 @@ class AppNotifier extends ChangeNotifier {
       wsBaseUrl: config.wsBaseUrl,
       autonomousEnv: _autonomousEnv,
       accessTokenProvider: _socketToken,
+      // Which release, and whether a debug or simulator build, goes in the socket's query. A test dials
+      // as itself, with a fake channel, and says neither.
+      clientBuild: kIsWeb || kUnderTest ? null : runningClientBuild,
       relayCodecs: viewer.relayCodecs,
       transportPlugins: viewer.transportPlugins,
       onAuthFailure: _signedOutAtRuntime,
@@ -2573,6 +3123,7 @@ class AppNotifier extends ChangeNotifier {
       launchMeasurement?.ready();
       _refreshDeviceLogAfterReconnect();
       machine.needsLink = false;
+      machine.keyAwaitedSince = null;
       // Let in: a later refusal is a new story ([_redialOnceVouched], [_settleTrust]).
       _vouchedRedials.remove(machineId);
       _forgetTrustSettle(machineId);
@@ -2585,8 +3136,27 @@ class AppNotifier extends ChangeNotifier {
       // not only the local one — a successful select IS the machine being reachable again, and
       // this is what lets a pending agent (captured below on disconnect) reattach automatically
       // instead of leaving the user stuck on the empty "select a machine" placeholder.
-      unawaited(_applyNodeStatus(machine, true));
+      unawaited(_applyNodeStatus(machine, true, isNewLine: true));
       unawaited(_loadMachineData(machine, force: true));
+      // `desk_changed` reaches the phone only over a machine's relay socket, so
+      // one sent while no socket was up may have reached nobody. Another machine
+      // connected already carried it. In a pocket the return reads it
+      // ([handleAppResumed]). A half-open socket still says connected after a
+      // dead network: only one the relay was heard on within the silence
+      // watch's window ([silenceBeforeProbe]) counts as carrying pushes.
+      final now = syncClock();
+      final pushesUp = machineStates.values.any((other) {
+        if (other == machine ||
+            other.connectionStatus != ConnectionStatus.connected) {
+          return false;
+        }
+        final heard = _heldConnection(other.machine.machineId)
+            ?.lastHeardOverRelayAt;
+        return heard != null &&
+            !heard.isAfter(now) &&
+            now.difference(heard) < silenceBeforeProbe;
+      });
+      if (_pausedAt == null && !pushesUp) unawaited(_desk.refresh());
       _startAgentSyncTimer(machineId);
       // A session came up: the moment to compare trust groups with this machine.
       unawaited(_syncGroup(machineId));
@@ -2670,6 +3240,8 @@ class AppNotifier extends ChangeNotifier {
   Future<void> refreshMachines() async {
     final revision = _authRevision;
     if (!_authWorkCurrent(revision)) return;
+    // Beside the account's own list, never ahead of it: a slow shares read holds nothing back.
+    unawaited(_readShares(revision));
     if (machines.isEmpty &&
         !machinesLoading &&
         _machinesFetchedFor != revision) {
@@ -2738,6 +3310,9 @@ class AppNotifier extends ChangeNotifier {
     machines = list
         .where((machine) => machine.authMode == MachineAuthMode.remote)
         .toList();
+    // Before anything below dials: a shared row naming one of these gives way to it.
+    _ownListedFor = revision;
+    _applySharedMachines();
     // A wait for a computer that an earlier launch left open, with the computer now here.
     if (machines.isNotEmpty) unawaited(onboardingMeasurement.computersSeen());
     // What this launch's wait for a computer is up against, as the list says.
@@ -2773,7 +3348,12 @@ class AppNotifier extends ChangeNotifier {
         unawaited(_pool?.closeMachine(entry.key));
       }
     }
-    machineStates.removeWhere((id, _) => !visible.contains(id));
+    machineStates.removeWhere((id, _) {
+      if (visible.contains(id)) return false;
+      _accounts?.machineGone(id);
+      sentMessages.machineGone(id);
+      return true;
+    });
     for (final machine in machines) {
       final isNew = !machineStates.containsKey(machine.machineId);
       final state = machineStates.update(
@@ -2799,6 +3379,85 @@ class AppNotifier extends ChangeNotifier {
     final cache = _machineCache;
     if (cache != null) _writeMachineCache(cache);
     notifyListeners();
+  }
+
+  /// The machines other accounts share harnesses on, read for the sign-in [revision] and applied
+  /// only while it lasts. [ApiClient.harnessShares] joins a read under way, reads the backend at
+  /// most every 15 minutes unless a push says they changed, and stands on its last answer through
+  /// a failure.
+  Future<void> _readShares(int revision) async {
+    try {
+      final answer = await api.harnessShares();
+      if (!_authWorkCurrent(revision)) return;
+      _sharesFailing = false;
+      // The client's own answer again: nothing changed since it was applied.
+      if (identical(answer, _sharesAnswer) && sharesSettled) return;
+      _sharesAnswer = answer;
+      // Before the account's own list, nothing tells its machines from another's: the list applies
+      // this when it lands.
+      if (_ownListedFor == revision) _applySharedMachines();
+    } catch (error) {
+      if (!_authWorkCurrent(revision)) return;
+      if (!_sharesFailing) {
+        appLog.warn('shares', 'Shares not read', error: error);
+      }
+      _sharesFailing = true;
+      if (sharesSettled) return;
+    }
+    _sharesSettledFor = revision;
+    notifyListeners();
+  }
+
+  /// [_sharesAnswer] as the phone keeps it: rows naming one of the account's own machines left
+  /// out, and each other machine's agents built from its grants, as the desktop builds them
+  /// (`desktop/lib/state/app_state.dart`, the shared branch of its machine list). Silent: the
+  /// caller notifies.
+  void _applySharedMachines() {
+    final own = {for (final machine in machines) machine.machineId};
+    final shared = [
+      for (final machine in _sharesAnswer)
+        if (!own.contains(machine.machineId)) machine,
+    ];
+    final ids = {for (final machine in shared) machine.machineId};
+    _sharedStates.removeWhere((id, _) => !ids.contains(id));
+    for (final machine in shared) {
+      final kept = _sharedStates[machine.machineId];
+      if (kept != null && identical(kept.machine, machine)) continue;
+      (kept ?? (_sharedStates[machine.machineId] = MachineState(machine)))
+        ..machine = machine
+        ..agents = [
+          for (final grant in machine.shares)
+            Agent(
+              id: grant.agentId,
+              name: grant.name,
+              engine: grant.engine,
+              terminalAvailable: true,
+            ),
+        ]
+        ..agentLoadStatus = AgentLoadStatus.loaded
+        ..needsLink = false
+        // The owner's computer up or not, as the backend's presence says: no socket says more.
+        ..nodeOnline = machine.status == 'running'
+        ..terminalCapabilityAvailable = true
+        ..terminalNoTakeoverAvailable = true
+        // The carrying computer's relay takes a paste and an upload from a write guest as the
+        // owner's own remote panes send them (#5035): the Desktop's guest pane offers all three.
+        ..terminalPasteRawAvailable = true
+        ..terminalImagePasteAvailable = true
+        ..terminalPasteFileAvailable = true;
+    }
+    final before = _sharedMachines;
+    _sharedMachines = List.unmodifiable(shared);
+    _syncSharedPanes();
+    // What was typed to an agent no longer shared goes, with a pane on it or none. Not as its window ends: that of an
+    // agent its owner stopped does too, and Retry opens it again.
+    for (final Machine(:machineId, :shares) in before) {
+      for (final SharedHarness(:agentId) in shares) {
+        if (_sharedGrant(machineId, agentId) == null) {
+          sentMessages.agentGone(machineId, agentId);
+        }
+      }
+    }
   }
 
   /// [cache] written out with this run's machines, and the launch record for the machine the next
@@ -2836,14 +3495,35 @@ class AppNotifier extends ChangeNotifier {
       return;
     }
     if (_offlineRetryTimers.containsKey(machineId)) return;
-    _offlineRetryTimers[machineId] = Timer.periodic(
-      offlineRetryInterval,
-      (_) => unawaited(_pollOfflineMachine(machineId)),
-    );
+    // In a pocket, nothing polls: [handleAppResumed] starts it again ([_resumeBackgroundPolls]).
+    if (_pausedAt != null) return;
+    _armOfflineRetry(machineId, _machineReadEvery(offlineRetryInterval));
   }
+
+  /// One poll of [machineId] [every] from now, then again at the beat [_machineReadEvery] gives at
+  /// the time: a timer set again after every read, as the deaf poll's is, because the beat slows
+  /// once the fast window ends.
+  void _armOfflineRetry(String machineId, Duration every) {
+    _offlineRetryTimers.remove(machineId)?.cancel();
+    late final Timer timer;
+    timer = Timer(every, () {
+      if (_disposed || !identical(_offlineRetryTimers[machineId], timer)) {
+        return;
+      }
+      _armOfflineRetry(machineId, _machineReadEvery(offlineRetryInterval));
+      unawaited(_pollOfflineMachine(machineId));
+    });
+    _offlineRetryTimers[machineId] = timer;
+    _offlineRetryEvery[machineId] = every;
+  }
+
+  /// The beat each offline poll was last set to, so [_retuneMachineReads] moves only one whose beat
+  /// no longer fits.
+  final Map<String, Duration> _offlineRetryEvery = {};
 
   void _stopOfflineRetry(String machineId) {
     _offlineRetryTimers.remove(machineId)?.cancel();
+    _offlineRetryEvery.remove(machineId);
   }
 
   void _stopAllOfflineRetries() {
@@ -2851,14 +3531,24 @@ class AppNotifier extends ChangeNotifier {
       timer.cancel();
     }
     _offlineRetryTimers.clear();
+    _offlineRetryEvery.clear();
     _offlinePollsInFlight.clear();
   }
 
   void _startAgentSyncTimer(String machineId) {
     if (_agentSyncTimers.containsKey(machineId)) return;
+    // A machine that connects while the app is in a pocket has its first list read all the same
+    // ([_onConnectionStatus]); its safety net waits for the app to come back ([_resumeBackgroundPolls]).
+    if (_pausedAt != null) return;
     _agentSyncTimers[machineId] = Timer.periodic(
       agentSyncInterval,
-      (_) => _agentSyncTick(machineId, DateTime.now()),
+      (_) => _agentSyncTick(machineId, syncClock()),
+    );
+    // The silence watch keeps the list timer's lifetime: connected, and in front.
+    _silenceChecks.remove(machineId)?.cancel();
+    _silenceChecks[machineId] = Timer.periodic(
+      silenceCheckInterval,
+      (_) => _checkSilence(machineId),
     );
   }
 
@@ -2900,8 +3590,7 @@ class AppNotifier extends ChangeNotifier {
   /// well, and a tick landing a minute later asked the machine for the same answer again — a second
   /// or two of its queue, keystrokes included, for nothing. A list read over this socket within the
   /// interval did the tick's job, liveness included (it was answered), so the tick waits until that
-  /// list comes due and looks again. The gap between two answered lists stays one interval, which
-  /// is what [agentSyncStaleTicks] counts on.
+  /// list comes due and looks again. The gap between two answered lists stays one interval.
   void _agentSyncTick(String machineId, DateTime dueSince) {
     final machine = machineStates[machineId];
     if (machine == null) {
@@ -2909,7 +3598,7 @@ class AppNotifier extends ChangeNotifier {
       return;
     }
     if (_agentSyncHolds.containsKey(machineId)) return;
-    final now = DateTime.now();
+    final now = syncClock();
     final listedAt = machine.agentsListedAt;
     final sinceListed = listedAt == null ? null : now.difference(listedAt);
     // A clock set back puts the list in the future: no telling when it was read, so the tick runs.
@@ -2925,7 +3614,7 @@ class AppNotifier extends ChangeNotifier {
       _agentSyncHolds[machineId] = Timer(agentSyncInterval - sinceListed, () {
         _agentSyncHolds.remove(machineId);
         if (_disposed || !_agentSyncTimers.containsKey(machineId)) return;
-        _agentSyncTick(machineId, DateTime.now());
+        _agentSyncTick(machineId, syncClock());
       });
       return;
     }
@@ -2944,7 +3633,8 @@ class AppNotifier extends ChangeNotifier {
   void _stopAgentSyncTimer(String machineId) {
     _agentSyncTimers.remove(machineId)?.cancel();
     _agentSyncHolds.remove(machineId)?.cancel();
-    _agentSyncTimeouts.remove(machineId);
+    _silenceChecks.remove(machineId)?.cancel();
+    _staleProbeTimeouts.remove(machineId);
   }
 
   void _stopAllAgentSyncTimers() {
@@ -2956,22 +3646,156 @@ class AppNotifier extends ChangeNotifier {
       hold.cancel();
     }
     _agentSyncHolds.clear();
-    _agentSyncTimeouts.clear();
+    for (final check in _silenceChecks.values) {
+      check.cancel();
+    }
+    _silenceChecks.clear();
+    _staleProbeTimeouts.clear();
   }
 
-  /// How many [agentSyncInterval] ticks in a row may time out before the machine
-  /// is treated as gone and redialled ([_recoverStaleSession]).
-  ///
-  /// Two, not one: a single missed tick is a busy machine or a slow relay, and a
-  /// forced redial costs every terminal on it a resync. Two in a row is minutes
-  /// of a machine not answering a request it always answers, which nothing
-  /// healthy does.
-  @visibleForTesting
-  static const agentSyncStaleTicks = 2;
+  // ── the silence watch ───────────────────────────────────────────────────────────────────────────
 
-  /// Consecutive timed-out [_syncAgentsIfChanged] ticks, per machine. Cleared by
-  /// any answer, by any other failure, and by the timer stopping.
-  final Map<String, int> _agentSyncTimeouts = {};
+  /// How often the silence watch looks at a connected machine ([_checkSilence]). A look reads a
+  /// time and sends nothing; only [silenceBeforeProbe] of relay silence earns a probe.
+  static const silenceCheckInterval = Duration(minutes: 1);
+
+  /// How long the relay may carry nothing from a machine before the watch asks it something.
+  ///
+  /// ⚠️ **Two minutes on a one-minute look, and the second probe at once after a timeout.** A
+  /// session gone stale just after its last frame is found silent by 3 minutes at the latest, and
+  /// its two probes have timed out by 3 min 20 s: inside the 4 minutes the agent list's old
+  /// 2-minute tick took. A quiet machine that answers starts its silence over with each answer, so
+  /// it is probed once every 2 to 3 minutes, at most 30 times an hour; one that pushes, never.
+  static const silenceBeforeProbe = Duration(minutes: 2);
+
+  /// How long a probe waits for its answer.
+  static const staleProbeTimeout = Duration(seconds: 10);
+
+  /// How many probes in a row may time out before the machine is treated as gone and redialled
+  /// ([_recoverStaleSession]).
+  ///
+  /// Two, not one: a single timeout is a busy machine or a slow relay, and a forced redial costs
+  /// every terminal on it a resync. Two in a row is a machine not answering the cheapest request
+  /// it has, which nothing healthy does.
+  @visibleForTesting
+  static const staleProbesBeforeRedial = 2;
+
+  /// The clock the agent list's tick, the silence watch and [sentMessages] read: a field only so a
+  /// test under a fake clock moves it.
+  @visibleForTesting
+  DateTime Function() syncClock = DateTime.now;
+
+  /// Per machine, the silence watch's look ([_checkSilence]), on its agent-list timer's lifetime.
+  final Map<String, Timer> _silenceChecks = {};
+
+  /// Per machine, a probe still waiting on its answer: one at a time.
+  final Set<String> _staleProbing = {};
+
+  /// Consecutive probe timeouts, per machine. Cleared by an answer, a frame heard after the probe
+  /// went, a look that finds the relay heard, any other failure, a redial and the watch stopping;
+  /// kept through a pocket.
+  final Map<String, int> _staleProbeTimeouts = {};
+
+  /// One look at [machineId]'s silence, as its timer makes it.
+  @visibleForTesting
+  void checkSilenceForTest(String machineId) => _checkSilence(machineId);
+
+  /// Probes [machineId] when the relay has carried nothing from it for [silenceBeforeProbe].
+  ///
+  /// ⚠️ **What this watches for.** A stale relay session (see [_recoverStaleSession]) leaves the
+  /// transport "connected", the machine `nodeOnline`, its list `loaded`, so no screen is wrong and
+  /// no push arrives to correct it. Unwatched, that state was permanent: measured at 16 minutes
+  /// and still going, a phone showing a machine's agent list from before its Harness restarted,
+  /// every agent made since invisible, and a desk tab whose harnesses had all vanished.
+  ///
+  /// ⚠️ **Relay frames only** ([WsConn.lastHeardOverRelayAt]). The relay session is what goes
+  /// stale, and a terminal streaming over the P2P link says nothing about it.
+  ///
+  /// ⚠️ **A heard time after now is silence.** A clock set back puts the last frame in the future;
+  /// read as recent, it would stall stale detection for as long as the clock went back.
+  void _checkSilence(String machineId) {
+    final machine = machineStates[machineId];
+    if (machine == null) {
+      _stopAgentSyncTimer(machineId);
+      return;
+    }
+    if (machine.connectionStatus != ConnectionStatus.connected) return;
+    final connection = _heldConnection(machineId);
+    if (connection == null || !connection.isReady) return;
+    final heard = connection.lastHeardOverRelayAt;
+    final now = syncClock();
+    if (heard != null &&
+        !heard.isAfter(now) &&
+        now.difference(heard) < silenceBeforeProbe) {
+      // Heard: a timeout counted before (one in a pocket, say) is not the first of the next two.
+      _staleProbeTimeouts.remove(machineId);
+      return;
+    }
+    unawaited(_probeStaleSession(machine, connection));
+  }
+
+  /// One probe of a quiet relay: `terminal_capabilities`, which the daemon answers from flags it
+  /// holds, reading no agent, history or repository, and which a view-only or shared-machine guest
+  /// may send too.
+  ///
+  /// ⚠️ **With `protocolVersion`, and its answer dropped.** A write guest's path answers nothing
+  /// without the version (`cli/src/sharing/guestStreams.ts`), so a healthy session would time out
+  /// and be redialled. The answer is never applied: the terminal's capabilities are the
+  /// negotiation's ([_readTerminalCapabilities]); a probe asks only whether anyone answers.
+  ///
+  /// A timeout sends the second probe at once, not at the next look, and its timeout redials. A
+  /// timeout that lands in a pocket counts and sends nothing: the first look after the return goes
+  /// on from it.
+  Future<void> _probeStaleSession(
+    MachineState machine,
+    WsConn connection,
+  ) async {
+    final machineId = machine.machine.machineId;
+    if (!_staleProbing.add(machineId)) return;
+    final revision = _authRevision;
+    final sent = syncClock();
+    var timedOut = false;
+    try {
+      await connection.request(
+        'terminal_capabilities',
+        payload: {'protocolVersion': TerminalSession.protocolVersion},
+        timeout: staleProbeTimeout,
+      );
+    } on WsRequestTimeout {
+      timedOut = true;
+    } catch (_) {
+      // A refusal, or a socket that dropped and is redialling already: not a stale session.
+    } finally {
+      _staleProbing.remove(machineId);
+    }
+    if (!_machineWorkCurrent(machine, revision) ||
+        machine.connectionStatus != ConnectionStatus.connected) {
+      return;
+    }
+    // Slow, not gone: the relay carried a frame from the machine after the probe went, so its
+    // session is alive and the answer is only behind the rest of its traffic.
+    final heard = connection.lastHeardOverRelayAt;
+    final heardSince =
+        heard != null && heard.isAfter(sent) && !heard.isAfter(syncClock());
+    if (!timedOut || heardSince) {
+      _staleProbeTimeouts.remove(machineId);
+      return;
+    }
+    final missed = (_staleProbeTimeouts[machineId] ?? 0) + 1;
+    final watching = _silenceChecks.containsKey(machineId);
+    // In a pocket the watch is stopped: the count waits for the first look after the return.
+    if (!watching || missed < staleProbesBeforeRedial) {
+      _staleProbeTimeouts[machineId] = missed;
+      if (watching) unawaited(_probeStaleSession(machine, connection));
+      return;
+    }
+    _staleProbeTimeouts.remove(machineId);
+    appLog.warn(
+      'ws',
+      '${_shortId(machineId)}: $missed probes of a quiet relay timed out — redialling',
+    );
+    _recoverStaleSession(machine, connection);
+  }
 
   /// Silent safety-net reconciliation, ticked every [agentSyncInterval] while a machine is connected.
   /// Only writes/notifies if the fetched list actually differs from what's already shown — a steady
@@ -2980,16 +3804,8 @@ class AppNotifier extends ChangeNotifier {
   /// a real connectivity problem is already surfaced by the push path, and a quiet background tick
   /// should not fight it.
   ///
-  /// ⚠️ **Except a timeout, which this is the only thing left watching for.** A
-  /// stale relay session (see [_recoverStaleSession]) leaves the transport
-  /// "connected", the machine `nodeOnline`, its list `loaded` — so no screen is
-  /// wrong, no push arrives to correct it, and nothing calls
-  /// [_performMachineDataLoad], which is where the offline detection this used
-  /// to defer to actually lives. Swallowed here, that state was permanent:
-  /// measured at 16 minutes and still going, a phone showing a machine's agent
-  /// list from before its Harness restarted, with every agent made since
-  /// invisible — and, with the list feeding `deskGroups`, a desk tab whose
-  /// harnesses had all silently vanished off the phone.
+  /// A timeout too: a stale relay session is the silence watch's to find ([_checkSilence]), and a
+  /// list read every [agentSyncInterval] is too far apart to notice it in time.
   ///
   /// ⚠️ **One at a time per machine.** A phone back from minutes in the background finds every
   /// timer due at once — a tick held for a fresh list ([_agentSyncTick]) and the periodic one
@@ -3030,7 +3846,6 @@ class AppNotifier extends ChangeNotifier {
           ' in ${tickAsked.elapsedMilliseconds}ms',
         );
       }
-      _agentSyncTimeouts.remove(machineId);
       if (!_machineWorkCurrent(machine, revision)) return;
       // ⚠️ A terminal switched off by a negotiation that never got an answer stayed off until
       // the next reconnect: the machine answered this, so the link is up — ask again.
@@ -3046,7 +3861,7 @@ class AppNotifier extends ChangeNotifier {
       // machine's list has been confirmed — a tick never stands in for that first one.
       if (machine.agentLoadStatus == AgentLoadStatus.loaded &&
           !machine.agentsFromCache) {
-        machine.agentsListedAt = DateTime.now();
+        machine.agentsListedAt = syncClock();
       }
       if (agentsEqual(machine.agents, agents)) {
         if (handling != null) {
@@ -3055,6 +3870,11 @@ class AppNotifier extends ChangeNotifier {
             ' thread in ${handling.elapsedMilliseconds}ms',
           );
         }
+        // Whose machine it is may be known only now.
+        for (final agent in machine.agents) {
+          _accountRead(machine, agent);
+        }
+        _lookForSentMessages(machine);
         return;
       }
       // The machine's own list for the next launch too: what changed reached this phone without a
@@ -3073,6 +3893,7 @@ class AppNotifier extends ChangeNotifier {
         }
       }
       _replaceAgents(machine, agents);
+      _lookForSentMessages(machine);
       notifyListeners();
       if (handling != null) {
         typingEvent(
@@ -3080,21 +3901,8 @@ class AppNotifier extends ChangeNotifier {
           ' this thread in ${handling.elapsedMilliseconds}ms',
         );
       }
-    } on WsRequestTimeout {
-      if (!_machineWorkCurrent(machine, revision)) return;
-      final missed = (_agentSyncTimeouts[machineId] ?? 0) + 1;
-      _agentSyncTimeouts[machineId] = missed;
-      if (missed < agentSyncStaleTicks) return;
-      _agentSyncTimeouts.remove(machineId);
-      appLog.warn(
-        'ws',
-        'agents_list timed out $missed× on $machineId — redialling',
-      );
-      _recoverStaleSession(machine, connection);
     } catch (_) {
-      // Silent by design — see doc comment above. A socket that dropped
-      // mid-request is already redialling, so the count starts over.
-      _agentSyncTimeouts.remove(machineId);
+      // Silent by design, a timeout included — see doc comment above.
     }
   }
 
@@ -3140,6 +3948,7 @@ class AppNotifier extends ChangeNotifier {
           prev.engineDisplayName != agent.engineDisplayName ||
           prev.engineIconHint != agent.engineIconHint ||
           prev.codexHome != agent.codexHome ||
+          prev.claudeHome != agent.claudeHome ||
           prev.parentAgentId != agent.parentAgentId ||
           prev.project != agent.project ||
           prev.gitContext != agent.gitContext ||
@@ -3149,6 +3958,8 @@ class AppNotifier extends ChangeNotifier {
           prev.status != agent.status ||
           prev.terminalAvailable != agent.terminalAvailable ||
           prev.terminalUnavailableReason != agent.terminalUnavailableReason ||
+          prev.namedState != agent.namedState ||
+          prev.accountState != agent.accountState ||
           // A row's stats line (`sheet_agent_lines.dart`) — the desktop
           // compares these three too.
           prev.tokensUsed != agent.tokensUsed ||
@@ -3575,8 +4386,9 @@ class AppNotifier extends ChangeNotifier {
     }
     if (_disposed ||
         gen != _pendingSyncGen ||
-        status != AppStatus.authenticated)
+        status != AppStatus.authenticated) {
       return;
+    }
     final frozen = listing.frozen != null;
     final tooMany = listing.registerError == 'TOO_MANY';
     final frozenChanged =
@@ -3657,8 +4469,9 @@ class AppNotifier extends ChangeNotifier {
     if (log == null) return;
     final now = DateTime.now();
     if (_deviceLogReadAt case final last?
-        when now.difference(last) < const Duration(seconds: 30))
+        when now.difference(last) < const Duration(seconds: 30)) {
       return;
+    }
     _deviceLogReadAt = now;
     unawaited(log.ensureRegistered());
   }
@@ -4270,6 +5083,11 @@ class AppNotifier extends ChangeNotifier {
   }
 
   WsConn _conn(String machineId) {
+    // Another account's machine is never dialled (#5592): a dial here is a bug, thrown for a test
+    // to catch, never sent.
+    if (isSharedMachine(machineId)) {
+      throw StateError("Another account's machine is never dialled.");
+    }
     final testConnection = connectionForTest;
     if (testConnection != null) return testConnection(machineId);
     // Every machine is dialled through the relay: there is no local CLI to proxy for it.
@@ -4986,6 +5804,13 @@ class AppNotifier extends ChangeNotifier {
     if (entry.agents.isNotEmpty) {
       state.agents = entry.agents;
       state.agentsFromCache = true;
+      for (final agent in entry.agents) {
+        if (!state.asksAtLimit(agent)) continue;
+        agentNotices.limitKept((
+          machineId: entry.machine.machineId,
+          agentId: agent.id,
+        ), agent.accountState!);
+      }
     }
     // ⚠️ **The capability reply is replayed so a terminal can attach without
     // waiting for the negotiation round-trip.** `_canAttachAgent` requires
@@ -5123,7 +5948,7 @@ class AppNotifier extends ChangeNotifier {
       // Outside [remaining]: the wait is the phone's choice, not the machine being slow to answer.
       await _yieldToFocusedTerminal(machine);
       if (!_machineWorkCurrent(machine, revision)) return;
-      listAskedAt = DateTime.now();
+      listAskedAt = syncClock();
       final asked = kTypingTrace ? (Stopwatch()..start()) : null;
       if (kTypingTrace) {
         typingEvent('list load ${_shortId(machine.machine.machineId)}: ask');
@@ -5170,8 +5995,9 @@ class AppNotifier extends ChangeNotifier {
         );
       }
       _replaceAgents(machine, agents);
+      _lookForSentMessages(machine);
       machine.agentLoadStatus = AgentLoadStatus.loaded;
-      machine.agentsListedAt = DateTime.now();
+      machine.agentsListedAt = syncClock();
       machine.agentsRefreshing = false;
       machine.agentsLoadError = null;
       debugPrint(
@@ -5460,6 +6286,8 @@ class AppNotifier extends ChangeNotifier {
         features is Map && features['pasteFile'] == true;
     machine.mediaPreviewAvailable =
         features is Map && features['mediaPreview'] == true;
+    machine.messageOutcomeAvailable =
+        features is Map && features['messageOutcome'] == true;
     machine.projectFolderAvailable =
         features is Map && features['projectFolder'] == true;
     machine.terminalNoTakeoverAvailable =
@@ -5495,6 +6323,7 @@ class AppNotifier extends ChangeNotifier {
       machine.terminalImagePasteAvailable = false;
       machine.terminalPasteFileAvailable = false;
       machine.mediaPreviewAvailable = false;
+      machine.messageOutcomeAvailable = false;
       machine.projectFolderAvailable = false;
       machine.terminalNoTakeoverAvailable = false;
     }
@@ -5506,6 +6335,15 @@ class AppNotifier extends ChangeNotifier {
       _autoPickFirstAgent();
       notifyListeners();
     }
+  }
+
+  /// [machine] has listed its agents: each conversation is read under the session the list names. Before the list
+  /// an agent may have none, and a message that could not be looked for reads as one that is not there.
+  void _lookForSentMessages(MachineState machine) {
+    final backAt = machine._backAt;
+    if (backAt == null) return;
+    machine._backAt = null;
+    sentMessages.reconnected(machine.machine.machineId, backAt);
   }
 
   void _replaceAgents(MachineState machine, List<Agent> agents) {
@@ -5524,6 +6362,7 @@ class AppNotifier extends ChangeNotifier {
       (agent) => !nextIds.contains(agent.id),
     )) {
       sessionPreviews.removeAgent(machine.machine.machineId, old.id);
+      sentMessages.agentGone(machine.machine.machineId, old.id);
       // Gone from its machine's list: its kept screen is a terminal nobody can open again.
       _keptScreenStore?.remove('${machine.machine.machineId}/${old.id}');
     }
@@ -5534,6 +6373,10 @@ class AppNotifier extends ChangeNotifier {
         agent.sessionId,
       );
       _staleIfMoved(machine, previous[agent.id], agent);
+      _syncAgentEngine(machine, agent);
+    }
+    for (final id in previous.keys) {
+      if (!nextIds.contains(id)) _accountGone(machine, id);
     }
     for (final agentId in machine.processingAgentIds.difference(nextIds)) {
       _cancelTurnActivity(machine.machine.machineId, agentId);
@@ -5561,7 +6404,149 @@ class AppNotifier extends ChangeNotifier {
       machine.pendingProcessingSessions.remove(sessionId);
       _markAgentProcessing(machine, agentId);
     }
+    for (final agent in agents) {
+      _accountRead(machine, agent);
+    }
     // No preview reads from here — see [sessionPreviews].
+  }
+
+  AccountsController? _accounts;
+
+  /// The Claude Code and Codex accounts on the person's computers, and what their agents say of them.
+  AccountsController get accounts => _accounts ??= AccountsController(
+    ask: _askAccounts,
+    canAsk: (machineId) {
+      final machine = stateOf(machineId);
+      return machine != null &&
+          machine.connectionStatus == ConnectionStatus.connected &&
+          machine.nodeOnline != false &&
+          !machine.needsLink;
+    },
+    nameOf: (machineId) =>
+        stateOf(machineId)?.machine.displayName ?? 'This computer',
+    agentWorking: (machineId, agentId) =>
+        stateOf(machineId)?.processingAgentIds.contains(agentId) ?? false,
+    computers: () => accountsMachines.map((each) => each.machine.machineId),
+    agentName: (machineId, agentId) =>
+        stateOf(machineId)?.agents
+            .where((each) => each.id == agentId)
+            .firstOrNull
+            ?.displayName,
+  )..addListener(notifyListeners);
+
+  AutomaticSwitch? _automaticSwitch;
+
+  /// The account's automatic switch, one choice for all the person's computers, read while the Accounts page is open.
+  AutomaticSwitch get automaticSwitch => _automaticSwitch ??= AutomaticSwitch(
+    read: () => api.experimentalSettings(),
+    write: (accountId, on) =>
+        api.setExperimentalSetting(accountId, 'switch_accounts', on),
+  )..addListener(notifyListeners);
+
+  /// The person's own computers that this phone is let in to, whose accounts they may see.
+  Iterable<MachineState> get accountsMachines => machineStates.values.where(
+    (each) => each.machine.isOwn && !each.needsLink,
+  );
+
+  /// What is said of [agent]'s account now, or null for nothing. [h24]: the clock it says a reset by.
+  String? accountLine(String machineId, Agent agent, {required bool h24}) {
+    final machine = stateOf(machineId);
+    if (machine == null) return null;
+    // Whose accounts those are is the owner's to know (#5852).
+    if (!machine.machine.isOwn) return null;
+    final choice = _accounts?.choice(machineId, agent.id);
+    return choice == null
+        ? null
+        : choice.error ??
+              agentAccountLine(
+                choice.state,
+                engine: choice.engine,
+                switchesAgents: choice.switchesAgents,
+                computer: machine.machine.displayName,
+                from: choice.from,
+                to: choice.to,
+                now: DateTime.now(),
+                h24: h24,
+                asks: machine.blockedAgents.containsKey(agent.id),
+              );
+  }
+
+  /// The same for [agent]'s row, while it waits for the person at its limit and asks nothing of its own.
+  String? limitLine(String machineId, Agent agent, {required bool h24}) {
+    final machine = stateOf(machineId);
+    if (machine == null || !machine.asksAtLimit(agent)) return null;
+    final question = machine.blockedAgents[agent.id];
+    return question != null && question.limitMenu == null
+        ? null
+        : accountLine(machineId, agent, h24: h24);
+  }
+
+  Future<Map<String, dynamic>> _askAccounts(
+    String machineId,
+    String type,
+    Map<String, dynamic> payload,
+  ) async {
+    Agent? agent() =>
+        stateOf(machineId)?.agents
+            .where((each) => each.id == payload['agentId'])
+            .firstOrNull;
+    final before = agent()?.accountState;
+    try {
+      return await _conn(machineId).request(
+        type,
+        payload: payload,
+        // The daemon answers for a service that is late after 30 seconds.
+        timeout: const Duration(seconds: 40),
+      );
+    } on WsRequestFailure catch (failure) {
+      final now = agent();
+      if (failure.code == 'STALE_STOP' &&
+          before != null &&
+          now?.accountState == before) {
+        final machine = stateOf(machineId)!;
+        machine.limitsOver[now!.id] = before;
+        _accountRead(machine, now);
+      }
+      return {...failure.payload, 'error': failure.code};
+    } catch (_) {
+      return const {'error': 'UNREACHABLE'};
+    }
+  }
+
+  /// [agent]'s frame came, with what it says of its account.
+  void _accountRead(MachineState machine, Agent agent) {
+    if (!machine.machine.isOwn) return;
+    final machineId = machine.machine.machineId;
+    final engine = AccountEngine.of(agent.engine);
+    // No other engine has accounts.
+    final state = engine == null ? null : agent.accountState;
+    if (state == null) {
+      _accounts?.agentGone(machineId, agent.id);
+    } else {
+      accounts.agentRead(machineId, agent.id, engine!, state);
+    }
+    final over = machine.limitsOver[agent.id];
+    if (over != null && over != state) machine.limitsOver.remove(agent.id);
+    final who = _noticeAgent(machine, agent);
+    agentNotices.limitRead(
+      who,
+      over != null && over == state ? null : state,
+      line: () => limitNoticeLine(
+        engine!,
+        state!.resetsAt,
+        DateTime.now(),
+        h24: PlatformDispatcher.instance.alwaysUse24HourFormat,
+      ),
+      watching: () => _watchedAgent == who.ref,
+    );
+  }
+
+  /// [machine] lists the agent no more.
+  void _accountGone(MachineState machine, String agentId) {
+    final machineId = machine.machine.machineId;
+    machine.limitsOver.remove(agentId);
+    _accounts?.agentGone(machineId, agentId);
+    agentNotices.limitGone((machineId: machineId, agentId: agentId));
   }
 
   /// [json] is [agent] as the daemon sent it, where the caller has it: kept for the next launch
@@ -5588,6 +6573,7 @@ class AppNotifier extends ChangeNotifier {
         (heldSession == null ||
             (machine.sessionAgentIds[heldSession] == agent.id &&
                 !machine.pendingProcessingSessions.contains(heldSession)))) {
+      _accountRead(machine, agent);
       return false;
     }
     if (index == -1) {
@@ -5602,6 +6588,7 @@ class AppNotifier extends ChangeNotifier {
     );
     // Marked, not read: the next screen that asks reads it again — see [sessionPreviews].
     _staleIfMoved(machine, previous, agent);
+    _syncAgentEngine(machine, agent);
     machine.sessionAgentIds.removeWhere((_, id) => id == agent.id);
     final sessionId = agent.sessionId;
     if (sessionId != null) {
@@ -5612,6 +6599,7 @@ class AppNotifier extends ChangeNotifier {
     }
     machine.agentLoadStatus = AgentLoadStatus.loaded;
     machine.agentsLoadError = null;
+    _accountRead(machine, agent);
     if (agent.launchState == 'failed' && previous?.launchState != 'failed') {
       _lastError = agent.launchDetail ?? 'Failed to start ${agent.name}';
       // The launch already ran and failed (e.g. the engine's automatic
@@ -5619,6 +6607,13 @@ class AppNotifier extends ChangeNotifier {
       _lastErrorRetryable = false;
     }
     return true;
+  }
+
+  /// [agent]'s open terminals follow the engine its machine says runs in them.
+  void _syncAgentEngine(MachineState machine, Agent agent) {
+    for (final pane in panesFor(machine.machine.machineId)) {
+      if (pane.agentId == agent.id) pane.session?.setEngineId(agent.engine);
+    }
   }
 
   /// False when it changed nothing — no such agent, no name, or the name it already has.
@@ -5652,6 +6647,8 @@ class AppNotifier extends ChangeNotifier {
     _keptScreens.remove('${machine.machine.machineId}/$agentId');
     _keptScreenStore?.remove('${machine.machine.machineId}/$agentId');
     _scrollMemories.remove('${machine.machine.machineId}/$agentId')?.clear();
+    machine.limitsOver.remove(agentId);
+    _accounts?.agentGone(machine.machine.machineId, agentId);
     agentNotices.forgetAgent((
       machineId: machine.machine.machineId,
       agentId: agentId,
@@ -5725,6 +6722,13 @@ class AppNotifier extends ChangeNotifier {
       payload,
       streamingText: agent.engine == 'opencode' || agent.engine == 'kilo',
     );
+    chatConversations.ingest(
+      machine.machine.machineId,
+      agent.id,
+      sessionId ?? agent.sessionId,
+      type,
+      payload,
+    );
   }
 
   String _turnActivityKey(String machineId, String agentId) =>
@@ -5769,7 +6773,11 @@ class AppNotifier extends ChangeNotifier {
   PendingQuestion? questionFor(String machineId, String agentId) =>
       machineStates[machineId]?.blockedAgents[agentId];
 
-  void _cancelTurnActivity(String machineId, String agentId) {
+  void _cancelTurnActivity(
+    String machineId,
+    String agentId, {
+    bool keepDialog = false,
+  }) {
     final key = _turnActivityKey(machineId, agentId);
     _turnActivityWatchdogs.remove(key)?.cancel();
     // Every ordinary end of a turn comes through here — `turn_ended`, a
@@ -5783,6 +6791,12 @@ class AppNotifier extends ChangeNotifier {
     // same thing from the other end, tearing down and announcing a close when
     // the turn ends. Clearing here as well means the row cannot survive a close
     // frame that was dropped, and this is also the path a deleted agent takes.
+    // A dialog is the engine's own screen, not the turn's: the daemon keeps it
+    // past the turn's end while it is drawn and closes it itself, as the
+    // Desktop's `clearQuestion: false` reads. So a turn's end ([keepDialog])
+    // leaves one; a disconnect or a deleted agent still clears it.
+    final asked = machine?.blockedAgents[agentId];
+    if (keepDialog && asked?.dialog != null) return;
     machine?.blockedAgents.remove(agentId);
   }
 
@@ -5923,8 +6937,30 @@ class AppNotifier extends ChangeNotifier {
   /// late, or a slow machine answers it late, and that is not a list gone stale.
   static const _listCurrentMargin = Duration(seconds: 30);
 
-  /// What every connected machine's agent accounts have spent, asked in
-  /// parallel and read there with that machine's own credentials (`usage_read`).
+  /// The machines whose usage may be read now: the connected ones.
+  Iterable<String> get usageMachineIds => [
+    for (final machine in machineStates.values)
+      if (machine.connectionStatus == ConnectionStatus.connected)
+        machine.machine.machineId,
+  ];
+
+  /// The machines whose usage figures may stay on screen: [usageMachineIds], and those redialling.
+  /// A return from a pocket redials every quiet socket, and a card that went with each redial
+  /// left the page empty. As the Desktop, a machine is forgotten only when it is removed, offline,
+  /// disconnected or parked (the relay says it is offline).
+  Iterable<String> get usageMachineIdsKept => [
+    for (final machine in machineStates.values)
+      if (machine.connectionStatus == ConnectionStatus.connected ||
+          ((machine.connectionStatus == ConnectionStatus.connecting ||
+                  machine.connectionStatus == ConnectionStatus.reconnecting) &&
+              machine.nodeOnline != false &&
+              _heldConnection(machine.machine.machineId)?.isParked != true))
+        machine.machine.machineId,
+  ];
+
+  /// What [machineId]'s agent accounts have spent, read there with that
+  /// machine's own credentials (`usage_read`): null when it does not answer or
+  /// has nothing to say. Never throws.
   ///
   /// A machine may be signed in to a different subscription, and a rate limit
   /// belongs to an account rather than a computer, so the only honest way to
@@ -5936,22 +6972,11 @@ class AppNotifier extends ChangeNotifier {
   /// timeout, not an `UNSUPPORTED`, which is why this asks with a short one and
   /// treats every failure alike: a machine that cannot say has nothing to add,
   /// and it must never hold up the figures of the ones that can.
-  Future<List<MachineUsage>> readRemoteUsage({String? machineId}) async {
-    final remotes = [
-      for (final machine in machineStates.values)
-        if (machine.connectionStatus == ConnectionStatus.connected &&
-            (machineId == null || machine.machine.machineId == machineId))
-          machine,
-    ];
-    final answers = await Future.wait([
-      for (final machine in remotes) _readMachineUsage(machine),
-    ]);
-    return [for (final answer in answers) ?answer];
-  }
-
-  Future<MachineUsage?> _readMachineUsage(MachineState machine) async {
+  Future<MachineUsage?> readMachineUsage(String machineId) async {
+    final machine = machineStates[machineId];
+    if (machine == null) return null;
     try {
-      final reply = await _conn(machine.machine.machineId)
+      final reply = await _conn(machineId)
           .request('usage_read', timeout: const Duration(seconds: 10));
       final readings = parseUsageReadResult(reply);
       if (readings.isEmpty) return null;
@@ -5963,6 +6988,10 @@ class AppNotifier extends ChangeNotifier {
       return null;
     }
   }
+
+  /// Set by the open Usage page: a machine's turn ended, so its accounts spent
+  /// some of their allowance.
+  void Function(String machineId)? onTurnEnded;
 
   /// Media uses the existing machine-scoped, encrypted file RPC. It is never
   /// queued for a disconnected machine or resolved against this app's cwd.
@@ -6039,6 +7068,10 @@ class AppNotifier extends ChangeNotifier {
         },
         timeout: const Duration(seconds: 10),
       );
+    } on WsRequestFailure catch (failure) {
+      // The machine answered. NOT_FOUND says a folder is not there, which a machine that could not
+      // be reached does not know: New drops a gone folder only on it (`new_agent_page.dart`).
+      return {'error': failure.code};
     } catch (error) {
       return {'error': 'UNREACHABLE'};
     }
@@ -6098,6 +7131,18 @@ class AppNotifier extends ChangeNotifier {
     }
   }
 
+  /// Whether [agent]'s engine is signed out on [machineId], as the machine last reported (`engines_probe`): Claude Code
+  /// or Codex there, installed and not signed in, on this person's own machine. Its harness then waits on the engine's
+  /// own first-run screens, which Chat UI cannot show, so Chat UI asks for a sign-in instead (Pixel, 2026-11-26).
+  bool engineSignedOut(String machineId, Agent agent) {
+    final machine = machineStates[machineId];
+    if (machine == null || machine.machine.shared) return false;
+    final engine = agent.engine;
+    if (engine != 'claude' && engine != 'codex') return false;
+    final found = machine.engines[engine!];
+    return found != null && found.installed && found.signedIn == false;
+  }
+
   /// A Harness OS computer, managed from here (CLI services/osDevice.ts): `status`, `update`,
   /// `wifi_scan`, `wifi_join` {ssid, password}, `wifi_result`. `{error: 'UNAVAILABLE'}` while it
   /// cannot be reached — as it is for a while after `update` and `wifi_join`.
@@ -6111,6 +7156,13 @@ class AppNotifier extends ChangeNotifier {
     try {
       return await _conn(machineId)
           .request('os_device', payload: payload, timeout: timeout);
+    } on WsRequestFailure catch (failure) {
+      // The computer answered and refused: its own code (BUSY, WRONG_PASSWORD…) and sentence, for
+      // the page to show. Only no answer at all is UNAVAILABLE.
+      return {
+        'error': failure.code,
+        if (failure.message != null) 'message': failure.message,
+      };
     } catch (_) {
       return {'error': 'UNAVAILABLE'};
     }
@@ -6124,9 +7176,123 @@ class AppNotifier extends ChangeNotifier {
   bool runsHarnessOs(String machineId) =>
       osStatus[machineId]?['harnessOs'] == true;
 
+  /// What a Harness OS computer's daemon does for a phone beyond its update and Wi-Fi, as its status
+  /// says (CLI osDevice.ts `features`): `sign_out`, `password`, `ssh`, `github`, `check_update`, and
+  /// `computer_use` on one that carries them. An older one says none.
+  bool osFeature(String machineId, String feature) {
+    final features = osStatus[machineId]?['features'];
+    return features is List && features.contains(feature);
+  }
+
   bool updateAvailable(String machineId) {
     final update = osStatus[machineId]?['update'];
-    return update is Map && update['available'] == true;
+    if (update is! Map || update['available'] != true) return false;
+    final parts = osParts(machineId);
+    // Named part by part: only what changes. A computer that does not name its parts says it whole.
+    if (parts.isEmpty) return true;
+    return osNewRelease(machineId) ||
+        parts['hn']?['available'] == true ||
+        parts['cli']?['available'] == true;
+  }
+
+  /// A Harness OS release newer than the one running — 0.1.9 after 0.1.8, not a later build of
+  /// 0.1.8, which a computer on 0.1.8 still offers (os/release_update.py compared whole packages).
+  bool osNewRelease(String machineId) {
+    final os = osParts(machineId)['os'];
+    if (os?['available'] != true) return false;
+    final next = os?['next'] as String?, running = os?['running'] as String?;
+    return next == null ||
+        running == null ||
+        releaseOf(next) != releaseOf(running);
+  }
+
+  /// A package version as its release: `0.1.8.r1792577066.g8df82cc2bc-1` is `0.1.8`.
+  static String releaseOf(String version) =>
+      RegExp(r'^\d+\.\d+\.\d+').firstMatch(version)?.group(0) ?? version;
+
+  /// Each part of a Harness OS computer, as its last status said (CLI osDevice.ts `update.parts`):
+  /// `os`, `hn`, `cli`, each `{running, available, next}`. Empty from a computer that does not say.
+  Map<String, Map<String, dynamic>> osParts(String machineId) {
+    final update = osStatus[machineId]?['update'];
+    final parts = update is Map ? update['parts'] : null;
+    if (parts is! Map) return const {};
+    return {
+      for (final entry in parts.entries)
+        if (entry.key is String && entry.value is Map)
+          entry.key as String: Map<String, dynamic>.from(entry.value as Map),
+    };
+  }
+
+  /// The update waiting needs the computer restarted: a new OS package, or one applied already that
+  /// is waiting for its restart. hn and the CLI alone do not.
+  bool updateRestarts(String machineId) {
+    final update = osStatus[machineId]?['update'];
+    if (update is! Map) return false;
+    if (update['restartRequired'] == true) return true;
+    return osNewRelease(machineId);
+  }
+
+  static const _harnessOsKey = 'harness_os_computers';
+
+  /// The Harness OS computers this phone has seen, kept between launches: the hotspot each opens and
+  /// whether its disk is encrypted. A computer switched off and on again is offline to the account,
+  /// waiting at its password; this is how the phone still knows to offer Unlock there.
+  final Map<String, ({String hotspot, bool encrypted})> harnessOsComputers = {};
+
+  Future<void> _loadHarnessOsComputers() async {
+    try {
+      final stored = await _paneLayout?.storage.read(_harnessOsKey);
+      if (stored == null || _disposed) return;
+      final decoded = jsonDecode(stored);
+      if (decoded is! Map) return;
+      for (final entry in decoded.entries) {
+        final value = entry.value;
+        if (entry.key is! String ||
+            value is! Map ||
+            value['hotspot'] is! String) {
+          continue;
+        }
+        harnessOsComputers[entry.key as String] = (
+          hotspot: value['hotspot'] as String,
+          encrypted: value['encrypted'] == true,
+        );
+      }
+      notifyListeners();
+    } catch (_) {
+      // Unreadable: learned again from each computer's next status.
+    }
+  }
+
+  void _rememberHarnessOs(String machineId, Map<String, dynamic> status) {
+    final hotspot = status['hotspot'];
+    if (status['harnessOs'] != true || hotspot is! String || hotspot.isEmpty) {
+      return;
+    }
+    final next = (hotspot: hotspot, encrypted: status['encrypted'] == true);
+    if (harnessOsComputers[machineId] == next) return;
+    harnessOsComputers[machineId] = next;
+    _saveHarnessOs();
+  }
+
+  /// Signed out from here: no Unlock for it any more. Its unlock would open the disk of a computer
+  /// that is set up again — with a sign-in, Set up Intern 3 — before it is online anywhere.
+  void forgetHarnessOs(String machineId) {
+    if (harnessOsComputers.remove(machineId) == null) return;
+    _saveHarnessOs();
+    notifyListeners();
+  }
+
+  void _saveHarnessOs() {
+    final json = jsonEncode({
+      for (final entry in harnessOsComputers.entries)
+        entry.key: {
+          'hotspot': entry.value.hotspot,
+          'encrypted': entry.value.encrypted,
+        },
+    });
+    unawaited(
+      _paneLayout?.storage.write(_harnessOsKey, json).catchError((_) {}),
+    );
   }
 
   /// Asks [machineId] what it is and whether it has an update, unless asked lately ([force] asks now).
@@ -6145,6 +7311,7 @@ class AppNotifier extends ChangeNotifier {
       return;
     }
     osStatus[machineId] = status;
+    _rememberHarnessOs(machineId, status);
     notifyListeners();
   }
 
@@ -6238,10 +7405,10 @@ class AppNotifier extends ChangeNotifier {
     }
   }
 
-  /// Every Codex profile folder the CLI on [machineId] can offer, merged with [observedPaths]
-  /// (Codex homes already known from this same machine's other Codex agents). Runs entirely on that
-  /// machine — this app never touches a filesystem itself, which is what makes it work for a remote
-  /// machine too. Returns `{profiles: [{path, label}]}` or `{error}`.
+  /// Every Codex folder the CLI on [machineId] can offer, merged with [observedPaths] (Codex homes
+  /// already known from this same machine's other Codex agents), each with its account's id. Runs
+  /// entirely on that machine — this app never touches a filesystem itself, which is what makes it
+  /// work for a remote machine too. Returns `{profiles: [{path, label, id}]}` or `{error}`.
   Future<Map<String, dynamic>> listCodexProfiles(
     String machineId, {
     Set<String> observedPaths = const {},
@@ -6251,24 +7418,6 @@ class AppNotifier extends ChangeNotifier {
       return await connection.request(
         'codex_profiles_list',
         payload: {'observedPaths': observedPaths.toList()},
-        timeout: const Duration(seconds: 10),
-      );
-    } catch (error) {
-      return {'error': 'UNREACHABLE'};
-    }
-  }
-
-  /// Links [path] as a Codex profile on [machineId], persisted there so it survives future
-  /// requests. Returns `{profile: {path, label}}` or `{error}`.
-  Future<Map<String, dynamic>> linkCodexProfile(
-    String machineId,
-    String path,
-  ) async {
-    final connection = _conn(machineId);
-    try {
-      return await connection.request(
-        'codex_profile_link',
-        payload: {'path': path},
         timeout: const Duration(seconds: 10),
       );
     } catch (error) {
@@ -6288,9 +7437,13 @@ class AppNotifier extends ChangeNotifier {
   /// reads the pair, and `[folder]` stays required so the ordinary case — a folder the person
   /// picked — cannot be forgotten.
   ///
-  /// [deskTabId] is the desk tab the agent joins once started — the one Find was narrowed to —
-  /// instead of the tab the phone is in. [newDeskTab] opens a desk tab of its own for it instead —
-  /// Find's `+` at the end of the tab chips. See [PhoneDesk.adopt].
+  /// A Claude Code or Codex agent with no [codexHome] and no [model] starts on the account in use on its computer, and not
+  /// at all where that can't be told ([AccountsController.startOfNewAgent]). [accountPicked]: its account was picked for
+  /// it, also System default, which has no folder: it starts on that one.
+  ///
+  /// [deskTabId] is the desk tab the agent joins once started — Find's chip, or on All the tab of
+  /// the harness on screen — else it joins the pick. [newDeskTab] opens a desk tab of its own for
+  /// it instead — Find's `+` at the end of the tab chips. See [PhoneDesk.adopt].
   Future<String?> createAgent(
     String machineId, {
     required String engine,
@@ -6302,6 +7455,7 @@ class AppNotifier extends ChangeNotifier {
     ProjectFolderRequest? projectFolder,
     String? permissionMode,
     String? codexHome,
+    bool accountPicked = false,
     GridModel? model,
     String? swarmId,
     String? deskTabId,
@@ -6345,6 +7499,13 @@ class AppNotifier extends ChangeNotifier {
       deskTabId: deskTabId,
       newDeskTab: newDeskTab,
       attempt: creation,
+      onAccountInUse:
+          !accountPicked &&
+          codexHome == null &&
+          model == null &&
+          AccountEngine.of(engine) != null &&
+          // Whose accounts those are is the owner's to know.
+          stateOf(machineId)?.machine.isOwn == true,
     );
     if (task == null || task.isEmpty) return created;
     // A task typed into New Harness is a message sent to a session too: the onboarding's first
@@ -6366,7 +7527,7 @@ class AppNotifier extends ChangeNotifier {
 
   /// Clone: another agent of the same kind as [agentId], with a fresh conversation — fork minus the
   /// context. The desktop's `cloneAgent` (⌘⇧N): same machine, same project folder, same engine or
-  /// harness, Codex profile, named agent and permission mode, every one read off the agent's own
+  /// harness, account, named agent and permission mode, every one read off the agent's own
   /// frame. Nothing of the source is touched, so a clone works while the source is busy or has no
   /// conversation yet, where a fork would wait or refuse.
   ///
@@ -6419,7 +7580,8 @@ class AppNotifier extends ChangeNotifier {
       'engine': engine,
       if (cwd != null && cwd.isNotEmpty) 'cwd': cwd,
       'dsh': ?source.dsh,
-      if (engine == 'codex') 'codexHome': ?source.codexHome,
+      'codexHome': ?source.codexHome,
+      'claudeHome': ?source.claudeHome,
       'agent': ?source.namedAgent,
       'permissionMode': ?source.permissionMode,
       // Unrecorded is not "off": an older machine's agent clones the way a new one would open. A
@@ -6492,10 +7654,9 @@ class AppNotifier extends ChangeNotifier {
   /// the choices it was first made with. The New form's Check status, the desktop's.
   ///
   /// ⚠️ **Not [createAgent] again with the form's rows as they read now.** An answer that lands
-  /// after the first press — a Git read, a machine's only Codex profile — changes the request the
-  /// form would build, and a changed request is refused ("Check the original request…") rather
-  /// than checked, so the form would be stuck saying so. The attempt holds what was asked; this
-  /// asks about exactly that.
+  /// after the first press — a Git read — changes the request the form would build, and a changed
+  /// request is refused ("Check the original request…") rather than checked, so the form would be
+  /// stuck saying so. The attempt holds what was asked; this asks about exactly that.
   ///
   /// Never a creation: an attempt that was not sent has nothing to check, and nothing is sent.
   Future<String?> checkAgentCreation(AgentCreationAttempt attempt) {
@@ -6516,6 +7677,7 @@ class AppNotifier extends ChangeNotifier {
     String? deskTabId,
     bool newDeskTab = false,
     AgentCreationAttempt? attempt,
+    bool onAccountInUse = false,
   }) {
     final creation = attempt ?? AgentCreationAttempt();
     if (creation._choices != null &&
@@ -6534,6 +7696,7 @@ class AppNotifier extends ChangeNotifier {
       // With the request, not read again on a Check status: the tab picked is the one asked for.
       creation._deskTabId = deskTabId;
       creation._newDeskTab = newDeskTab;
+      creation._onAccountInUse = onAccountInUse;
     }
     final work = _createAgentWithReceipt(creation);
     creation._inFlight = work;
@@ -6542,9 +7705,9 @@ class AppNotifier extends ChangeNotifier {
 
   String? _creationPlacementError(String targetId) {
     final target = swarms.where((s) => s.id == targetId).firstOrNull;
-    if (target == null) return 'This swarm was closed';
-    if (target.panes.length >= maxPanes) {
-      return 'This swarm is full. Open a new swarm to create a harness.';
+    if (target == null) return 'This tab was closed';
+    if (target.panes.length >= deskMaxPanes) {
+      return PhoneDesk.tabFullForNewText;
     }
     return null;
   }
@@ -6580,12 +7743,27 @@ class AppNotifier extends ChangeNotifier {
     'WORKTREE_FAILED' ||
     'GIT_UNAVAILABLE' =>
       detail ?? 'Could not prepare the project folder on $machine.',
-    'CWD_NOT_FOUND' || 'INVALID_CWD' =>
+    // The folder was there when chosen and is not now: phone New Harness,
+    // 2026-12-02, a deleted worktree kept as the default.
+    'CWD_NOT_FOUND' =>
+      'That folder is no longer on $machine. Choose another project.',
+    // A machine too old to make a project ignores `projectSource` and finds
+    // no `cwd`: the fix is on that machine, not a folder the person chose.
+    'INVALID_CWD' when choices?['projectSource'] != null =>
+      'Update Harness on $machine to create a project there.',
+    'INVALID_CWD' =>
       'The project folder is unavailable on $machine. '
           'Choose another folder and try again.',
     'TMUX_UNAVAILABLE' =>
       'Harness needs tmux to start harnesses on $machine. '
           'Install tmux there, then try again.',
+    'PTY_HOST_UNAVAILABLE' =>
+      'Harness could not open a terminal on $machine. '
+          'Run harness start on that computer, then try again.',
+    'ENGINE_LAUNCH_REFUSED' =>
+      detail != null && detail.isNotEmpty
+          ? detail
+          : 'This engine cannot start on $machine. Nothing was started.',
     // The machine's own sentence names the engine and the flag it lacks.
     // Without one, the phone's Approvals names the way out.
     'CODEX_CLI_TOO_OLD' =>
@@ -6676,18 +7854,25 @@ class AppNotifier extends ChangeNotifier {
     final machine = machineStates[machineId];
     if (machine == null) return 'Machine not found';
     final machineName = machine.machine.displayName;
+    String? placementError() =>
+        _creationPlacementError(targetId) ??
+        (creation._replacesAHarness
+            ? null
+            : _desk.refusalForNewAgent(
+                tabId: creation._deskTabId,
+                newTab: creation._newDeskTab,
+              ));
     // A status check must remain possible even if the destination closed or a
     // capability probe changed while the first create was already in flight.
     if (!creation.awaitingConfirmation) {
-      final placementError = _creationPlacementError(targetId);
-      if (placementError != null) return placementError;
+      if (placementError() case final refusal?) return refusal;
       if (choices['codexHome'] != null) {
         if (choices['engine'] != 'codex') {
-          return 'Choose a Codex profile only for Codex';
+          return 'Choose a Codex account only for Codex';
         }
         if (!creation._codexHomeTrusted &&
             machine.engines['codex']?.supportsCodexHome != true) {
-          return 'Update the harness CLI on this machine to choose a Codex profile';
+          return pickUpdateLine(machineName);
         }
       }
     }
@@ -6717,6 +7902,20 @@ class AppNotifier extends ChangeNotifier {
         );
       }
     }
+    var launchChoices = choices;
+    if (!creation.awaitingConfirmation && creation._onAccountInUse) {
+      final engine = choices['engine'] as String;
+      final start = await accounts.startOfNewAgent(machineId, engine);
+      if (_disposed || machineStates[machineId] != machine) {
+        return 'The selected machine changed. Choose the machine again.';
+      }
+      creation._heldByAccount = start.held != null;
+      // Its tab may have filled up meanwhile.
+      if (start.held ?? placementError() case final held?) return held;
+      if (start.folder case final folder?) {
+        launchChoices = {...choices, '${engine}Home': folder};
+      }
+    }
     final operation = creation.awaitingConfirmation
         ? 'agent_create_status'
         : 'agent_create';
@@ -6736,7 +7935,7 @@ class AppNotifier extends ChangeNotifier {
       } else {
         result = await connection.request(
           operation,
-          payload: {...choices, 'creationId': creation._id},
+          payload: {...launchChoices, 'creationId': creation._id},
           timeout: const Duration(seconds: 20),
         );
       }
@@ -6771,6 +7970,7 @@ class AppNotifier extends ChangeNotifier {
         'INVALID_GRID',
         'GRID_UNAVAILABLE',
         'INVALID_CODEX_HOME',
+        'INVALID_CLAUDE_HOME',
         'INVALID_DSH',
         // The first task, a named agent and the approval mode.
         'PROMPT_UNSUPPORTED',
@@ -6780,6 +7980,8 @@ class AppNotifier extends ChangeNotifier {
         'INVALID_AGENT',
         'INVALID_PERMISSION_MODE',
         'TMUX_UNAVAILABLE',
+        'PTY_HOST_UNAVAILABLE',
+        'ENGINE_LAUNCH_REFUSED',
         // An engine too old for the approval mode's flag: refused rather than
         // left printing its help in a pane.
         'CODEX_CLI_TOO_OLD',
@@ -6900,17 +8102,17 @@ class AppNotifier extends ChangeNotifier {
     notifyListeners();
     if (_creationPlacementError(targetId) != null) {
       _lastError =
-          'The harness was created, but its original swarm or layout changed. '
+          'The harness was created, but its original tab or layout changed. '
           'Use Open Harness to find it.';
       _lastErrorRetryable = false;
       notifyListeners();
       return null;
     }
-    // Created HERE, so it joins the tab this phone is in — the way an agent
-    // created in a window joins that window's tab — or the tab picked for it,
-    // or a tab of its own. See [PhoneDesk.adopt] for what happens when the
-    // phone is in no tab.
-    _desk.adopt(
+    // Created HERE, so it joins the tab handed in — Find's chip, or on All the
+    // tab of the harness on screen — else the pick, the way an agent created in
+    // a window joins that window's tab; or a tab of its own for Find's `+`.
+    // See [PhoneDesk.adopt] for what happens on All with no tab handed in.
+    creation._deskRefusal = _desk.adopt(
       (machineId: machineId, agentId: agent.id),
       name: agent.displayName,
       tabId: creation._deskTabId,
@@ -6924,7 +8126,7 @@ class AppNotifier extends ChangeNotifier {
   /// `backend/src/routes/machines.ts` refuses anything longer.
   static const machineNameMaxLength = 40;
 
-  /// Computers this phone just set up (Settings ▸ Set up a device): Computers marks them "new" until
+  /// Computers this phone just set up (Settings ▸ Set up Intern 3): Computers marks them "new" until
   /// one is opened. This run only.
   final Set<String> _newMachines = {};
 
@@ -7081,6 +8283,8 @@ class AppNotifier extends ChangeNotifier {
     _stopAgentSyncTimer(machineId);
     unawaited(_pool?.closeMachine(machineId));
     machineStates.remove(machineId);
+    _accounts?.machineGone(machineId);
+    sentMessages.machineGone(machineId);
     machines.removeWhere((m) => m.machineId == machineId);
     _retuneDeafPoll();
     expandedMachines.remove(machineId);
@@ -7194,6 +8398,212 @@ class AppNotifier extends ChangeNotifier {
     _redialNow(machineId);
     await _loadMachineData(state, force: true);
     return failure;
+  }
+
+  /// The models [agentId]'s engine offers it, one row each with its name, the engine's line under it
+  /// and its efforts (`models_list` with `catalog`). Null when the machine could not say — an older
+  /// daemon answers without a catalog. Its first ask can take seconds: the machine asks the engine.
+  Future<List<AgentModelChoice>?> agentModelChoices(
+    String machineId,
+    String agentId,
+  ) async {
+    final key = '$machineId\u0000$agentId';
+    final asking = _modelChoicesAsking[key];
+    if (asking != null) return asking;
+    final ask = _askAgentModelChoices(machineId, agentId)
+        .then((choices) {
+          if (choices != null) {
+            _modelChoices
+              ..remove(key)
+              ..[key] = choices;
+            while (_modelChoices.length > _maxModelChoices) {
+              _modelChoices.remove(_modelChoices.keys.first);
+            }
+          }
+          return choices;
+        })
+        // A block, not an arrow: `remove` returns this very future, and `whenComplete` waits for a future its callback
+        // returns — the ask waited on itself and never ended.
+        .whenComplete(() {
+          _modelChoicesAsking.remove(key);
+        });
+    _modelChoicesAsking[key] = ask;
+    return ask;
+  }
+
+  /// The last list [agentModelChoices] got for [agentId], drawn the moment its sheet opens.
+  ///
+  /// ⚠️ **What made the sheet open at once rather than after seconds.** Its first ask crosses the relay and the
+  /// machine asks the engine itself; a chat asks as it opens ([prefetchAgentModelChoices]), and the sheet then reads
+  /// this and asks again behind it.
+  List<AgentModelChoice>? cachedAgentModelChoices(
+    String machineId,
+    String agentId,
+  ) => _modelChoices['$machineId\u0000$agentId'];
+
+  /// Asks for [agentId]'s models before anybody opens its sheet — once per agent, the first time its chat shows.
+  void prefetchAgentModelChoices(String machineId, String agentId) {
+    final key = '$machineId\u0000$agentId';
+    if (_modelChoices.containsKey(key) ||
+        _modelChoicesAsking.containsKey(key)) {
+      return;
+    }
+    unawaited(agentModelChoices(machineId, agentId));
+  }
+
+  /// At most this many agents' lists are kept; the oldest goes first.
+  static const _maxModelChoices = 24;
+  final Map<String, List<AgentModelChoice>> _modelChoices = {};
+  final Map<String, Future<List<AgentModelChoice>?>> _modelChoicesAsking = {};
+
+  Future<List<AgentModelChoice>?> _askAgentModelChoices(
+    String machineId,
+    String agentId,
+  ) async {
+    try {
+      final reply = await _conn(machineId).request(
+        'models_list',
+        payload: {'agentId': agentId, 'catalog': true},
+        timeout: const Duration(seconds: 30),
+      );
+      final catalog = reply['catalog'];
+      if (catalog is! List) return null;
+      return [
+        for (final row in catalog.whereType<Map>())
+          ?AgentModelChoice.fromJson(row.cast<String, dynamic>()),
+      ];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The `/` commands [agentId]'s engine offers (`models_list` with `commands`), for the chat's `/` list. Asked once
+  /// per agent and kept, as a person types `/` again and again; an answer with none (another engine, an older daemon,
+  /// a machine that could not ask) is asked again next time.
+  Future<List<AgentCommand>> agentCommands(String machineId, String agentId) {
+    final key = '$machineId\u0000$agentId';
+    final kept = _commands[key];
+    if (kept != null) return kept;
+    final ask = _askAgentCommands(machineId, agentId);
+    _commands
+      ..remove(key)
+      ..[key] = ask;
+    while (_commands.length > _maxModelChoices) {
+      _commands.remove(_commands.keys.first);
+    }
+    unawaited(
+      ask.then((commands) {
+        if (commands.isEmpty && identical(_commands[key], ask)) {
+          _commands.remove(key);
+        }
+      }),
+    );
+    return ask;
+  }
+
+  final Map<String, Future<List<AgentCommand>>> _commands = {};
+
+  Future<List<AgentCommand>> _askAgentCommands(
+    String machineId,
+    String agentId,
+  ) async {
+    try {
+      final reply = await _conn(machineId).request(
+        'models_list',
+        payload: {'agentId': agentId, 'commands': true},
+        timeout: const Duration(seconds: 30),
+      );
+      final commands = reply['commands'];
+      if (commands is! List) return const [];
+      return [
+        for (final row in commands.whereType<Map>())
+          ?AgentCommand.fromJson(row.cast<String, dynamic>()),
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// What [setAgentModel] says when the machine refused because the agent was not at an empty, idle prompt — the
+  /// one refusal the Model sheet offers a way past ("Clear prompt").
+  static const agentModelBusy =
+      'The agent is working, or its prompt holds unsent text.';
+
+  /// Moves [agentId] onto [model] at [effort] (`agent_update` with a runtime-v1 profile): the machine
+  /// types the engine's own `/model` and `/effort` into it and waits to see them take. Null once it
+  /// has; else the sentence to show.
+  Future<String?> setAgentModel(
+    String machineId,
+    String agentId, {
+    required String engine,
+    required String model,
+    required String effort,
+  }) async {
+    final profile =
+        'runtime-v1:${Uri.encodeComponent(agentId)}:$engine:'
+        '${Uri.encodeComponent(model)}@$effort';
+    // A refusal arrives as a thrown [WsRequestFailure] carrying the daemon's code, never as a reply.
+    String? code;
+    try {
+      await _conn(machineId).request(
+        'agent_update',
+        payload: {'agentId': agentId, 'selectedModel': profile},
+        timeout: const Duration(seconds: 45),
+      );
+    } on WsRequestFailure catch (failure) {
+      code = failure.code;
+    } catch (_) {
+      return "Couldn't reach the computer.";
+    }
+    return switch (code) {
+      null => null,
+      // The machine changes a model only at an empty, idle prompt: never over words typed and not sent, and never
+      // mid-turn. Seen on a Claude Code whose prompt still held a word typed from the phone.
+      'BUSY' => agentModelBusy,
+      'ENGINE_RESTARTING' =>
+        'Harness is reconnecting to the agent. Try again in a moment.',
+      'MODEL_UNAVAILABLE' => "That model isn't available here.",
+      'EFFORT_UNSUPPORTED' => "That model doesn't take this effort.",
+      'UNSUPPORTED_CLI_VERSION' => 'Update the agent to change its model here.',
+      _ => "Couldn't change the model.",
+    };
+  }
+
+  /// Starts [agentId] again under [permissionMode], the conversation carried on: saved and stopped (`agent_close`
+  /// `now`, as Change agent does), then resumed with the mode (`agent_resume`). For an engine whose terminal has no key
+  /// that changes it — Codex, OpenCode — the mode is a launch flag, and the machine refuses to change it on a live
+  /// process (`PERMISSION_CHANGE_REQUIRES_STOP`). Null once it is back; else the sentence to show.
+  Future<String?> restartAgentWithPermission(
+    String machineId,
+    String agentId,
+    String permissionMode,
+  ) async {
+    final agent = stateOf(machineId)?.agents
+        .where((a) => a.id == agentId)
+        .firstOrNull;
+    if (agent == null) return 'That harness is no longer available.';
+    if (agent.createdAt == null) return "This harness can't be restarted here.";
+    if (!agent.isStopped) {
+      final refused = await _closeAgentNow(machineId, agent);
+      if (refused != null) return refused;
+    }
+    try {
+      await _conn(machineId).request(
+        'agent_resume',
+        payload: {
+          'creationId': _newReceiptId(),
+          'agentId': agentId,
+          'permissionMode': permissionMode,
+        },
+        // The engine starts again and opens its saved conversation.
+        timeout: const Duration(seconds: 60),
+      );
+    } on WsRequestFailure catch (failure) {
+      return _resumeFailure(failure.code, failure.detail);
+    } catch (_) {
+      return "The computer didn't confirm the restart. Open the harness to check.";
+    }
+    return null;
   }
 
   /// Renames an agent via `agent_update`. Returns null on success, or an error message to show
@@ -7463,7 +8873,7 @@ class AppNotifier extends ChangeNotifier {
 
   /// Deletes on their way, by machine and agent — what a second press joins rather than reviewing
   /// the same harness twice.
-  final Map<(String, String), Future<String?>> _agentPurges = {};
+  final Map<(String, String), Future<PurgeOutcome>> _agentPurges = {};
 
   /// Whether a Delete of this agent is on its way: the menu's row says so, as Restart does.
   bool agentPurging(String machineId, String agentId) =>
@@ -7476,11 +8886,13 @@ class AppNotifier extends ChangeNotifier {
   /// The machine's reviewed deletion (`agent_purge`): `inspect` first, then `delete` under that
   /// review's id, both naming the harness exactly — id, conversation and when it was registered —
   /// so a delete meant for one that has since been replaced under the same id is refused rather
-  /// than taking the replacement. Null on success, or the sentence to show.
+  /// than taking the replacement. [PurgeOutcome.error] is the sentence to show when it failed;
+  /// after a confirmed delete, [PurgeOutcome.kept] says what the machine could not prove safe to
+  /// erase and kept (its `kept[].reason`), at most three.
   ///
   /// ⚠️ **A lost reply is not a failed delete.** The second step may have run; the answer says to
   /// check rather than inviting another press that would only find nothing to delete.
-  Future<String?> purgeAgent(String machineId, String agentId) {
+  Future<PurgeOutcome> purgeAgent(String machineId, String agentId) {
     final key = (machineId, agentId);
     if (_agentPurges[key] case final pending?) return pending;
     final request = _purgeAgent(machineId, agentId).whenComplete(() {
@@ -7492,20 +8904,25 @@ class AppNotifier extends ChangeNotifier {
     return request;
   }
 
-  Future<String?> _purgeAgent(String machineId, String agentId) async {
+  /// Why Delete Harness refuses [agent] before asking its machine anything, or null. A running
+  /// terminal keeps no conversation, so Stop is all there is to do; a stopped one is deleted as any
+  /// stopped harness is, so it leaves the list.
+  static String? purgeRefusal(Agent agent) =>
+      agent.engine == 'terminal' && !agent.isStopped
+      ? 'A terminal keeps no conversation. Stop it instead.'
+      : null;
+
+  Future<PurgeOutcome> _purgeAgent(String machineId, String agentId) async {
+    PurgeOutcome failed(String error) => (error: error, kept: const []);
     final machine = machineStates[machineId];
     final agent = machine?.agents
         .where((agent) => agent.id == agentId)
         .firstOrNull;
     final createdAt = agent?.createdAt;
     if (machine == null || agent == null || createdAt == null) {
-      return 'This harness is no longer listed. Refresh and try again.';
+      return failed('This harness is no longer listed. Refresh and try again.');
     }
-    // The desktop's rule: a terminal keeps no conversation, so there is nothing to delete past
-    // what Stop already does.
-    if (agent.engine == 'terminal') {
-      return 'A terminal keeps no conversation. Stop it instead.';
-    }
+    if (purgeRefusal(agent) case final refusal?) return failed(refusal);
     final revision = _authRevision;
     final sessionId = agent.sessionId;
     final target = {
@@ -7518,6 +8935,7 @@ class AppNotifier extends ChangeNotifier {
     const unconfirmed =
         'Could not confirm the deletion. Refresh harnesses to check.';
     var deleting = false;
+    Object? kept;
     try {
       final review = await _conn(machineId).request(
         'agent_purge',
@@ -7525,14 +8943,14 @@ class AppNotifier extends ChangeNotifier {
         timeout: const Duration(seconds: 30),
       );
       if (review['error'] != null) {
-        return refused(review['error'], review['detail']);
+        return failed(refused(review['error'], review['detail']));
       }
       final reviewId = review['reviewId'];
       if (reviewId is! String) {
-        return 'Could not review this harness for deletion.';
+        return failed('Could not review this harness for deletion.');
       }
       if (!_machineWorkCurrent(machine, revision)) {
-        return 'The machine changed before the delete. Try again.';
+        return failed('The machine changed before the delete. Try again.');
       }
       deleting = true;
       final result = await _conn(machineId).request(
@@ -7541,26 +8959,119 @@ class AppNotifier extends ChangeNotifier {
         timeout: const Duration(seconds: 60),
       );
       if (result['error'] != null) {
-        return refused(result['error'], result['detail']);
+        return failed(refused(result['error'], result['detail']));
       }
-      if (result['deleted'] != true) return unconfirmed;
+      if (result['deleted'] != true) return failed(unconfirmed);
+      kept = result['kept'];
     } on WsRequestFailure catch (failure) {
-      return refused(failure.code, failure.detail);
+      return failed(refused(failure.code, failure.detail));
     } on WsRequestTimeout {
-      return deleting
-          ? unconfirmed
-          : 'Could not review this harness for deletion. Try again.';
+      return failed(
+        deleting
+            ? unconfirmed
+            : 'Could not review this harness for deletion. Try again.',
+      );
     } catch (_) {
-      return deleting
-          ? unconfirmed
-          : 'Could not delete the harness. Try again.';
+      return failed(
+        deleting ? unconfirmed : 'Could not delete the harness. Try again.',
+      );
     }
-    if (_disposed || !_machineWorkCurrent(machine, revision)) return null;
+    final outcome = (error: null, kept: _keptReasons(kept));
+    if (_disposed || !_machineWorkCurrent(machine, revision)) return outcome;
     await _removeAgent(machine, agentId);
     // Gone from the machine, so gone from the desk — as Stop does ([deleteAgent]).
     _desk.drop((machineId: machineId, agentId: agentId));
     notifyListeners();
-    return null;
+    return outcome;
+  }
+
+  /// What [agentIds] on [machineId] started and is still live, asked before a close that stops
+  /// them. With [away] the computer also asks each other computer it names; without, they come
+  /// back uncounted, so the warning opens at once. Every ask comes before [agentIds] close, so
+  /// both name them as `closing` too.
+  ///
+  /// Null only for a computer whose CLI is too old for the ask (`UNKNOWN_ACTION`): it has no keep
+  /// either, so its close goes as before. Null too for a guest, whose ask the core's guest policy
+  /// refuses with exactly `GUEST_NOT_ALLOWED`: a guest may close only a harness it started, which
+  /// runs as the guest's own user with no Harness token and so starts no harnesses. Any other
+  /// failure is [ChildrenAnswer.unchecked]: children never close without a warning.
+  Future<ChildrenAnswer?> childrenOf(
+    String machineId,
+    List<String> agentIds, {
+    bool away = false,
+  }) async {
+    try {
+      final reply = await _conn(machineId).request(
+        'agent_messages',
+        payload: {
+          'action': 'children',
+          'agentIds': agentIds,
+          'closing': agentIds,
+          if (away) 'away': true,
+        },
+        timeout: _closeChildrenWait,
+      );
+      if (ChildrenAnswer.fromJson(reply) case final answer?) return answer;
+      _closeChildrenAskFailed(null);
+    } catch (error) {
+      if (_closeChildrenAskFailed(error) case 'old' || 'guest') return null;
+    }
+    return const ChildrenAnswer.unchecked();
+  }
+
+  /// Only: keeps what [agentIds] on [machineId] started as the person's when they stop, there and
+  /// on each other computer with some. [keep] false is Close all's, sent first: it drops any keep an
+  /// earlier Only left.
+  Future<KeepOutcome> keepChildren(
+    String machineId,
+    List<String> agentIds, {
+    bool keep = true,
+  }) async {
+    try {
+      final reply = await _conn(machineId).request(
+        'agent_messages',
+        payload: {
+          'action': 'keep_children',
+          'agentIds': agentIds,
+          if (!keep) 'keep': false,
+        },
+        timeout: _closeChildrenWait,
+      );
+      final notKept = reply['notKept'];
+      if (notKept is List) {
+        final read = notKept.map(ChildrenComputer.fromJson).toList();
+        if (!read.contains(null)) {
+          return (
+            error: null,
+            notKept: [for (final computer in read) computer!.name],
+          );
+        }
+      }
+      _closeChildrenAskFailed(null);
+    } catch (error) {
+      _closeChildrenAskFailed(error);
+    }
+    return (
+      error: 'Could not keep its harnesses. Nothing was closed.',
+      notKept: const <String>[],
+    );
+  }
+
+  /// The computer answers within 12 s, having asked the others; past this the phone stops waiting.
+  static const _closeChildrenWait = Duration(seconds: 15);
+
+  /// Logs why a close's ask about its children failed, by kind only (no names, no ids), and gives
+  /// the kind. [error] null is an answer that could not be read.
+  String _closeChildrenAskFailed(Object? error) {
+    final kind = switch (error) {
+      WsRequestFailure(code: 'UNKNOWN_ACTION') => 'old',
+      WsRequestFailure(code: 'GUEST_NOT_ALLOWED') => 'guest',
+      WsRequestFailure(code: 'MESSAGES_UNAVAILABLE') => 'unavailable',
+      WsRequestTimeout() => 'timeout',
+      _ => 'error',
+    };
+    appLog.warn('close', 'children ask: $kind');
+    return kind;
   }
 
   /// Takes a harness off this phone's lists while its computer does not answer, so `agent_delete`
@@ -7734,9 +9245,13 @@ class AppNotifier extends ChangeNotifier {
 
   /// The desktop's `_restartFailure` wording for a resume the machine refused.
   String _resumeFailure(String code, Object? detail) =>
-      detail is String && detail.isNotEmpty
+      code == 'PTY_HOST_UNAVAILABLE'
+      ? 'Harness could not open a terminal on this machine. Run harness start on it, then try again.'
+      : detail is String && detail.isNotEmpty
       ? detail
       : switch (code) {
+          'ENGINE_LAUNCH_REFUSED' =>
+            'This engine cannot start on this machine. Nothing was started.',
           'UNSUPPORTED_ON_REMOTE' || 'UNSUPPORTED' =>
             'Update the harness CLI on this machine to open saved harnesses.',
           'AGENT_BUSY' => 'Another operation is changing this harness. Wait for it to finish, then retry.',
@@ -8146,16 +9661,18 @@ class AppNotifier extends ChangeNotifier {
       _agentForks.remove((machineId, agentId));
     }
     _upsertAgent(machine, fork, json: json);
-    // Into the tab the phone is in — the source's, since Fork is asked from its terminal — the way
-    // the desktop places a fork beside its source.
-    _desk.adopt((
-      machineId: machineId,
-      agentId: fork.id,
-    ), name: fork.displayName);
+    // Beside its source, the way the desktop places a fork — on All too, where the source's tab is
+    // handed in and the pick stays All. A source in no tab leaves it to the pick.
+    final refused = _desk.adopt(
+      (machineId: machineId, agentId: fork.id),
+      name: fork.displayName,
+      tabId: deskTabHolding((machineId: machineId, agentId: agentId)),
+    );
     notifyListeners();
     return ForkAgentResult(
       level: result['level'] == 'handoff' ? 'handoff' : 'native',
       agentId: fork.id,
+      notice: refused,
     );
   }
 
@@ -8181,41 +9698,51 @@ class AppNotifier extends ChangeNotifier {
   bool agentChanging(String machineId, String agentId) =>
       _agentChanges[(machineId, agentId)]?.pending != null;
 
-  /// Whether Change agent is offered for [agent] — the desktop's pane agent selector.
-  ///
-  /// ⚠️ **Plain engines only, on the phone.** A domain-specific harness can run only the engines its
-  /// package lists (`dsh_list`, the desktop's `agentSwitchEngines`), and this app carries no Store
-  /// catalog to read that from (deliberately off, `agent_model_sections.dart`): offered here, the
-  /// switch would close the harness and start one the machine then refuses. A terminal is a shell,
-  /// not an agent to switch (the desktop offers it none either).
-  static bool canChangeAgent(Agent agent) =>
-      agent.engine != null && agent.dsh == null && agent.engine != 'terminal';
+  /// The engine Change agent moves [agent] to: Claude Code and Codex, each to the other, the one
+  /// pair whose conversations the machine converts whole (`agent_session_migrate`). Null for every
+  /// other agent: a summary handed to another engine failed on OpenCode (IDENTITY_UNAVAILABLE on an
+  /// agent with no conversation yet, 2026-11-19) and was never the same conversation. A
+  /// domain-specific harness runs only the engines its package lists, which this app cannot read.
+  static String? changeAgentTarget(Agent agent) => agent.dsh != null
+      ? null
+      : switch (agent.engine) {
+          'claude' => 'codex',
+          'codex' => 'claude',
+          _ => null,
+        };
 
-  /// The engines a harness can be switched to, in the desktop picker's order: OpenCode first, the
-  /// rest by name. The current one is listed too, as the one it is on.
-  static List<String> agentChangeEngines() {
-    final ids = [for (final engine in allEngines) engine.id]
-      ..sort(
-        (a, b) => a == 'opencode'
-            ? -1
-            : b == 'opencode'
-            ? 1
-            : engineIdentity(a).label.compareTo(engineIdentity(b).label),
-      );
-    return ids;
+  /// Whether the terminal's menu offers Change agent on [agent] of [machineId]: one it can move
+  /// ([changeAgentTarget]), on this person's own machine while it is online, with both Claude Code
+  /// and Codex installed and signed in there as the machine last reported (`engines_probe`, asked as
+  /// the menu opens: [probeEngines]). Another account's shared machine converts for its owner alone.
+  bool offersChangeAgent(String machineId, Agent agent) {
+    final machine = machineStates[machineId];
+    bool ready(String engine) {
+      final found = machine?.engines[engine];
+      return found != null && found.installed && found.signedIn == true;
+    }
+
+    return changeAgentTarget(agent) != null &&
+        machine != null &&
+        !machine.machine.shared &&
+        machine.nodeOnline != false &&
+        ready('claude') &&
+        ready('codex');
   }
 
-  /// Change agent: the same project, carried on by another engine — the desktop's `changeAgent`.
-  /// Mostly for a subscription that ran out: Claude Code to Codex, and back.
+  /// Change agent: the same conversation moved to the other engine, Claude Code to Codex or back,
+  /// mostly for a subscription that ran out ([changeAgentTarget]).
   ///
-  /// The steps, in the desktop's order, each one only if the one before it held:
-  /// 1. The machine writes a record of the conversation into the project (`agent_handoff_prepare`)
-  ///    and the new agent is told to read it. An older machine answers UNSUPPORTED, and the last
-  ///    requests and answer are handed over instead (`agent_recent`). An engine that takes no first
-  ///    message gets neither: it starts a new conversation in the same folder.
+  /// The steps, each one only if the one before it held:
+  /// 1. The machine writes the conversation as the other engine's own session
+  ///    (`agent_session_migrate`): messages, reasoning, tool calls and their results.
   /// 2. The old agent is saved and stopped (`agent_close`, `now`). Never before step 1: a switch
   ///    that cannot carry the conversation leaves the old agent running.
-  /// 3. The new agent starts in the same folder, in the same permission mode where it has one.
+  /// 3. The new agent resumes that session in the same folder (`resumeSessionId`), in the same
+  ///    permission mode where it has one.
+  /// 4. Once the new agent is on screen, the old conversation is deleted
+  ///    ([deleteMovedConversation]): a move, not a copy. A failure before then loses nothing; a
+  ///    delete refused there leaves both, and says so.
   ///
   /// One switch per harness at a time. Choosing the same engine again while one runs joins it;
   /// once one fails it is carried on by the same choice, receipt and all, until it is safe to drop
@@ -8235,7 +9762,14 @@ class AppNotifier extends ChangeNotifier {
     if (source.engine == engine) {
       return Future.value(AgentChangeResult(agentId: agentId));
     }
-    if (!canChangeAgent(source) || !allEngines.any((e) => e.id == engine)) {
+    if (machine.machine.shared) {
+      return Future.value(
+        const AgentChangeResult(
+          error: 'Only the person whose machine runs this agent can change it.',
+        ),
+      );
+    }
+    if (changeAgentTarget(source) != engine) {
       return Future.value(
         const AgentChangeResult(
           error: 'This agent is not supported by the installed harness.',
@@ -8251,12 +9785,12 @@ class AppNotifier extends ChangeNotifier {
               const AgentChangeResult(error: 'The agent is already switching.'),
             );
     }
-    // Let go of a switch that left nothing to finish: the old agent still running and the handoff
-    // not held for this engine, or a launch that failed, or a creation refused for good. One whose
-    // old agent was already stopped is never let go — only finished.
+    // Let go of a switch that left nothing to finish: the old agent still running and no session
+    // converted yet, or a launch that failed, or a creation refused for good. One whose old agent
+    // was already stopped is never let go — only finished; one already converted resumes that copy
+    // rather than writing a second.
     if (change != null &&
-        ((!change.preservingViews &&
-                (!change.handoffHeld || change.engine != engine)) ||
+        ((!change.preservingViews && change.migratedSessionId == null) ||
             change.launchFailed ||
             (change.creation._finished && change.creation.agentId == null))) {
       _agentChanges.remove(key);
@@ -8329,7 +9863,6 @@ class AppNotifier extends ChangeNotifier {
     if (!live()) return inactive;
     final current = same();
     if (current == null) {
-      change.handoffHeld = false;
       return changed;
     }
     final folder = source.project?.cwd;
@@ -8339,7 +9872,7 @@ class AppNotifier extends ChangeNotifier {
       );
     }
     // Asked before anything is written on the machine: one that cannot save and stop the old agent
-    // safely cannot finish the switch, and a handoff file left behind for nothing helps nobody.
+    // safely cannot finish the switch, and a converted session left behind for nothing helps nobody.
     if (!current.isStopped &&
         !change.closed &&
         (current.createdAt == null || !current.closeSupported)) {
@@ -8347,12 +9880,13 @@ class AppNotifier extends ChangeNotifier {
         error: 'Update the Harness CLI on this machine to close saved sessions safely.',
       );
     }
-    if (supportsAgentHandoff(change.engine) && !change.contextLoaded) {
-      final error = await _loadSwitchHandoff(machineId, change, folder);
+    if (change.migratedSessionId == null) {
+      _logChange(change, 'converting the conversation for ${change.engine}');
+      final error = await _migrateSession(machineId, change);
       if (error != null) return AgentChangeResult(error: error);
       if (!live()) return inactive;
     }
-    // The handoff can outlive a binding, an engine or a project change: close only the same one.
+    // The conversion can outlive a binding, an engine or a project change: close only the same one.
     final latest = same();
     if (latest == null ||
         latest.engine != source.engine ||
@@ -8372,27 +9906,23 @@ class AppNotifier extends ChangeNotifier {
       if (!live()) return inactive;
     }
     // The old agent's mode where the new engine has it; otherwise asking first, never more freedom
-    // than it had. An engine with no modes is sent none (the CLI refuses a mode an engine lacks).
+    // than it had.
     final modes = permissionModesOf(change.engine);
-    final mode = modes.isEmpty
-        ? null
-        : modes.any((m) => m.id == source.permissionMode)
-        ? source.permissionMode
+    final mode = modes.any((m) => m.id == source.permissionMode)
+        ? source.permissionMode!
         : 'ask';
     _logChange(
       change,
-      'starting ${change.engine} in the same folder '
-      '(${change.handoff == null ? 'no first message' : 'with the handoff'})',
+      'resuming the converted conversation in ${change.engine}',
     );
-    final error = await createAgent(
-      machineId,
-      engine: change.engine,
-      folder: folder,
-      permissionMode: mode,
-      name: source.displayName,
-      prompt: change.handoff,
-      attempt: change.creation,
-    );
+    final error = await _create(machineId, {
+      'engine': change.engine,
+      'cwd': folder,
+      'name': source.displayName,
+      'resumeSessionId': change.migratedSessionId,
+      'permissionMode': mode,
+      'bypassPermission': permissionModeApproves(mode),
+    }, attempt: change.creation);
     if (error != null) return AgentChangeResult(error: error);
     final nextId = change.creation.agentId;
     if (nextId == null) {
@@ -8410,130 +9940,78 @@ class AppNotifier extends ChangeNotifier {
     }
     _agentChanges.remove((machineId, source.id));
     unawaited(agentPreference.select(change.engine));
-    String? notice;
-    if (change.handoffEmpty) {
-      final from = engineIdentity(source.engine).label;
-      final to = engineIdentity(change.engine).label;
-      notice = change.handoffFailed
-          ? agentSwitchHandoffFailedHint(from, to)
-          : agentSwitchNoHistoryHint(from, to);
-    }
-    return AgentChangeResult(agentId: nextId, notice: notice);
+    return AgentChangeResult(agentId: nextId);
   }
 
-  /// Fills [change]'s handoff for the new agent, or says why the switch must not go on — the
-  /// desktop's `_loadSwitchHandoff`. Both reads happen BEFORE the old agent is closed.
+  /// The last step of Change agent, once the new agent is on screen: the old conversation deleted
+  /// ([purgeAgent]), so the switch is a move, not a copy. Null when it all went; otherwise what to
+  /// say — a failed delete keeps both, and the conversation is never lost to it; a delete whose
+  /// machine kept part of the old conversation says what it kept.
   ///
-  /// First choice: the machine writes the whole conversation into the project and the new agent is
-  /// told to read it. A reply that does not hold up ([acceptAgentHandoffReply]) holds the switch with
-  /// the old agent still running. Only an explicit UNSUPPORTED — a machine older than the request —
-  /// falls back to the last requests and answer.
-  Future<String?> _loadSwitchHandoff(
+  /// ⚠️ **After the new agent opens, never before.** Deleted first, the old harness left the list
+  /// while its page was still up, and the phone jumped to another harness mid-switch (Pixel 8 Pro,
+  /// 2026-11-19).
+  Future<String?> deleteMovedConversation(
     String machineId,
-    _AgentChange change,
-    String folder,
+    String agentId,
   ) async {
-    const waiting =
-        'Waiting for the conversation handoff. Try switching again.';
-    const unreadable =
-        'Could not read the conversation for the handoff. Try switching again.';
-    final source = change.source;
-    change.handoffHeld = true;
+    final (:error, :kept) = await purgeAgent(machineId, agentId);
+    appLog.info(
+      'agents',
+      'change agent ${_shortId(agentId)}: old conversation '
+          '${error == null && kept.isEmpty ? 'deleted' : 'kept'}',
+    );
+    if (error != null) return 'Switched. The old conversation was kept: $error';
+    return kept.isEmpty ? null : 'Switched. ${kept.join(' ')}';
+  }
+
+  /// Has the machine write [change]'s conversation as the other engine's own session
+  /// (`agent_session_migrate`) and keeps its id, or says why the switch must not go on. Before the
+  /// old agent is closed: a conversation that cannot be carried leaves it running.
+  Future<String?> _migrateSession(String machineId, _AgentChange change) async {
+    final machine = machineStates[machineId];
+    if (machine == null) return 'This harness is no longer available.';
+    final to = engineIdentity(change.engine).label;
     try {
-      final reply = await _conn(machineId).request(
-        'agent_handoff_prepare',
-        payload: {
-          'agentId': source.id,
-          'changeId': change.creation._id,
-          'targetEngine': change.engine,
-        },
-        timeout: const Duration(seconds: 6),
+      final result = await _conn(machineId).request(
+        'agent_session_migrate',
+        payload: {'agentId': change.source.id, 'targetEngine': change.engine},
+        timeout: const Duration(seconds: 60),
       );
-      final accepted = acceptAgentHandoffReply(
-        reply,
-        agentId: source.id,
-        changeId: change.creation._id,
-        folder: folder,
-        sourceLabel: engineIdentity(source.engine).label,
-      );
-      if (!accepted.accepted) {
-        _logChange(
-          change,
-          'handoff reply did not hold up; the old agent keeps running',
-        );
-        return waiting;
+      final sessionId = result['sessionId'];
+      if (result['error'] == null &&
+          sessionId is String &&
+          sessionId.isNotEmpty) {
+        change.migratedSessionId = sessionId;
+        return null;
       }
-      _logChange(
-        change,
-        accepted.prompt == null
-            ? 'handoff: nothing to hand over'
-            : 'handoff: the machine wrote the record',
-      );
-      change
-        ..handoff = accepted.prompt
-        ..handoffEmpty = accepted.prompt == null
-        ..handoffFailed = false
-        ..contextLoaded = true
-        ..handoffHeld = false;
-      return null;
+      return migrateRefusalMessage(result['error'], to);
     } on WsRequestFailure catch (failure) {
-      if (failure.code == 'CHANGE_CONFLICT') {
-        change.handoffHeld = false;
-        _logChange(change, 'handoff: the conversation changed');
-        return 'The conversation changed. Choose the agent again to start a new switch.';
-      }
-      if (failure.code != 'UNSUPPORTED') {
-        _logChange(
-          change,
-          'handoff refused (${failure.code}); the old agent keeps running',
-        );
-        return waiting;
-      }
-      _logChange(
-        change,
-        'handoff: an older machine; reading the last requests instead',
-      );
-    } catch (error) {
-      _logChange(
-        change,
-        'handoff unanswered ($error); the old agent keeps running',
-      );
-      return waiting;
-    }
-    try {
-      final recent = await _conn(machineId).request(
-        'agent_recent',
-        payload: {'agentId': source.id, 'n': 5},
-        timeout: const Duration(seconds: 4),
-      );
-      if (recent['agentId'] != null && recent['agentId'] != source.id) {
-        return unreadable;
-      }
-      final handoff = agentSwitchHandoff(
-        source.engine ?? 'the previous agent',
-        recent,
-      );
-      _logChange(
-        change,
-        handoff == null
-            ? 'handoff: no excerpt to hand over'
-            : 'handoff: excerpt read',
-      );
-      change
-        ..handoff = handoff
-        ..handoffEmpty = handoff == null
-        ..handoffFailed = handoff == null
-        ..contextLoaded = true
-        ..handoffHeld = false;
-      return null;
-    } catch (error) {
-      _logChange(
-        change,
-        'excerpt unreadable ($error); the old agent keeps running',
-      );
-      return unreadable;
+      return migrateRefusalMessage(failure.code, to);
+    } on WsRequestTimeout {
+      return 'The machine did not finish converting the conversation. Try again.';
+    } catch (_) {
+      return 'Could not convert the conversation for $to. Try again.';
     }
   }
+
+  /// What Change agent says when the machine will not convert the conversation, by its code
+  /// (cli services/sessionMigrate). Nothing has been stopped or deleted by then.
+  static String migrateRefusalMessage(
+    Object? code,
+    String to,
+  ) => switch (code) {
+    'NO_SESSION' =>
+      'This harness has no conversation to move yet. Send a message first.',
+    'TARGET_UNAVAILABLE' =>
+      '$to is not installed or signed in on this machine.',
+    'UNSUPPORTED' || 'UNKNOWN_TYPE' || 'UNKNOWN_REQUEST' =>
+      'Update the Harness CLI on this machine to change agents.',
+    'TIMEOUT' =>
+      'The machine did not finish converting the conversation. Try again.',
+    _ =>
+      'Could not convert the conversation for $to${code is String ? ' ($code)' : ''}.',
+  };
 
   /// One line of a switch's progress in the app log: which harness, and what just happened. Never
   /// the conversation itself — no prompt, no excerpt, no path — only the steps, so a switch that
@@ -8550,8 +10028,6 @@ class AppNotifier extends ChangeNotifier {
   /// ⚠️ **A lost reply never sends a second Stop.** The machine's own list is read instead, and only
   /// a harness it lists as stopped, the same one, counts as closed.
   Future<String?> _closeAgentNow(String machineId, Agent agent) async {
-    const notChanged =
-        'Could not save and stop this conversation. Its agent has not been changed.';
     final machine = machineStates[machineId];
     final revision = _authRevision;
     try {
@@ -8567,8 +10043,7 @@ class AppNotifier extends ChangeNotifier {
         timeout: const Duration(seconds: 30),
       );
       if (result['closed'] == true) return null;
-      final detail = result['detail'];
-      return detail is String && detail.isNotEmpty ? detail : notChanged;
+      return closeRefusalMessage(result['detail']);
     } on WsRequestFailure catch (failure) {
       appLog.info(
         'agents',
@@ -8577,8 +10052,7 @@ class AppNotifier extends ChangeNotifier {
       if (failure.code == 'AGENT_CHANGED') {
         return 'The conversation changed. Reopen Change agent.';
       }
-      final detail = failure.detail;
-      return detail != null && detail.isNotEmpty ? detail : notChanged;
+      return closeRefusalMessage(failure.detail);
     } catch (error) {
       appLog.warn(
         'agents',
@@ -8609,6 +10083,15 @@ class AppNotifier extends ChangeNotifier {
 
   static const _closeUnconfirmed =
       'Could not confirm the close. Check the machine connection and try again.';
+
+  /// What Change agent says when the machine will not save and stop the old agent: the machine's
+  /// own [detail] when it sends one, as the desktop does; otherwise a sentence, never the bare code.
+  @visibleForTesting
+  static String closeRefusalMessage(Object? detail) =>
+      detail is String && detail.isNotEmpty
+      ? detail
+      : 'Could not save and stop this conversation. '
+            'Its agent has not been changed.';
 
   /// How long a lost close waits for its socket to come back before it reads the machine's list.
   static const _closeRecheckReady = Duration(seconds: 15);
@@ -8792,19 +10275,25 @@ class AppNotifier extends ChangeNotifier {
       );
       return null;
     } on WsRequestFailure catch (failure) {
-      return _retargetRefusal(machineId, agentId, failure.code);
+      return _retargetRefusal(machineId, agentId, failure.code, failure.detail);
     } catch (_) {
       return null;
     }
   }
 
-  String _retargetRefusal(String machineId, String agentId, String code) {
+  String _retargetRefusal(
+    String machineId,
+    String agentId,
+    String code,
+    String? detail,
+  ) {
     final agent = machineStates[machineId]?.agents
         .where((a) => a.id == agentId)
         .firstOrNull;
     return retargetRefusalMessage(
       code,
       engineLabel: engineIdentity(agent?.engine).label,
+      detail: detail,
     );
   }
 
@@ -8843,13 +10332,23 @@ class AppNotifier extends ChangeNotifier {
     }
   }
 
-  Future<void> _applyNodeStatus(MachineState machine, bool online) async {
+  /// [isNewLine]: [machine]'s socket came up, which is how it is known to be on.
+  Future<void> _applyNodeStatus(
+    MachineState machine,
+    bool online, {
+    bool isNewLine = false,
+  }) async {
     if (_disposed) return;
     final machineId = machine.machine.machineId;
     final wasOnline = machine.nodeOnline;
     machine.nodeOnline = online;
-    // Asleep or awake decides how often a phone with nothing connected reads the list again.
-    if (wasOnline != online) _retuneDeafPoll();
+    // Asleep or awake decides how often a phone with nothing connected reads the list again; a
+    // machine going to sleep starts the fast reads again, before its own poll below starts.
+    if (!online && wasOnline != false) {
+      _quickenMachineReads();
+    } else if (wasOnline != online) {
+      _retuneDeafPoll();
+    }
 
     if (!online) {
       _markSessionsUnreachable(
@@ -8859,8 +10358,15 @@ class AppNotifier extends ChangeNotifier {
       _startOfflineRetry(machine);
     } else {
       _stopOfflineRetry(machineId);
+      // A window to another account's harness that none of the account's computers could carry
+      // may be carried now: the only time it looks again, besides the way back ([SharedWindow]).
+      _sharedAgents.computersChanged();
       // A socket waiting for this machine to come back need wait no longer ([_parkUntilOnline]).
       _pool?[machineId]?.wake('reported online');
+      if (isNewLine || wasOnline == false && _connectionReady(machineId)) {
+        _accounts?.machineConnected(machineId);
+        machine._backAt = syncClock();
+      }
       if (wasOnline == false) {
         for (final pane in panesFor(machineId)) {
           pane.session?.transportLost(
@@ -9133,23 +10639,31 @@ class AppNotifier extends ChangeNotifier {
     machineStates[machineId]?.activeAgentId = agentId;
     focusPane(existing.id);
     if (existing.session == null) {
-      await _attachSession(existing, takeControl: false);
+      await _attachSession(existing, intent: AttachIntent.automatic);
     }
   }
 
   /// Open [agentId] on this phone, taking its terminal.
   ///
-  /// ⚠️ **Arriving IS the claim.** The daemon keeps ONE controller per agent, so every
-  /// `terminal_open` this sends takes the terminal from whoever held it — the desktop included.
-  /// That is the point: a phone is picked up to type at an agent, and asking politely first put a
-  /// read-only stream and a "Take control" band in front of every agent a desktop had open,
-  /// including the one the app opens on.
+  /// ⚠️ **Arriving IS the claim.** The daemon keeps ONE controller per agent, and a person
+  /// arriving takes the terminal from whoever held it — the desktop included. That is the point: a
+  /// phone is picked up to type at an agent, and stopping at a polite open put a read-only stream
+  /// and a "Take control" band in front of every agent a desktop had open, including the one the
+  /// app opens on. Where the daemon answers a polite open as a watcher naming the holder
+  /// (`noTakeover`), the arrival asks politely first and takes once answered; an older daemon is
+  /// taken from by the open itself.
   ///
   /// The displaced app is told who took it and has the same one press back; on the phone that
   /// press is a tap or a scroll on the terminal taken back off it.
   ///
-  /// The one open that stays polite is [warmAgentPane]'s guess about the next swipe, which is
-  /// nobody arriving anywhere. See [_attachSession].
+  /// What no person caused claims nothing: [AttachIntent.automatic] (a machine coming back, the
+  /// dial, a push), and [warmAgentPane]'s guess about the next swipe, which is nobody arriving
+  /// anywhere. See [_attachSession].
+  ///
+  /// ⚠️ **A guest of a write-shared harness keeps the terminal through an arrival (#5035).** An
+  /// arrival on a pane a guest is seen to hold reopens nothing, and one whose holder is not known
+  /// yet opens politely and takes only when no guest holds it ([TerminalSession.armArrival]).
+  /// Only [AttachIntent.takeControl], a person's own gesture on the page, takes it from a guest.
   Future<void> selectAgent(
     String machineId,
     String agentId, {
@@ -9158,7 +10672,7 @@ class AppNotifier extends ChangeNotifier {
     /// terminal — the road `_showAgentFromDevice` and recovery take.
     AttachIntent intent = AttachIntent.person,
   }) async {
-    final person = intent == AttachIntent.person;
+    final person = intent != AttachIntent.automatic;
     // ⚠️ **A person arriving does not wait out a reconnect backoff — see [_redialNow].** First,
     // before anything below can return early on a machine that is not up.
     if (person) _redialNow(machineId);
@@ -9175,43 +10689,150 @@ class AppNotifier extends ChangeNotifier {
         existing.warm = false;
         _persistLayout();
       }
-      final terminal = existing.session;
-      if (terminal != null) {
-        // Arming the NEXT open, and only that one: the flag is lowered again the moment an open it
-        // armed is answered (see the `terminal_ready` branch of `TerminalSession`), so a claim
-        // cannot outlive the arrival that made it and come back as a reconnect hours later. Coming
-        // back to the agent raises it again, because that is another arrival.
-        terminal.takeover = person;
-      }
-      if (terminal == null) {
-        // The pane wanted this agent before `_attachSession` could actually attach it (the agent's
-        // terminal wasn't verified yet, the machine was briefly offline, ...). Nothing else retries a
-        // null session on its own — see `_attachPendingPanes` — so a click here has to.
-        await _attachSession(existing, takeControl: person);
-      } else if (terminal.watching && person) {
-        // ⚠️ **The one reopen that replaces a perfectly live stream.** A watcher renders the
-        // terminal without holding it (see [TerminalSession.watching]), so by every other measure
-        // here it is healthy — `controlling`, with a stream id — and the branches below would
-        // leave it alone. What this page wants is the KEYBOARD, and the only way to ask for it is
-        // a fresh open that takes the lease. Its retained output stays on screen meanwhile.
-        if (!_canAttachPane(existing)) return;
-        await terminal.reopen(force: true);
-      } else if (terminal.status == TerminalSessionStatus.takenOver) {
-        // Somebody else took it while this page held it. Arriving back on the page asks for it
-        // again — the same open the band's button makes.
-        if (!_canAttachPane(existing)) return;
-        await terminal.reopen();
-      } else if (terminal.status != TerminalSessionStatus.opening &&
-          terminal.status != TerminalSessionStatus.controlling &&
-          terminal.status != TerminalSessionStatus.resyncing) {
-        if (!_canAttachPane(existing)) return;
-        // Retry the dead stream in place so its output and view context remain
-        // available until the next keyframe. Healthy panes stay focus-only.
-        await terminal.reopen();
-      }
+      await _openPaneFor(existing, intent);
       return;
     }
-    await addAgentToSwarm(machineId, agentId, takeControl: person);
+    await addAgentToSwarm(machineId, agentId, intent: intent);
+  }
+
+  /// Take [agentId]'s terminal for this phone as a person arriving on its page does, and move
+  /// nothing else: the take [selectAgent] makes for [AttachIntent.person], without its focus.
+  /// A holder it can name who is not a guest is taken at once, one nobody named is asked first,
+  /// and a guest is never taken: only Take control on the page takes from one (#5035, #5358).
+  ///
+  /// For a gesture that is not a look at the pane, Start with files
+  /// (`deliverAttachedTask`): its take can land after the person has moved to another agent, and
+  /// pulling focus back then took them off the page they chose, and could close it
+  /// (`phone_navigation.dart` keeps only the focused pane). Nothing for an agent with no pane.
+  Future<void> takeControlOf(String machineId, String agentId) async {
+    final pane = paneOfAgent(machineId, agentId);
+    if (pane == null) return;
+    _redialNow(machineId);
+    await _openPaneFor(pane, AttachIntent.person);
+  }
+
+  /// Opens [pane]'s terminal for [intent] where it needs an open, and arms what that open claims:
+  /// a watcher, a stream taken from it, one still opening, a dead one, or none yet. Moves no focus;
+  /// [selectAgent] focuses first.
+  ///
+  /// A person ([AttachIntent.person]) takes at once only a holder it can name, or one it watches,
+  /// and no guest. A page taken by nobody named may be a guest's, so a person there asks first.
+  Future<void> _openPaneFor(TerminalPane pane, AttachIntent intent) async {
+    if (isSharedMachine(pane.machineId) || pane.session?.guest == true) {
+      await _openSharedPaneFor(pane, intent);
+      return;
+    }
+    final person = intent != AttachIntent.automatic;
+    final terminal = pane.session;
+    if (terminal == null) {
+      // The pane wanted this agent before `_attachSession` could actually attach it (the agent's
+      // terminal wasn't verified yet, the machine was briefly offline, ...). Nothing else retries a
+      // null session on its own — see `_attachPendingPanes` — so a click here has to.
+      await _attachSession(pane, intent: intent);
+      return;
+    }
+    // The guest keeps the terminal; the page watches what they do.
+    if (intent == AttachIntent.person && terminal.heldByGuest) return;
+    // Arming the NEXT open, and only that one: the flag is lowered again the moment an open it
+    // armed is answered (see the `terminal_ready` branch of `TerminalSession`), so a claim
+    // cannot outlive the arrival that made it and come back as a reconnect hours later. Each
+    // open this arrival sends below raises it again. A holder already known, and no guest, is
+    // taken at once: there is nothing for a polite open to learn. A watcher counts even with its
+    // holder unnamed: an arrival answered read only with no holder named takes too.
+    //
+    // ⚠️ **A page taken by nobody named is not known (#5358).** A polite open refused with
+    // `CONTROL_LEASE_HELD` names no holder, nor does a takeover that did not say who: a guest's
+    // looked like nobody's, and an arrival took the terminal from them. A person there asks
+    // politely, and the answer decides ([TerminalSession.armArrival]).
+    //
+    // ⚠️ **A claim rides only an open a person's gesture sent:** one sent below, or one still out
+    // with no answer yet. Anywhere else no open follows — a stream already answered, or a pane
+    // its machine cannot open now — and nothing is armed. An automatic open lowers the claim
+    // ([_reattachPane], [TerminalSession.takeover]), so one whose open never answered cannot wait
+    // for it and take the terminal off whoever held it by then, with nobody at the phone.
+    final takeAtOnce =
+        terminal.watching ||
+        (terminal.status == TerminalSessionStatus.takenOver &&
+            terminal.takenOverBy != null);
+    void arm() => _armOpen(
+      terminal,
+      pane.machineId,
+      intent == AttachIntent.person && takeAtOnce
+          ? AttachIntent.takeControl
+          : intent,
+    );
+    if (terminal.watching && person) {
+      // ⚠️ **The one reopen that replaces a perfectly live stream.** A watcher renders the
+      // terminal without holding it (see [TerminalSession.watching]), so by every other measure
+      // here it is healthy — `controlling`, with a stream id — and the branches below would
+      // leave it alone. What this page wants is the KEYBOARD, and the only way to ask for it is
+      // a fresh open that takes the lease. Its retained output stays on screen meanwhile.
+      if (!_canAttachPane(pane)) return;
+      arm();
+      await terminal.reopen(force: true);
+    } else if (terminal.status == TerminalSessionStatus.takenOver) {
+      // Somebody else took it while this page held it. Arriving back on the page asks for it
+      // again: a taker it can name by the same open the band's button makes, one nobody named
+      // politely first.
+      if (!_canAttachPane(pane)) return;
+      arm();
+      await terminal.reopen();
+    } else if (terminal.status == TerminalSessionStatus.opening) {
+      // The claim rides an open still out with no answer yet. One answered before its first
+      // screen has nothing left to spend it on, so a claim armed there waits for a later open.
+      //
+      // A person arriving here is an arrival whatever the machine's capability reads (a read
+      // that timed out reads false): the open out decides. A polite one's answer names the
+      // holder, and an arrival spares a guest (#5035); an old daemon takes on it anyway and
+      // answers read-write, which spends the arrival.
+      //
+      // An automatic call leaves the claim alone: it sends no open of its own, and the open out
+      // may be a person's, whose arrival or take a recovery selecting the agent would lower.
+      if (terminal.streamId == null) {
+        if (intent == AttachIntent.person) {
+          terminal.armArrival();
+        } else if (intent == AttachIntent.takeControl) {
+          arm();
+        }
+      }
+    } else if (terminal.status != TerminalSessionStatus.controlling &&
+        terminal.status != TerminalSessionStatus.resyncing) {
+      if (!_canAttachPane(pane)) return;
+      arm();
+      // Retry the dead stream in place so its output and view context remain
+      // available until the next keyframe. Healthy panes stay focus-only.
+      await terminal.reopen();
+    }
+  }
+
+  /// What the next open of [terminal] claims, for [intent]: [AttachIntent.automatic] nothing,
+  /// [AttachIntent.takeControl] the terminal from anyone, and [AttachIntent.person] the terminal
+  /// unless a guest holds it — asked politely first where the daemon answers a polite open as a
+  /// watcher naming the holder (`noTakeover`). An older daemon takes on every open anyway, and
+  /// has no guests to spare.
+  void _armOpen(
+    TerminalSession terminal,
+    String machineId,
+    AttachIntent intent,
+  ) {
+    // Another account's agent: an arrival, and the app, only watch, as the Desktop's shared pane
+    // (`takeover: false`). Only a person's take takes ([_openSharedPaneFor]).
+    if (terminal.guest) {
+      terminal.takeover = intent == AttachIntent.takeControl;
+      return;
+    }
+    switch (intent) {
+      case AttachIntent.automatic:
+        terminal.takeover = false;
+      case AttachIntent.takeControl:
+        terminal.takeover = true;
+      case AttachIntent.person:
+        if (machineStates[machineId]?.terminalNoTakeoverAvailable == true) {
+          terminal.armArrival();
+        } else {
+          terminal.takeover = true;
+        }
+    }
   }
 
   /// Dial [machineId] now if its socket is down and sitting out a reconnect backoff — somebody has
@@ -9233,6 +10854,8 @@ class AppNotifier extends ChangeNotifier {
   ///
   /// Not for a machine waiting on its link: that one comes back with a password, not a redial.
   void _redialNow(String machineId) {
+    // Not another account's machine: it is never dialled ([_conn]).
+    if (isSharedMachine(machineId)) return;
     if (machineStates[machineId]?.needsLink == true) return;
     _pool?[machineId]?.reconnectNow();
   }
@@ -9256,10 +10879,12 @@ class AppNotifier extends ChangeNotifier {
   ///
   /// ⚠️ **The one open that never takes a terminal another app is driving.**
   /// Landing on an agent claims it (see [_attachSession]); this is a guess
-  /// about the next swipe, and a guess must cost the desktop nothing. The
-  /// machine answers only if the terminal is free; otherwise the tile sits as
-  /// `takenOver` until a person actually arrives on it, and arriving is what
-  /// claims it.
+  /// about the next swipe, and a guess must cost the desktop nothing. The open
+  /// is polite: the machine hands over the terminal only if it is free, and
+  /// otherwise answers it read only, so the tile watches until a person
+  /// actually arrives on it, and arriving is what claims it. The read-only
+  /// answer is today's CLI: a `noTakeover` one that predates watchers refused
+  /// with `CONTROL_LEASE_HELD`, and the tile sat `takenOver`.
   ///
   /// ⚠️ **Nothing is opened at all on an OLDER machine.** A CLI that predates
   /// the key ignores it and takes the terminal over like any other open — so on
@@ -9272,9 +10897,9 @@ class AppNotifier extends ChangeNotifier {
     final existing = paneOfAgent(machineId, agentId);
     if (existing != null) {
       // Only a tile that is still warm, whose session asks politely. One a
-      // person has looked at reopens WITH a takeover, and that is for the
-      // recovery every tile shares (`_attachPendingPanes`) to decide, never
-      // for a guess about the next swipe.
+      // person has looked at reopens when a person comes back to it (a pick,
+      // a tab switch) or through the recovery every tile shares
+      // (`_attachPendingPanes`), never for a guess about the next swipe.
       if (existing.warm && _paneNeedsAttach(existing)) {
         // ⚠️ Automatic, spelled out: [_reattachPane] defaults to a PERSON,
         // which raises the session's takeover — and a guess reopened that way
@@ -9293,7 +10918,7 @@ class AppNotifier extends ChangeNotifier {
     // Told, so the parked page for this agent builds its panel — which is what
     // measures the viewport `_attachSession` is about to wait for.
     notifyListeners();
-    await _attachSession(pane, takeControl: false);
+    await _attachSession(pane, intent: AttachIntent.automatic);
   }
 
   /// Show a MACHINE in the grid, for the states that belong to the machine
@@ -9347,14 +10972,14 @@ class AppNotifier extends ChangeNotifier {
     String machineId,
     String agentId, {
     String? swarmId,
-    bool takeControl = false,
+    AttachIntent intent = AttachIntent.automatic,
   }) async {
     final target = swarms
         .where((s) => s.id == (swarmId ?? activeSwarmId))
         .firstOrNull;
     if (target == null || _disposed) return;
     final targetPanes = target.panes;
-    final machine = machineStates[machineId];
+    final machine = stateOf(machineId);
     if (machine == null) return;
 
     Agent? agent;
@@ -9383,9 +11008,9 @@ class AppNotifier extends ChangeNotifier {
     }
     if (replaced == null &&
         existing == null &&
-        targetPanes.length >= maxPanes) {
+        targetPanes.length >= deskMaxPanes) {
       _lastError =
-          'This swarm holds $maxPanes harnesses. Open another swarm to add more.';
+          'This tab holds $deskMaxPanes harnesses. Open another tab to add more.';
       _lastErrorRetryable = false;
       notifyListeners();
       return;
@@ -9400,7 +11025,10 @@ class AppNotifier extends ChangeNotifier {
         TerminalPane(id: _nextPaneId++, machineId: machineId, agentId: agentId);
     final firstAgent = targetPanes.every((pane) => pane.agentId == null);
     targetPanes.insert(insertion.clamp(0, targetPanes.length), pane);
-    if (firstAgent && target.name == Swarm.defaultName) {
+    // Never another account's harness: the tab's name is kept in this phone's state file (#5592).
+    if (firstAgent &&
+        target.name == Swarm.defaultName &&
+        !isSharedMachine(machineId)) {
       final name = agent.name.trim();
       if (name.isNotEmpty) {
         target.name = name.length > 80 ? name.substring(0, 80) : name;
@@ -9418,8 +11046,11 @@ class AppNotifier extends ChangeNotifier {
     machine.activeAgentId = agentId;
     _persistLayout();
 
-    if (machine.nodeOnline == false) {
+    // Another account's machine is up or not as the backend last said; its window asks the owner
+    // itself, and says when the owner is away ([_attachShared]).
+    if (machine.nodeOnline == false && !isSharedMachine(machineId)) {
       machine.pendingOfflineAgentId = agentId;
+      _quickenMachineReads();
       _startOfflineRetry(machine);
       notifyListeners();
       return;
@@ -9432,7 +11063,7 @@ class AppNotifier extends ChangeNotifier {
     _stopOfflineRetry(machineId);
     notifyListeners();
     if (target == activeSwarm || pane.session != null) {
-      await _attachSession(pane, takeControl: takeControl);
+      await _attachSession(pane, intent: intent);
     }
   }
 
@@ -9456,9 +11087,10 @@ class AppNotifier extends ChangeNotifier {
   /// Separate from [assignAgentToPane] because a restored tile takes this path
   /// on its own, later, when its machine finally answers — the intent was
   /// settled at launch, and nothing about the selection should move again then.
-  /// ⚠️ **Every session built here CLAIMS the terminal** — [takeControl] is
-  /// true unless the caller is a guess about where the thumb goes next
-  /// ([warmAgentPane]), and nothing else opens a stream.
+  /// ⚠️ **Every session a person causes CLAIMS the terminal** — see
+  /// [AttachIntent] and [_armOpen]: an arrival spares only a guest of a
+  /// write-shared harness, and the polite open is a guess about where the
+  /// thumb goes next ([warmAgentPane]).
   ///
   /// The phone used to ask politely and land on a read-only stream with a "Take
   /// control" band over it, which is what opening the app looked like whenever
@@ -9468,11 +11100,12 @@ class AppNotifier extends ChangeNotifier {
   /// has the same button back.
   Future<void> _attachSession(
     TerminalPane pane, {
-    bool takeControl = true,
+    required AttachIntent intent,
   }) async {
     if (_disposed || !allPanes.contains(pane) || pane.session != null) return;
     final wantedAgentId = pane.agentId;
     if (wantedAgentId == null) return;
+    if (isSharedMachine(pane.machineId)) return _attachShared(pane);
     if (kTypingTrace) typingEvent('switch: attaching a session to the pane');
     final machine = machineStates[pane.machineId];
     if (machine == null) return;
@@ -9536,13 +11169,24 @@ class AppNotifier extends ChangeNotifier {
           why: 'a terminal stream and its socket went quiet',
         );
       },
-      // ⚠️ **Opening IS taking, for everything a person does.** A page opened, swiped onto or
-      // restored at launch claims the terminal; the one open that still asks politely is the warm
-      // tile the pager builds ahead of the thumb, which is a guess and must not cost the desktop
-      // anything. See [TerminalSession.takeover] and [warmAgentPane].
-      takeover: takeControl,
-    );
+      // In a pocket this opens nothing, and the way back reattaches it; after the way back it is
+      // the only thing that does at once — the agent sync's next list or push does, later
+      // ([TerminalSession.onLeaseLapsed]).
+      onLeaseLapsed: () {
+        final machine = machineStates[pane.machineId];
+        if (machine == null) return;
+        _attachPendingPanes(machine, intent: AttachIntent.automatic);
+      },
+    )..sent = sentMessages;
+    // ⚠️ **Opening IS taking, for everything a person does.** A page opened, swiped onto or
+    // restored at launch claims the terminal, from anyone but a guest. What no person caused — a
+    // machine coming back, the dial, a push, and the warm tile the pager builds ahead of the thumb,
+    // which is a guess — asks politely and must not cost the desktop anything. See
+    // [TerminalSession.takeover] and [warmAgentPane].
+    _armOpen(terminal, pane.machineId, intent);
     pane.session = terminal;
+    // Built in a pocket: no beat until the way back, as every other session ([handleAppPaused]).
+    if (_pausedAt != null) _pocketTerminal(pane);
     // Back to an agent read a moment ago: its last screen, at once, until the stream's arrives.
     final keptKey = '${pane.machineId}/${agent.id}';
     final kept = _keptScreens.remove(keptKey);
@@ -9577,23 +11221,618 @@ class AppNotifier extends ChangeNotifier {
   }) async {
     final terminal = pane.session;
     pane.session = null;
-    if (terminal == null) return;
-    terminal.removeListener(notifyListeners);
-    // The screen as the reader left it, for the next time this agent opens in this run — see
-    // [_keptScreens], and [_keptScreenStore] for one opened again after those three have moved on.
-    final agentId = pane.agentId;
-    if (keepScreen && agentId != null && terminal.hasRenderedFrame) {
-      final key = '${pane.machineId}/$agentId';
-      _keptScreens.remove(key);
-      _keptScreens[key] = terminal.terminal;
-      while (_keptScreens.length > _keptScreenLimit) {
-        _keptScreens.remove(_keptScreens.keys.first);
-      }
-      _keepScreen(key, terminal);
+    if (terminal != null) {
+      terminal.removeListener(notifyListeners);
+      if (keepScreen) _keepScreenOf(pane, terminal);
+      if (sendClose) await terminal.close();
+      terminal.dispose();
     }
-    if (sendClose) await terminal.close();
-    terminal.dispose();
+    // Another account's agent: its window goes with its terminal, once the close has left on it.
+    await _sharedAgents.close(pane);
   }
+
+  /// [terminal]'s screen as the reader left it, for the next time [pane]'s agent opens in this run
+  /// — see [_keptScreens], and [_keptScreenStore] for one opened again after those three have
+  /// moved on. Another account's screen stays in [_keptScreens] only (#5592).
+  void _keepScreenOf(TerminalPane pane, TerminalSession terminal) {
+    final agentId = pane.agentId;
+    if (agentId == null || !terminal.hasRenderedFrame) return;
+    final key = '${pane.machineId}/$agentId';
+    _keptScreens.remove(key);
+    _keptScreens[key] = terminal.terminal;
+    while (_keptScreens.length > _keptScreenLimit) {
+      _keptScreens.remove(_keptScreens.keys.first);
+    }
+    if (!terminal.guest) _keepScreen(key, terminal);
+  }
+
+  // ── another account's agents (#5592) ────────────────────────────────────────────────────────────
+
+  /// The most windows to other accounts' agents the phone holds at once, each a connection of its
+  /// own to one of the account's computers: the pane shown longest ago gives its window up first,
+  /// and opens it again when shown. A shared agent is never warmed ([warmAgentPane]).
+  static const sharedWindowsMax = 4;
+
+  late final _sharedAgents = SharedAgents(
+    max: sharedWindowsMax,
+    letGo: (pane) => _detachSession(pane, sendClose: true),
+    onGone: _dropSharedChat,
+  );
+
+  /// Where [pane]'s window to another account's agent stands: null for the account's own agent,
+  /// and for a pane whose window was let go to make room, which opens it again when shown.
+  SharedWindowStatus? sharedWindowStatus(TerminalPane pane) =>
+      _sharedAgents.statusOf(pane);
+
+  /// Whether [pane]'s terminal on another account's agent may not be typed into: a read grant, a
+  /// computer that carries it read only, write the owner took back, or no window live yet.
+  bool sharedPaneReadOnly(TerminalPane pane) =>
+      _sharedAgents.of(pane)?.readOnly ?? true;
+
+  /// What [pane] says once its share ended: `Sharing ended` or `Access removed`.
+  String? sharedEndedText(TerminalPane pane) => _sharedAgents.endedTextOf(pane);
+
+  /// The Desktop's line for a shared pane whose owner is out of reach (`shared_harness_panel.dart`).
+  static const _sharedAwayLine = 'Waiting for the owner to reconnect.';
+
+  /// A connection of its own to one of the account's computers, for one shared pane: as the pool's
+  /// reach them ([_ensurePool]), outside the pool, and isolated ([WsConn.isolated]).
+  WsConn _dialShared(
+    String machineId, {
+    required FutureOr<void> Function(Map<String, dynamic> event) onEvent,
+    required void Function(ConnectionStatus status) onStatus,
+    required Future<void> Function(Uint8List localFrame) onBinary,
+  }) => WsConn(
+    wsBaseUrl: config.wsBaseUrl,
+    autonomousEnv: _autonomousEnv,
+    machineId: machineId,
+    accessTokenProvider: _socketToken,
+    clientBuild: kIsWeb || kUnderTest ? null : runningClientBuild,
+    relayCodecs: viewer.relayCodecs,
+    onAuthFailure: _signedOutAtRuntime,
+    onEvent: onEvent,
+    onStatus: onStatus,
+    isolated: true,
+  )..onBinaryFrame = onBinary;
+
+  /// The account's own computers that may carry another account's harness, in the machine list's
+  /// order: on, linked and none a team computer. Another account's machines are never in
+  /// [machines] ([_applySharedMachines]).
+  List<String> _carryingComputers() => [
+    for (final machine in machines)
+      if (machineStates[machine.machineId] case final state?
+          when machine.sessionKind != 'team' &&
+              state.nodeOnline == true &&
+              !state.needsLink)
+        machine.machineId,
+  ];
+
+  /// The grant [agentId] on another account's [machineId] is shared with this one under, as the
+  /// shares last said.
+  SharedHarness? _sharedGrant(String machineId, String? agentId) {
+    for (final grant in _sharedStates[machineId]?.machine.shares ?? const []) {
+      if (grant.agentId == agentId) return grant;
+    }
+    return null;
+  }
+
+  /// [_attachSession] for another account's agent, the Desktop native's way
+  /// (`desktop/lib/sharing/shared_harness_panel.dart`): never the owner's machine, but a window of
+  /// the pane's own through one of the account's computers, whose Share relay holds the observer
+  /// socket ([SharedWindow]). Its session is built once the window is live, read only as the window
+  /// then says ([_sharedWindowChanged]).
+  Future<void> _attachShared(TerminalPane pane) async {
+    final held = _sharedAgents.of(pane);
+    if (held != null) {
+      _sharedAgents.shown(pane);
+      if (held.status == SharedWindowStatus.live) {
+        await _openSharedSession(pane, held);
+      }
+      return;
+    }
+    final grant = _sharedGrant(pane.machineId, pane.agentId);
+    if (grant == null) return;
+    late final SharedWindow window;
+    window = SharedWindow(
+      ownerMachineId: pane.machineId,
+      grant: grant,
+      computers: _carryingComputers,
+      dial: _sharedWindowDialForTest ?? _dialShared,
+      onChanged: () => _sharedWindowChanged(pane, window),
+      onFrame: (type, payload) async {
+        if (type != _sharedChatEvents && type != _sharedChatGap) {
+          await pane.session?.handleFrame(type, payload);
+        } else if (identical(_sharedAgents.of(pane), window)) {
+          // The agent's chat, never its terminal's.
+          if (type == _sharedChatEvents) {
+            _ingestSharedChat(pane, payload);
+          } else {
+            _sharedChatGapped(pane, payload);
+          }
+        }
+      },
+      onBinary: (frame) => _sharedBinary(pane, frame),
+      askTerminal: () => _reopenSharedPane(pane),
+      onShareChanged: () => _sharedShareChanged(pane, window),
+    );
+    await _sharedAgents.add(pane, window);
+  }
+
+  /// What [window]'s status does to [pane]'s terminal, as the Desktop's shared pane: live opens it,
+  /// read only if the window says so; anything else keeps its screen and says why.
+  void _sharedWindowChanged(TerminalPane pane, SharedWindow window) {
+    if (_disposed || !identical(_sharedAgents.of(pane), window)) return;
+    final terminal = pane.session;
+    switch (window.status) {
+      case SharedWindowStatus.live:
+        if (terminal == null) {
+          unawaited(_openSharedSession(pane, window));
+        } else if (terminal.readOnly != window.readOnly) {
+          // The owner took write back (`WRITE_REMOVED`), or a computer carries it otherwise than
+          // the last: a session for what it allows now.
+          _restartSharedSession(pane, window);
+        } else {
+          _reopenSharedPane(pane);
+        }
+        final agentId = pane.agentId;
+        final chat = agentId == null
+            ? null
+            : chatConversations.sharedOf(pane.machineId, agentId);
+        if (chat != null) _followSharedChat(window, chat);
+      case SharedWindowStatus.ended:
+        terminal?.transportLost(window.endedText!);
+        _dropSharedChat(pane);
+      case SharedWindowStatus.connecting ||
+          SharedWindowStatus.ownerAway ||
+          SharedWindowStatus.noComputer:
+        terminal?.transportLost(_sharedAwayLine);
+    }
+    notifyListeners();
+  }
+
+  /// [pane]'s session on its live [window]: watching, and typing only once a person takes and the
+  /// window says the grant may ([_armOpen]). Its screen is kept in memory only ([_keepScreenOf]).
+  Future<void> _openSharedSession(
+    TerminalPane pane,
+    SharedWindow window,
+  ) async {
+    final agentId = pane.agentId;
+    if (_disposed ||
+        agentId == null ||
+        pane.session != null ||
+        !allPanes.contains(pane)) {
+      return;
+    }
+    final key = '${pane.machineId}/$agentId';
+    final terminal = TerminalSession(
+      machineId: pane.machineId,
+      agentId: agentId,
+      agentName: window.grant.name,
+      engineId: window.grant.engine,
+      scrollMemory: _scrollMemoryFor(key),
+      readOnly: window.readOnly,
+      guest: true,
+      takeover: false,
+      send: window.sendFrame,
+      sendBinary: (frame) async {
+        final bytes = encodeTerminalLocal(frame);
+        return bytes != null && await window.sendBinary(bytes);
+      },
+      onOpenStalled: window.forceReconnect,
+      lastHeardFromMachine: () => window.lastHeardAt,
+      onLeaseLapsed: () => _reopenSharedPane(pane),
+    );
+    pane.session = terminal;
+    // Built in a pocket: no beat until the way back, as every other session ([handleAppPaused]).
+    if (_pausedAt != null) _pocketTerminal(pane);
+    final kept = _keptScreens.remove(key);
+    if (kept != null) terminal.seedScreen(kept);
+    // Before the page hears of the change: its bar reads [SharedWindow.terminalStopped].
+    terminal.addListener(() => _sharedTerminalChanged(window, terminal));
+    terminal.addListener(notifyListeners);
+    notifyListeners();
+    await terminal.open(waitForViewportSize: true);
+  }
+
+  /// What [terminal]'s change tells its [window] (Desktop `SharedTerminalWatch._update`): it runs,
+  /// or the owner's machine answered that it does not — a stream it closed with a reason, a refused
+  /// open (Desktop `sharedTerminalStopped`). A lost connection is no answer: the bar says
+  /// Reconnecting for it. Anything else leaves the window's word as it was.
+  void _sharedTerminalChanged(SharedWindow window, TerminalSession terminal) {
+    switch (terminal.status) {
+      case TerminalSessionStatus.controlling:
+        window.terminalStopped = false;
+      case TerminalSessionStatus.error when !terminal.lostWithTransport:
+      case TerminalSessionStatus.closed when terminal.errorMessage != null:
+        window.terminalStopped = true;
+      default:
+        break;
+    }
+  }
+
+  /// Whether [pane]'s owner's terminal answered that it is not running, across the asks for it
+  /// again ([SharedWindow.terminalStopped]).
+  bool sharedTerminalStopped(TerminalPane pane) =>
+      _sharedAgents.of(pane)?.terminalStopped ?? false;
+
+  /// [pane]'s session again, as [window] now says it may type, on the same window: the stream the
+  /// last one held went with what changed.
+  void _restartSharedSession(TerminalPane pane, SharedWindow window) {
+    final old = pane.session;
+    pane.session = null;
+    if (old != null) {
+      old.removeListener(notifyListeners);
+      _keepScreenOf(pane, old);
+      old.dispose();
+    }
+    unawaited(_openSharedSession(pane, window));
+  }
+
+  /// [pane]'s stream opened again, politely, if it died on a live window: in front only, as every
+  /// other reopen nobody asked for ([_attachPendingPanes]).
+  void _reopenSharedPane(TerminalPane pane) {
+    final terminal = pane.session;
+    if (_pausedAt != null ||
+        terminal == null ||
+        _sharedAgents.of(pane)?.status != SharedWindowStatus.live) {
+      return;
+    }
+    _armOpen(terminal, pane.machineId, AttachIntent.automatic);
+    unawaited(terminal.reopen());
+  }
+
+  /// [_openPaneFor] for another account's agent: arriving opens again only a stream that died and
+  /// takes nothing; a person's take takes, on a window that may type, as the own agent's take does.
+  Future<void> _openSharedPaneFor(
+    TerminalPane pane,
+    AttachIntent intent,
+  ) async {
+    final terminal = pane.session;
+    final window = _sharedAgents.of(pane);
+    if (window == null) {
+      // Ended with its share gone from the shares: so it stays, until the share is back.
+      if (_sharedAgents.statusOf(pane) == SharedWindowStatus.ended &&
+          _sharedGrant(pane.machineId, pane.agentId) == null) {
+        return;
+      }
+      // Its window let go to make room, closed by a sign-out its pane outlived, or its share back:
+      // from the start.
+      await _restartSharedPane(pane);
+      return;
+    }
+    if (terminal == null) {
+      await _attachSession(pane, intent: intent);
+      return;
+    }
+    _sharedAgents.shown(pane);
+    if (intent != AttachIntent.takeControl) {
+      _reopenSharedPane(pane);
+      return;
+    }
+    if (window.status != SharedWindowStatus.live || terminal.readOnly) return;
+    if (terminal.watching) {
+      _armOpen(terminal, pane.machineId, intent);
+      await terminal.reopen(force: true);
+    } else if (terminal.status == TerminalSessionStatus.opening) {
+      // Rides the open still out, as an own agent's take does.
+      if (terminal.streamId == null) {
+        _armOpen(terminal, pane.machineId, intent);
+      }
+    } else if (terminal.status != TerminalSessionStatus.controlling &&
+        terminal.status != TerminalSessionStatus.resyncing) {
+      _armOpen(terminal, pane.machineId, intent);
+      await terminal.reopen();
+    }
+  }
+
+  /// A person's `Retry` on [pane], whose share ended while its grant is still listed (desktop panel
+  /// `_retry`): from the start. Nothing for a pane that has not ended, or whose grant is gone.
+  Future<void> retrySharedPane(TerminalPane pane) async {
+    if (sharedWindowStatus(pane) != SharedWindowStatus.ended ||
+        _sharedGrant(pane.machineId, pane.agentId) == null) {
+      return;
+    }
+    await _restartSharedPane(pane);
+  }
+
+  /// [pane] from the start, on a window for its grant as it stands now (desktop panel `_restart`).
+  Future<void> _restartSharedPane(TerminalPane pane) async {
+    await _detachSession(pane, sendClose: false);
+    await _attachSession(pane, intent: AttachIntent.automatic);
+  }
+
+  /// The grant each shared window last saw in the shares, where it differs from the one it opened
+  /// under ([SharedWindow.grant]).
+  final _sharedGrantSeen = Expando<SharedHarness>('sharedGrantSeen');
+
+  /// Each shared pane's window against its grant as the shares now say (desktop panel
+  /// `didUpdateWidget`): a grant gone ends it; one whose id, owner key or permission changed since
+  /// the shares were last read opens it again, but for write taken back from a window that reads
+  /// already.
+  ///
+  /// ⚠️ **Against the last grant seen, not the one it opened under.** Write taken back, then the
+  /// shares saying read, then write given back: against the open's grant the last read changed
+  /// nothing, and the pane stayed View only.
+  void _syncSharedPanes() {
+    for (final pane in _sharedAgents.panes.toList()) {
+      final window = _sharedAgents.of(pane)!;
+      final was = _sharedGrantSeen[window] ?? window.grant;
+      final grant = _sharedGrant(pane.machineId, pane.agentId);
+      _sharedGrantSeen[window] = grant;
+      if (grant == null) {
+        // A share the carrying computer already said ended keeps its own word.
+        if (window.status == SharedWindowStatus.ended) continue;
+        appLog.info('share', 'pane: share gone from the shares');
+        final text = sharedEndText('SHARING_ENDED');
+        pane.session?.transportLost(text);
+        unawaited(_sharedAgents.end(pane, text));
+        continue;
+      }
+      final changed =
+          grant.id != was.id ||
+          grant.ownerPublicKey != was.ownerPublicKey ||
+          grant.permission != was.permission;
+      final readAlready =
+          !grant.canWrite &&
+          window.readOnly &&
+          window.status == SharedWindowStatus.live;
+      if (changed && !readAlready) {
+        appLog.info('share', 'pane: share changed; opening it again');
+        unawaited(_restartSharedPane(pane));
+      }
+    }
+  }
+
+  /// The carrying computer read [pane]'s share again on the owner's word, and it lets this account
+  /// type now (#5035): the shares are read again, and a window read under a grant that still says
+  /// write opens again, as write; the shares may say nothing new (desktop panel `_shareChanged`).
+  ///
+  /// Another account shapes that word, and each read costs the backend the whole shares list and
+  /// may reopen the pane: the first word from an owner's computer in a minute acts at once, and later
+  /// words that minute act once, at its end ([_sharesChangeMinutes]). The end's read is kept so
+  /// that control given back inside a held-back minute still reopens the pane as write, within the
+  /// minute and not at the 15-minute read.
+  void _sharedShareChanged(TerminalPane pane, SharedWindow window) {
+    if (_disposed || !identical(_sharedAgents.of(pane), window)) return;
+    final minute = _sharesChangeMinutes[pane.machineId];
+    if (minute == null) {
+      _sharesChangeRead(pane.machineId, {pane: window});
+    } else {
+      if (minute.held.isEmpty) {
+        appLog.info(
+          'share',
+          'pane: owner word capped; shares read at minute end',
+        );
+      }
+      minute.held[pane] = window;
+    }
+  }
+
+  /// How often an owner's computer's word ([_sharedShareChanged]) reads the shares, at most.
+  static const _sharesChangeEvery = Duration(minutes: 1);
+
+  /// Each owner's computer whose word read the shares within the last [_sharesChangeEvery], and
+  /// the panes whose word it held back since. In memory only; a key is a shared pane's machine, so
+  /// no more than the shares' 1,000 rows, and goes once its minute ends with nothing held.
+  final Map<String, ({Timer timer, Map<TerminalPane, SharedWindow> held})>
+  _sharesChangeMinutes = {};
+
+  /// The shares read again for [owner]'s word, and each pane in [told] whose window reads under a
+  /// grant that says write opens again; [owner]'s minute starts.
+  void _sharesChangeRead(String owner, Map<TerminalPane, SharedWindow> told) {
+    final held = <TerminalPane, SharedWindow>{};
+    _sharesChangeMinutes[owner] = (
+      timer: Timer(_sharesChangeEvery, () {
+        _sharesChangeMinutes.remove(owner);
+        if (held.isNotEmpty && !_disposed) _sharesChangeRead(owner, held);
+      }),
+      held: held,
+    );
+    api.sharesChanged();
+    _rereadMachines();
+    for (final MapEntry(key: pane, value: window) in told.entries) {
+      if (!identical(_sharedAgents.of(pane), window)) continue;
+      final grant = _sharedGrant(pane.machineId, pane.agentId);
+      if (grant != null && grant.canWrite && window.readOnly) {
+        unawaited(_restartSharedPane(pane));
+      }
+    }
+  }
+
+  /// The owners' minutes end with the account, or the app.
+  void _forgetSharesChangeMinutes() {
+    for (final minute in _sharesChangeMinutes.values) {
+      minute.timer.cancel();
+    }
+    _sharesChangeMinutes.clear();
+  }
+
+  /// The owner's terminal output for [pane], from its window.
+  Future<void> _sharedBinary(TerminalPane pane, Uint8List raw) async {
+    final terminal = pane.session;
+    if (terminal == null) return;
+    final frame = decodeTerminalLocal(raw);
+    if (frame == null) {
+      terminal.transportLost('Binary terminal frame could not be decoded');
+    } else if (terminal.streamId == frame.streamId) {
+      await terminal.handleBinary(frame);
+    }
+  }
+
+  // ── a shared agent's chat (#5676) ───────────────────────────────────────────────────────────────
+
+  static const _sharedChatRead = 'observer_chat_read';
+  static const _sharedChatSend = 'observer_chat_send';
+  static const _sharedChatEvents = 'observer_chat_events';
+  static const _sharedChatGap = 'observer_chat_gap';
+
+  /// [pane]'s chat with another account's agent, read and followed through the pane's window and
+  /// never the owner's machine: null unless the window is live, as there is nothing to read it on,
+  /// and the page says what the window says instead. Held in memory only, and only while the
+  /// window is ([_dropSharedChat]).
+  ChatConversation? sharedChat(TerminalPane pane) {
+    final window = _sharedAgents.of(pane);
+    final agentId = pane.agentId;
+    if (window == null ||
+        agentId == null ||
+        window.status != SharedWindowStatus.live) {
+      return null;
+    }
+    final held = chatConversations.sharedOf(pane.machineId, agentId);
+    if (held != null) return held;
+    // Claude Code's or Codex's alone (the page's `_sharedChatEngines`), neither of which streams its text.
+    final chat = chatConversations.openShared(
+      pane.machineId,
+      agentId,
+      (before) => _readSharedChat(window, agentId, before),
+    );
+    // Read as it opens ([ChatConversations.openShared]): on this open.
+    _sharedChatReadOn[chat] = window.opens;
+    return chat;
+  }
+
+  /// The open of its window ([SharedWindow.opens]) each shared chat last read its newest page on.
+  final _sharedChatReadOn = Expando<int>('sharedChatReadOn');
+
+  /// [chat]'s newest page read again as [window] opens again, whatever was read before: each open is a new observer on
+  /// the owner's machine, which follows the chat only from a read of its own and knows only the cursors it handed
+  /// out. A change on the same open (`WRITE_REMOVED`) reads nothing.
+  void _followSharedChat(SharedWindow window, ChatConversation chat) {
+    if (window.status != SharedWindowStatus.live ||
+        _sharedChatReadOn[chat] == window.opens) {
+      return;
+    }
+    _sharedChatReadOn[chat] = window.opens;
+    unawaited(chat.readNewest());
+  }
+
+  /// A page of [agentId]'s chat, asked of its owner through [window]. A carrying computer that
+  /// does not say it passes it ([SharedWindow.chat]) is not asked: the notice names the computer
+  /// to update, the person's own one from before shared chat ([SharedWindow.olderCarrier]) or the
+  /// owner's. One that does answers UNSUPPORTED for an owner's computer from before it. Neither
+  /// changes until the window opens again ([_followSharedChat]).
+  Future<ChatHistoryPage> _readSharedChat(
+    SharedWindow window,
+    String agentId,
+    String? before,
+  ) async {
+    if (!window.chat) {
+      final older = window.olderCarrier;
+      throw ChatUnavailable(
+        computer: older == null
+            ? null
+            : machineStates[older]?.machine.displayName ?? 'your computer',
+      );
+    }
+    final Map<String, dynamic> page;
+    try {
+      page = await window.request(_sharedChatRead, {
+        'agentId': agentId,
+        'before': ?before,
+      });
+    } catch (error) {
+      appLog.info('share', 'chat: read failed (${_sharedChatLogCode(error)})');
+      if (error is WsRequestFailure && error.code == 'UNSUPPORTED') {
+        throw const ChatUnavailable();
+      }
+      rethrow;
+    }
+    final events = page['events'];
+    if (events is! List) {
+      throw const FormatException('$_sharedChatRead: no events');
+    }
+    final older = page['before'];
+    return (
+      events: [
+        for (final event in events)
+          if (event is Map) event.cast<String, dynamic>(),
+      ],
+      hasMore: page['more'] == true,
+      oldestCursor: older is String ? older : null,
+    );
+  }
+
+  /// [text] sent to [pane]'s shared agent through its window, as its chat: null once the owner took
+  /// it, else the flash's words, the terminal's own for a refusal. Taking control first is the
+  /// page's.
+  Future<String?> sendSharedChat(TerminalPane pane, String text) async {
+    try {
+      final window = _sharedAgents.of(pane);
+      final agentId = pane.agentId;
+      if (window == null || agentId == null) {
+        throw StateError('shared window not live');
+      }
+      // As a read ([_readSharedChat]): a carrying computer that does not pass chat is not asked.
+      if (!window.chat) throw const ChatUnavailable();
+      final answer = await window.request(_sharedChatSend, {
+        'agentId': agentId,
+        'content': text.trimRight(),
+      });
+      if (answer['ok'] != true) {
+        throw const FormatException('$_sharedChatSend: no ok');
+      }
+      return null;
+    } catch (error) {
+      appLog.info('share', 'chat: not sent (${_sharedChatLogCode(error)})');
+      return switch (error) {
+        WsRequestFailure(code: 'VIEW_ONLY') => '✗ View only',
+        WsRequestFailure(code: 'NOT_HELD') => '✗ Typing is paused',
+        _ => '✗ not sent',
+      };
+    }
+  }
+
+  /// [pane]'s agent's live chat events from its window, into its chat if open; another agent's
+  /// are dropped.
+  void _ingestSharedChat(TerminalPane pane, Map<String, dynamic> payload) {
+    final agentId = pane.agentId;
+    final events = payload['events'];
+    if (agentId == null || payload['agentId'] != agentId || events is! List) {
+      return;
+    }
+    chatConversations.ingestShared(pane.machineId, agentId, [
+      for (final event in events)
+        if (event is Map) event.cast<String, dynamic>(),
+    ]);
+  }
+
+  /// The guest's computer dropped a page or a push of [pane]'s agent's chat to the window's budget, and says so at most
+  /// once a minute: its rows may miss what was dropped, so the newest page is read again and replaces them as it
+  /// lands. Another agent's gap, or one for a chat not open, reads nothing.
+  void _sharedChatGapped(TerminalPane pane, Map<String, dynamic> payload) {
+    final agentId = pane.agentId;
+    if (agentId == null || payload['agentId'] != agentId) return;
+    final chat = chatConversations.sharedOf(pane.machineId, agentId);
+    if (chat != null) unawaited(chat.readNewest());
+  }
+
+  /// [pane]'s window went or ended: its chat, another account's transcript, is let go of at once.
+  void _dropSharedChat(TerminalPane pane) {
+    final agentId = pane.agentId;
+    if (agentId != null) chatConversations.dropShared(pane.machineId, agentId);
+  }
+
+  /// The shared chat codes the log may keep; another account shapes the rest.
+  static const _sharedChatCodes = {
+    'NOT_ALLOWED',
+    'VIEW_ONLY',
+    'NOT_HELD',
+    'INVALID',
+    'TOO_LARGE',
+    'UNAVAILABLE',
+    'BUSY',
+    'UNSUPPORTED',
+  };
+
+  static String _sharedChatLogCode(Object error) => switch (error) {
+    WsRequestFailure(:final code) when _sharedChatCodes.contains(code) => code,
+    WsRequestTimeout() => 'no answer',
+    // [SharedWindow.request]'s, unless live.
+    StateError() => 'not live',
+    ChatUnavailable() => 'not passed',
+    FormatException() => 'bad answer',
+    _ => 'other',
+  };
 
   /// ⌘; — the pane focused before this one.
   ///
@@ -9852,7 +12091,7 @@ class AppNotifier extends ChangeNotifier {
                 )
               : Swarm.defaultName,
         );
-        for (final item in (raw['panes'] as List).take(maxPanes)) {
+        for (final item in (raw['panes'] as List).take(deskMaxPanes)) {
           final entry = PaneLayoutEntry.fromJson(item);
           if (entry == null) continue;
           final key = '${entry.machineId}\u0000${entry.agentId}';
@@ -9957,6 +12196,14 @@ class AppNotifier extends ChangeNotifier {
         !machine.terminalNoTakeoverAvailable) {
       return;
     }
+    // In a pocket nobody asked either, and a stream opened there sends no heartbeat
+    // ([TerminalSession.pocket]): the daemon would close it 30 s later, and the next push (or the
+    // close itself, [TerminalSession.onLeaseLapsed]) open it again, on and on. This guards only
+    // this reattach, the one pushes repeat. The other automatic opens (a machine's recovery after
+    // it was away, a device showing an agent, a session reopening its own stream) are one-shot: a
+    // stream one of them opens in a pocket expires once and stays closed. The way back opens what
+    // is waiting ([_resumeBackgroundPolls]).
+    if (intent == AttachIntent.automatic && _pausedAt != null) return;
     final machineId = machine.machine.machineId;
     for (final pane in allPanes.toList()) {
       if (!panes.contains(pane) && pane.session == null) continue;
@@ -9993,6 +12240,10 @@ class AppNotifier extends ChangeNotifier {
 
   /// Reopen a dead stream in its existing session, keeping its rendered output.
   /// An already-lost stream needs no close addressed to its previous owner.
+  ///
+  /// ⚠️ **An automatic reattach lowers the claim too.** One armed for an open that never answered
+  /// (its socket dropped, the open failed or timed out) is still up on the dead session, and this
+  /// reopen, which nobody at the phone asked for, took a desktop's terminal with it.
   Future<void> _reattachPane(
     TerminalPane pane, {
     AttachIntent intent = AttachIntent.person,
@@ -10000,9 +12251,9 @@ class AppNotifier extends ChangeNotifier {
     if (!_canAttachPane(pane)) return;
     final session = pane.session;
     if (session == null) {
-      await _attachSession(pane, takeControl: intent == AttachIntent.person);
+      await _attachSession(pane, intent: intent);
     } else {
-      if (intent == AttachIntent.person) session.takeover = true;
+      _armOpen(session, pane.machineId, intent);
       await session.reopen();
     }
   }
@@ -10131,7 +12382,9 @@ class AppNotifier extends ChangeNotifier {
       case 'machines_changed':
         // The account's machine list changed somewhere: a machine created, renamed or deleted. The
         // payload is only a reason; the list itself is read again (once per machine socket it
-        // arrives on: concurrent reads share one).
+        // arrives on: concurrent reads share one). `harness_shares`: a harness was shared with
+        // this account or taken back, so that read reads the shares too, not 15 minutes later.
+        if (payload['reason'] == 'harness_shares') api.sharesChanged();
         _rereadMachines();
         return;
       case 'desk_changed':
@@ -10144,6 +12397,8 @@ class AppNotifier extends ChangeNotifier {
         // `lib/webWs.ts`). [PhoneDesk.noticeRevision] is what makes four
         // machines mean one GET.
         _desk.noticeRevision(payload['revision']);
+        // Also what a change of the account's experiments says, as revision 0 (backend/src/routes/experimentalSettings.ts).
+        _automaticSwitch?.changedElsewhere();
         return;
       case 'zoo_changed':
         // The account's daemons and eggs changed — an egg earned on a computer,
@@ -10161,9 +12416,20 @@ class AppNotifier extends ChangeNotifier {
         _wakeMachinesBackOnline(payload['statuses']);
         return;
       case 'machine_select_error':
-        _lastError =
-            'Machine selection failed: ${payload['error'] ?? 'unknown error'}';
-        _lastErrorRetryable = true;
+        if (payload['error'] == 'NOT_YOUR_MACHINE') {
+          // Removed from the account, or no longer shared with it: no redial brings it back, and
+          // its socket has stopped (WsConn._selectRefused). The account's list is read again so the
+          // machine leaves the list, its tabs and the cache it came from. Prod, 2026-10-28: a laptop
+          // removed in September was still selected every ~7 s.
+          _lastError =
+              '${machine.machine.displayName} is no longer on your account.';
+          _lastErrorRetryable = false;
+          unawaited(refreshMachines());
+        } else {
+          _lastError =
+              'Machine selection failed: ${payload['error'] ?? 'unknown error'}';
+          _lastErrorRetryable = true;
+        }
         machine.connectionStatus = ConnectionStatus.disconnected;
         break;
       case 'agent_synced':
@@ -10239,7 +12505,13 @@ class AppNotifier extends ChangeNotifier {
         break;
       case 'agent_deleted':
         final agentId = _eventAgentId(machine, event, payload);
-        if (agentId != null) await _removeAgent(machine, agentId);
+        if (agentId != null) {
+          await _removeAgent(machine, agentId);
+          // A stopped one's text waits for it to be resumed.
+          if (payload['retained'] != true) {
+            sentMessages.agentGone(machineId, agentId);
+          }
+        }
         // ⚠️ **`retained` is a stop, not a deletion — the desktop's rule.** The
         // daemon's `forgetSession` ends the live agent and keeps its work as a
         // stopped harness in the same breath, and says only this; the stopped
@@ -10250,10 +12522,10 @@ class AppNotifier extends ChangeNotifier {
           unawaited(_loadMachineData(machine, force: true));
         }
         break;
-      // An agent stopped and is waiting on the person. Ignored by this window
-      // until now, even though the daemon had already shaped the question for
-      // the dial — `sendCommander` is device-only, so it never came down this
-      // wire at all.
+      // An agent stopped and is waiting on the person. Over the relay since
+      // 2026-10-21 (cli core/questions.ts `sendRemote`); a daemon from before
+      // shaped it for the dial and its own computer only, so it never came
+      // down this wire.
       case 'commander_question':
         final agentId = _eventAgentId(machine, event, payload);
         if (agentId != null) {
@@ -10264,6 +12536,7 @@ class AppNotifier extends ChangeNotifier {
             now: DateTime.now(),
           );
           if (asked != null) {
+            sentMessages.questionAsked(machineId, agentId, asked.requestId);
             // The daemon re-announces an open question after a reconnect, and
             // on attaching to a turn that was already mid-dialog. Keep the
             // original clock in that case: this is the same wait continuing,
@@ -10288,6 +12561,7 @@ class AppNotifier extends ChangeNotifier {
         final agentId = _eventAgentId(machine, event, payload);
         final requestId = payload['requestId'];
         if (agentId != null) {
+          sentMessages.questionClosed(machineId, agentId, requestId);
           final open = machine.blockedAgents[agentId];
           // Only if it is the one being closed: a stale close must not wipe the
           // question that replaced it when a dialog advanced to its next page.
@@ -10302,6 +12576,19 @@ class AppNotifier extends ChangeNotifier {
             agentId: agentId,
           ), requestId: requestId is String ? requestId : null);
         }
+        break;
+      // Which questions the machine has open at all, said as an app connects,
+      // after each one still open (cli core/questions.ts `reannounceRemote`).
+      // One held here and not among them was answered while the phone was away.
+      case 'commander_questions_open':
+        final requestIds = payload['requestIds'];
+        if (requestIds is! List) return;
+        final open = requestIds.whereType<String>().toSet();
+        machine.blockedAgents.removeWhere(
+          (_, asked) => !open.contains(asked.requestId),
+        );
+        agentNotices.questionsOpen(machine.machine.machineId, open);
+        sentMessages.questionsOpen(machineId, open);
         break;
       case 'turn_started':
       case 'turn_heartbeat':
@@ -10319,6 +12606,11 @@ class AppNotifier extends ChangeNotifier {
             );
             // Live work, not a reconnect's replay: a harness resumed from here is back.
             if (event['replay'] != true) {
+              sentMessages.turnStarted(machineId, agentId);
+              agentNotices.turnStarted((
+                machineId: machine.machine.machineId,
+                agentId: agentId,
+              ));
               productResumes.worked(
                 _turnActivityKey(machine.machine.machineId, agentId),
               );
@@ -10334,12 +12626,25 @@ class AppNotifier extends ChangeNotifier {
         // agent first becomes busy. Expiry and turn end publish separately.
         if (!changed) return;
         break;
+      case 'message_outcome':
+        sentMessages.outcome(machineId, payload);
+        return;
       case 'turn_ended':
+        onTurnEnded?.call(machine.machine.machineId);
         final agentId = _eventAgentId(machine, event, payload);
         if (agentId != null) {
+          sentMessages.turnEnded(
+            machineId,
+            agentId,
+            replay: event['replay'] == true,
+          );
           // The answer just landed — the moment a recency sort should follow.
           machine.agentActivityAt[agentId] = DateTime.now();
-          _cancelTurnActivity(machine.machine.machineId, agentId);
+          _cancelTurnActivity(
+            machine.machine.machineId,
+            agentId,
+            keepDialog: true,
+          );
           _announceTurnEnd(machine, agentId, event, payload);
         } else {
           final sessionId = _eventSessionId(event, payload);
@@ -10348,6 +12653,11 @@ class AppNotifier extends ChangeNotifier {
           }
         }
         break;
+      // The recap that follows a turn's end. Nothing here draws it: it says
+      // how loudly that end tells.
+      case 'turn_summary':
+        _announceTurnTier(machine, event, payload);
+        return;
       // A program in a harness's pane opened a page (Claude Code's `/login`) while this phone was the one
       // typing there (cli core/terminals/browser.ts): it opens on this phone. Nothing here to redraw.
       case 'browser_open':
@@ -10399,7 +12709,7 @@ class AppNotifier extends ChangeNotifier {
       id: _nextPaneId++,
       machineId: session.machineId,
       agentId: session.agentId,
-    )..session = session;
+    )..session = (session..sent = sentMessages);
     panes.add(pane);
     focusedPaneId = pane.id;
     session.addListener(notifyListeners);
@@ -10467,7 +12777,8 @@ class AppNotifier extends ChangeNotifier {
       machine.agents.where((a) => a.id == agentId).firstOrNull;
 
   /// One agent's turn ended: tell the person as the dial would — see
-  /// `notify/done_notice.dart` for when that is a tap, a mark or a notice.
+  /// `notify/done_notice.dart` for when that is a tap, a mark or a notice —
+  /// once the daemon's `turn_summary` says how loudly ([_announceTurnTier]).
   void _announceTurnEnd(
     MachineState machine,
     String agentId,
@@ -10477,7 +12788,7 @@ class AppNotifier extends ChangeNotifier {
     final agent = _knownAgent(machine, agentId);
     if (agent == null) return;
     final who = _noticeAgent(machine, agent);
-    agentNotices.turnEnded(
+    agentNotices.turnEndedAwaitingTier(
       who,
       turnEndFrom(
         event,
@@ -10487,7 +12798,26 @@ class AppNotifier extends ChangeNotifier {
             ?.turnReply,
       ),
       watching: () => _watchedAgent == who.ref,
+      dialogOpen: machine.blockedAgents[agentId]?.dialog != null,
+      failed: event['error'] != null || payload['error'] != null,
     );
+  }
+
+  /// The recap after a turn's end, with how loudly the daemon says it tells
+  /// (`tier`, cli `services/recaps.ts`): the turn waiting for it is announced
+  /// now. A daemon that decides none sends its recap without one, and the old
+  /// rule goes at once.
+  void _announceTurnTier(
+    MachineState machine,
+    Map<String, dynamic> event,
+    Map<String, dynamic> payload,
+  ) {
+    final agentId = _eventAgentId(machine, event, payload);
+    if (agentId == null) return;
+    agentNotices.tierDecided((
+      machineId: machine.machine.machineId,
+      agentId: agentId,
+    ), noticeTierFrom(payload['tier']));
   }
 
   /// An agent stopped to ask the person something — see
@@ -10499,7 +12829,8 @@ class AppNotifier extends ChangeNotifier {
     agentNotices.questionAsked(
       who,
       requestId: asked.requestId,
-      prompt: asked.prompt,
+      prompt: asked.line,
+      atLimit: asked.limitMenu != null,
       watching: () => _watchedAgent == who.ref,
     );
   }
@@ -10541,8 +12872,8 @@ class AppNotifier extends ChangeNotifier {
     // phone runs no code, so every `desk_changed` sent while it was away
     // reached a socket nobody was listening on: without this the tabs would be
     // whatever they were when the phone went into a pocket, until something
-    // else happened to change them.
-    unawaited(_desk.refresh());
+    // else happened to change them. And the safety net is armed again.
+    unawaited(_desk.resume());
     if (status == AppStatus.authenticated) {
       // The device key log too: a `device_keys_changed` sent while the phone was away reached nobody
       // — and this phone's key goes into it if the boot could not put it there.
@@ -10551,10 +12882,66 @@ class AppNotifier extends ChangeNotifier {
       // went to their computer to sign it in.
       _rereadMachinesWhileDeaf();
       _startDeafPoll();
+      if (currentUser == null) unawaited(_loadProfile());
     }
     // The zoo too, for the same reason: a `zoo_changed` sent while the phone
     // was in a pocket reached nobody.
     if (status == AppStatus.authenticated) unawaited(zoo.refresh());
+    // Only back from a pocket: a moment on the app switcher (`inactive`) stopped nothing.
+    if (pausedAt != null) {
+      for (final pane in allPanes) {
+        pane.session?.backFromPocket();
+      }
+      // Another account's windows ask at once what waited, and a stream the owner closed while
+      // the pocket sent no heartbeat opens again.
+      _sharedAgents.resume();
+      for (final pane in _sharedAgents.panes.toList()) {
+        _reopenSharedPane(pane);
+      }
+    }
+    if (pausedAt != null && status == AppStatus.authenticated) {
+      _resumeBackgroundPolls();
+      _quickenMachineReads();
+    }
+  }
+
+  /// Back from a pocket: the periodic reads [handleAppPaused] stopped start again, each with one
+  /// read now — and never a second beside a read this return already makes.
+  ///
+  /// - **Agent lists**, per connected machine: the safety net's tick, at once. It reads now a list
+  ///   older than its interval and waits for a fresher one to come due ([_agentSyncTick]) — a list
+  ///   costs the machine a second or two of the queue its keystrokes wait in. A socket lost while
+  ///   away is not connected yet, and reads its whole list when it is ([_onConnectionStatus]).
+  ///   Its silence watch starts again beside it, going on from the probe timeouts it counted, and
+  ///   takes its first look a minute on ([_checkSilence]).
+  /// - **An offline machine something waits on**: its poll, unless the machine list is being read
+  ///   again already ([_rereadMachinesWhileDeaf], above), which answers the same question.
+  /// - **The key watch**: only started again — the device log was just read ([handleAppResumed]'s
+  ///   `ensureRegistered`).
+  /// - **Terminals**, per connected machine: what the daemon closed while the pocket sent no
+  ///   heartbeat is opened again.
+  void _resumeBackgroundPolls() {
+    final now = syncClock();
+    for (final machine in machineStates.values.toList()) {
+      final machineId = machine.machine.machineId;
+      if (machine.connectionStatus == ConnectionStatus.connected) {
+        _startAgentSyncTimer(machineId);
+        _agentSyncTick(machineId, now);
+        // A terminal whose lease ran out in the pocket was closed there, on a socket that stayed
+        // up — so no redial puts it back ([_redialSocketsSilentSince]). Opened again now, as any
+        // other reattach: no takeover ([_attachPendingPanes]).
+        _attachPendingPanes(machine, intent: AttachIntent.automatic);
+      }
+      if (machine.nodeOnline == false &&
+          machine.pendingOfflineAgentId != null &&
+          !_offlineRetryTimers.containsKey(machineId)) {
+        _startOfflineRetry(machine);
+        if (_machineReread == null) unawaited(_pollOfflineMachine(machineId));
+      }
+    }
+    if (machineStates.values.any((m) => m.keyAwaitedSince != null)) {
+      _armKeyWatch();
+    }
   }
 
   /// The app went into a pocket: stop the reads that only make sense in front
@@ -10563,12 +12950,25 @@ class AppNotifier extends ChangeNotifier {
   ///
   /// And write the machine cache now ([_keepMachineCache]): this is the last moment the app is sure
   /// to run, since closing it from the app switcher starts by sending it here.
+  ///
+  /// Product usage takes the pocket from its own watch ([_productLifecycleChanged]).
   void handleAppPaused() {
     // The first pause of this time away: a second without a resume between (the OS repeating
     // itself) does not move the moment the phone actually left.
     _pausedAt ??= DateTime.now();
     _desk.pause();
     _stopDeafPoll();
+    // And every other read on a timer: Android keeps an app in a pocket running, and it would go on
+    // asking — the agent lists, an offline machine, the device log while a key is awaited. A read
+    // already under way still lands. [handleAppResumed] starts them again ([_resumeBackgroundPolls]).
+    _pauseBackgroundPolls();
+    // The terminals' heartbeats too: each keeps a lease for a screen nobody is looking at. The way
+    // back beats at once and reopens what the daemon closed meanwhile ([_resumeBackgroundPolls]).
+    for (final pane in allPanes) {
+      _pocketTerminal(pane);
+    }
+    // Another account's windows ask nothing, and dial nothing, until the way back.
+    _sharedAgents.pause();
     // A socket waiting on a machine that is off stops dialling it while nobody is looking;
     // [handleAppResumed]'s reconnectAll asks again the moment the phone is back
     // ([WsConn.pauseParkedRecheck]).
@@ -10577,11 +12977,46 @@ class AppNotifier extends ChangeNotifier {
     }
     // The agents this run learned between lists, for the next launch — see [_keepMachineCache].
     _keepMachineCache();
-    _sendMeasurementBeforeBackground();
   }
 
   /// When the app last went into the background ([handleAppPaused]); null while it is in front.
   DateTime? _pausedAt;
+
+  /// Stops this pane's terminal beat for the pocket ([TerminalSession.pocket]) — unless its
+  /// machine's CLI can only open a terminal by taking it. Nothing reopens one of those that its
+  /// lease closed without a person ([_attachPendingPanes]), so its beat keeps going, as before.
+  void _pocketTerminal(TerminalPane pane) {
+    if (stateOf(pane.machineId)?.terminalNoTakeoverAvailable != true) {
+      return;
+    }
+    pane.session?.pocket();
+  }
+
+  /// [handleAppPaused]'s half of [_resumeBackgroundPolls]: the timers go, what they counted stays
+  /// (timeouts, a poll in flight) — a pocket is not the machine going.
+  void _pauseBackgroundPolls() {
+    for (final timer in _agentSyncTimers.values) {
+      timer.cancel();
+    }
+    _agentSyncTimers.clear();
+    for (final hold in _agentSyncHolds.values) {
+      hold.cancel();
+    }
+    _agentSyncHolds.clear();
+    for (final check in _silenceChecks.values) {
+      check.cancel();
+    }
+    _silenceChecks.clear();
+    for (final timer in _offlineRetryTimers.values) {
+      timer.cancel();
+    }
+    _offlineRetryTimers.clear();
+    _offlineRetryEvery.clear();
+    _keyWatch?.cancel();
+    _keyWatch = null;
+    _machineReadsFast?.cancel();
+    _machineReadsFast = null;
+  }
 
   /// How long the app has to have been away before [handleAppResumed] stops trusting an open
   /// socket that heard nothing from its machine in that time.
@@ -10635,11 +13070,10 @@ class AppNotifier extends ChangeNotifier {
 
   /// The app lost the foreground for a moment — the app switcher, a system sheet. Nothing stops;
   /// only the machine cache is written ([_keepMachineCache]), because the switcher is where an app
-  /// is closed, and closing it there need not pass through [handleAppPaused] first. The queued
-  /// counts go now too, for the same reason ([_sendMeasurementBeforeBackground]).
+  /// is closed, and closing it there need not pass through [handleAppPaused] first. Product usage
+  /// sends its queued counts from its own watch ([_productLifecycleChanged]).
   void handleAppInactive() {
     _keepMachineCache();
-    _sendMeasurementBeforeBackground();
   }
 
   /// Whether leaving the screen sends the queued product counts ([ProductMeasurement
@@ -10648,8 +13082,8 @@ class AppNotifier extends ChangeNotifier {
   @visibleForTesting
   bool sendMeasurementBeforeBackground = !kUnderTest;
 
-  /// Counts kept in RAM are lost when iOS ends a suspended app; the minute's report may never come.
-  /// Never awaited: leaving the screen waits for nothing.
+  /// Counts kept in RAM are lost when iOS ends a suspended app; their 15-minute batch may never
+  /// come. Never awaited: leaving the screen waits for nothing.
   void _sendMeasurementBeforeBackground() {
     if (!sendMeasurementBeforeBackground) return;
     unawaited(productMeasurement.sendBeforeBackground());
@@ -10671,6 +13105,73 @@ class AppNotifier extends ChangeNotifier {
   @visibleForTesting
   Duration asleepMachinesListInterval = const Duration(seconds: 8);
 
+  /// The same read, when the account has no machine at all: the onboarding screen, the person at
+  /// their computer installing Harness. Its own poll went (#5313); this is the beat it had.
+  @visibleForTesting
+  Duration noMachineListInterval = const Duration(seconds: 5);
+
+  /// How long the reads a phone makes with no push to hear keep their beats above — the deaf poll,
+  /// and an offline machine's ([_startOfflineRetry]) — after the app comes to the front, a machine
+  /// goes to sleep or an agent is opened on one asleep ([_quickenMachineReads]). Then each reads
+  /// once a [machineReadsSlowInterval]: 88 reads in an idle hour with the one machine asleep, not
+  /// 900, and the person who just acted waits no more than the fast beat.
+  static const machineReadsFastFor = Duration(minutes: 2);
+  static const machineReadsSlowInterval = Duration(seconds: 60);
+
+  /// Running while the reads keep their fast beat; a timer, so an app the OS suspended does not
+  /// count its time away.
+  Timer? _machineReadsFast;
+
+  /// The beat a read whose fast beat is [fast] keeps now: [fast] in the window, then a minute — never
+  /// faster than [fast].
+  Duration _machineReadEvery(Duration fast) =>
+      _machineReadsFast != null ||
+          _fastReadHolds > 0 ||
+          fast > machineReadsSlowInterval
+      ? fast
+      : machineReadsSlowInterval;
+
+  /// Screens holding the fast beat ([holdFastMachineReads]).
+  int _fastReadHolds = 0;
+
+  /// The fast beat for as long as a screen is up, past [machineReadsFastFor]: onboarding's "go to
+  /// your computer", where installing Harness often takes longer and the person waits to see their
+  /// computer appear (`FastMachineReads`). Bounded by the screen; in a pocket the polls stop as
+  /// ever. The release moves nothing at once, as the window's end does not.
+  VoidCallback holdFastMachineReads() {
+    _fastReadHolds++;
+    _retuneMachineReads();
+    var released = false;
+    return () {
+      if (released) return;
+      released = true;
+      _fastReadHolds--;
+    };
+  }
+
+  /// The fast beat, for [machineReadsFastFor] from now; a poll at the slow one is set to it at once.
+  /// The window's end moves nothing: each poll takes the slow beat when it next sets itself again,
+  /// a minute after its last read.
+  void _quickenMachineReads() {
+    if (_disposed) return;
+    _machineReadsFast?.cancel();
+    _machineReadsFast = Timer(
+      machineReadsFastFor,
+      () => _machineReadsFast = null,
+    );
+    _retuneMachineReads();
+  }
+
+  void _retuneMachineReads() {
+    _retuneDeafPoll();
+    for (final machineId in [..._offlineRetryTimers.keys]) {
+      final every = _machineReadEvery(offlineRetryInterval);
+      if (_offlineRetryEvery[machineId] != every) {
+        _armOfflineRetry(machineId, every);
+      }
+    }
+  }
+
   Timer? _deafMachineListTimer;
   Future<void>? _machineReread;
 
@@ -10679,15 +13180,18 @@ class AppNotifier extends ChangeNotifier {
   Duration? _deafPollInterval;
   final Stopwatch _deafPollSince = Stopwatch();
 
-  /// How long the deaf poll waits between two reads: [asleepMachineListInterval] when the account's
+  /// How long the deaf poll waits between two reads, in [machineReadsFastFor]'s window:
+  /// [noMachineListInterval] with no machine at all, [asleepMachineListInterval] when the account's
   /// one machine is asleep, [asleepMachinesListInterval] when every one of several is, and
-  /// [deafMachineListInterval] otherwise — no machine at all, or one that is on but not connected
-  /// (still connecting, or waiting for its password).
+  /// [deafMachineListInterval] otherwise — one that is on but not connected (still connecting, or
+  /// waiting for its password). A minute after the window ([_machineReadEvery]).
   ///
   /// "Asleep" is what its row on the Computers screen says (`phoneMachineStatusOf`): the machine
   /// reported off. A machine with no state yet counts as not asleep — the slower, safer interval.
-  Duration _deafPollIntervalNow() {
-    if (machines.isEmpty) return deafMachineListInterval;
+  Duration _deafPollIntervalNow() => _machineReadEvery(_deafPollFastBeat());
+
+  Duration _deafPollFastBeat() {
+    if (machines.isEmpty) return noMachineListInterval;
     for (final machine in machines) {
       if (machineStates[machine.machineId]?.nodeOnline != false) {
         return deafMachineListInterval;
@@ -10781,6 +13285,8 @@ class AppNotifier extends ChangeNotifier {
 
   @override
   void dispose() {
+    _profileAgain?.cancel();
+    _productLifecycle.detach();
     launchMeasurement?.dispose();
     productConnections.dispose();
     productResumes.dispose();
@@ -10793,11 +13299,14 @@ class AppNotifier extends ChangeNotifier {
     _closedHistory.clear();
     _stopAccountTimers();
     _stopAllOfflineRetries();
+    _machineReadsFast?.cancel();
     _stopAllAgentSyncTimers();
     _forgetLaunchHold();
     _machineCacheSaveTimer?.cancel();
     _machineCacheSaveTimer = null;
     _clearAllTurnActivity();
+    _forgetSharesChangeMinutes();
+    unawaited(_sharedAgents.closeAll());
     for (final pane in allPanes) {
       pane.session?.removeListener(notifyListeners);
       pane.session?.dispose();
@@ -10806,7 +13315,14 @@ class AppNotifier extends ChangeNotifier {
       swarm.panes.clear();
     }
     sessionPreviews.dispose();
+    sentMessages.dispose();
     agentNotices.dispose();
+    _accounts?.dispose();
+    _automaticSwitch?.dispose();
+    for (final (follow, _) in _cloneFollows.values) {
+      follow.dispose();
+    }
+    _cloneFollows.clear();
     _desk.dispose();
     daemonHabits.dispose();
     individualArt.dispose();
@@ -10825,3 +13341,33 @@ final appStateProvider = Provider<AppNotifier>((ref) {
   app.bootstrap();
   return app;
 });
+
+/// Hands the app's lifecycle to [onChange] while attached. A plain observer, not an
+/// `AppLifecycleListener`, which asserts on the jumps between states that widget tests make; and
+/// none at all with no binding, as plain `test()`s build the app.
+class _LifecycleWatch with WidgetsBindingObserver {
+  _LifecycleWatch(this.onChange);
+
+  final void Function(AppLifecycleState) onChange;
+  bool _attached = false;
+
+  /// Returns the state the app is in, when the binding knows it.
+  AppLifecycleState? attach() {
+    try {
+      final binding = WidgetsBinding.instance..addObserver(this);
+      _attached = true;
+      return binding.lifecycleState;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void detach() {
+    if (!_attached) return;
+    _attached = false;
+    WidgetsBinding.instance.removeObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) => onChange(state);
+}

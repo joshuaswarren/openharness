@@ -1,41 +1,97 @@
 /** Disk checkpoints made only when closing a session, never by a resource sampler. */
-import { constants, existsSync } from 'node:fs'
+import { constants, existsSync, readdirSync, type Stats } from 'node:fs'
 import { lstat, open, rename, rm, type FileHandle } from 'node:fs/promises'
 import { createHash, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { env } from '../config/env.js'
-import { atomicWriteJson, engineKeepsTranscriptFile, type RegisteredSession } from './registry.js'
+import { engineKeepsTranscriptFile, type RegisteredSession } from './registry.js'
 import { controlTranscriptEvidence } from '../engines/transcriptBindings.js'
 import { IdentityReadUnavailable } from '../engines/kit/identityScan.js'
 import { nativeFileKey } from '../engines/kit/nativePaths.js'
-import { readPrivateStateFile, secureStateDirectory } from './secureState.js'
-import { sqliteReadAll } from './sqliteRead.js'
+import { hostPlatform } from '../engines/kit/windowsFiles.js'
+import { atomicWriteJson, readPrivateStateFile, requireWindowsStateFile, secureStateDirectory } from './secureState.js'
+import { readStorePages, utf8Bytes, type PageColumn } from './sqlitePage.js'
+import { sqliteReadAll, type SqliteRow } from './sqliteRead.js'
 import { hermesDbPath } from '../engines/hermes/contract.js'
+import { OPENCLAW_COLUMNS } from '../engines/openclaw/contract.js'
+import { openclawSessionDb } from './openclawStore.js'
 import { findResumedTranscript } from './sessionRepair.js'
+
+/**
+ * Whether a saved checkpoint file, [info] its lstat, can be reused as it is: a plain file with no second name. On
+ * POSIX it must be private (0600). NTFS reports no such mode (#4919: every write bit is set), so on Windows it is
+ * trusted by where it is: inside the state roots, reached through no link that leaves them.
+ */
+export function reusableCheckpointFile(path: string, info: Stats | null, platform: NodeJS.Platform = hostPlatform()): boolean {
+  if (!info?.isFile() || info.nlink !== 1) return false
+  if (platform !== 'win32') return (info.mode & 0o777) === 0o600
+  try { requireWindowsStateFile(path); return true } catch { return false }
+}
 
 export class SessionCheckpointError extends Error {
   readonly code = 'HISTORY_NOT_SAVED'
 }
 
+/** A column of the paged table `t`, by its name. */
+const column = (name: string): PageColumn => ({ as: name, sql: `t."${name.replace(/"/g, '""')}"` })
+
+/** How a conversation table is read: every column, or these, with their size. */
+type Paged = true | { columns: PageColumn[]; size: string }
+
+/**
+ * A conversation table's rows of this session, read in pages bounded by bytes (#4188): read whole against the 32 MiB
+ * reply limit, a longer conversation could not be checkpointed, so its session could not be closed. A page follows the
+ * table's primary key (its rowid when it declares none), so a row added between pages is still read. Each row holds
+ * exactly the selected columns, in their order. Null when a page is not answered or a row is over the row cap: a
+ * checkpoint holds every row or none.
+ */
+async function pagedRows(database: string, table: string, where: string, sessionId: string, paged: Paged): Promise<SqliteRow[] | null> {
+  const declared = await sqliteReadAll(database, 'SELECT name, pk FROM pragma_table_xinfo(?) WHERE hidden <> 1 ORDER BY cid', [table])
+  if (!declared.ok || !declared.rows.length) return null
+  const pk = declared.rows.filter((row) => Number(row.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map((row) => String(row.name))
+  const selected = paged === true ? declared.rows.map((row) => column(String(row.name))) : paged.columns
+  const read = await readStorePages(database, { table, where, params: [sessionId],
+    key: pk.length ? pk.map(column) : [{ as: 'rowid', sql: 't.rowid' }],
+    columns: selected.filter((c) => !pk.includes(c.as)), ...(paged !== true && { size: paged.size }) })
+  if (!read.ok || read.rows.some((row) => Number(row.page_big))) return null
+  return read.rows.map((row) => Object.fromEntries(selected.map((c) => [c.as, row[c.as]])))
+}
+
 /** Native SQLite files can have live WAL writers. Export this conversation's rows through a
- * read-only connection; never copy an incomplete .db or replace an engine's shared store. */
-async function databaseHistory(s: RegisteredSession): Promise<Record<string, unknown>> {
+ * read-only connection; never copy an incomplete .db or replace an engine's shared store. Null for an OpenClaw key its
+ * Gateway never wrote: there is nothing to save, and OpenClaw keeps its own store (OPENCLAW_STORE_KEPT). */
+async function databaseHistory(s: RegisteredSession): Promise<Record<string, unknown> | null> {
   let database: string
-  let selections: [string, string][]
+  /** Table and filter; a conversation table is paged, the others hold one row. */
+  let selections: [string, string, Paged?][]
   switch (s.engine) {
     case 'opencode': case 'kilo':
       database = s.engine === 'opencode' ? join(env.OPENCODE_DATA_DIR, 'opencode.db') : join(env.KILO_DATA_DIR, 'kilo.db')
-      selections = [['session', 'id = ?'], ['message', 'session_id = ?'],
-        ['part', 'message_id IN (SELECT id FROM message WHERE session_id = ?)']]
+      selections = [['session', 'id = ?'], ['message', 'session_id = ?', true],
+        ['part', 'message_id IN (SELECT id FROM message WHERE session_id = ?)', true]]
       break
     case 'hermes':
       database = hermesDbPath(s.hermesHome ?? env.HERMES_HOME)
-      selections = [['sessions', 'id = ?'], ['messages', 'session_id = ?']]
+      selections = [['sessions', 'id = ?'], ['messages', 'session_id = ?', true]]
       break
     case 'devin':
       database = join(env.DEVIN_HOME, 'sessions.db')
-      selections = [['sessions', 'id = ?'], ['message_nodes', 'session_id = ?']]
+      selections = [['sessions', 'id = ?'], ['message_nodes', 'session_id = ?', true]]
       break
+    case 'openclaw': {
+      const found = await openclawSessionDb(s.sessionId, { pid: s.processIdentity?.pid ?? 0, stateDir: s.openclawStateDir })
+      if (!found) throw new SessionCheckpointError('Could not read the saved conversation. The session has not been closed.')
+      if (!existsSync(found)) return null
+      database = found
+      // Every window the key has had, with each row as the reader reads it. A compressed row is kept as hex: JSON has
+      // no bytes. It is sized as twice its blob: sizing the hex itself would read every blob.
+      const events = OPENCLAW_COLUMNS.transcript_events
+      const columns = events.map((name) => name === 'event_zstd' ? { as: 'event_zstd_hex', sql: 'hex(t.event_zstd)' } : column(name))
+      const size = events.map((name) => name === 'event_zstd' ? '2 * coalesce(length(t.event_zstd), 0)' : `coalesce(${utf8Bytes(column(name).sql)}, 0)`).join(' + ')
+      selections = [['session_nodes', 'session_key = ?'], ['session_windows', 'session_key = ?'],
+        ['transcript_events', 'session_id IN (SELECT session_id FROM session_windows WHERE session_key = ?)', { columns, size }]]
+      break
+    }
     default: throw new SessionCheckpointError('This engine has no supported history checkpoint yet. The session is still open.')
   }
   // OpenCode 2 keeps a conversation in `session_v2` and `session_message`; the v1 tables stay in the same file with
@@ -45,15 +101,17 @@ async function databaseHistory(s: RegisteredSession): Promise<Record<string, unk
     const v2 = await sqliteReadAll(database, "SELECT name FROM sqlite_master WHERE type='table' AND name='session_v2';")
     const held = v2.ok && v2.rows.length ? await sqliteReadAll(database, 'SELECT id FROM session_v2 WHERE id = ?;', [s.sessionId]) : null
     if (!v2.ok || (held && !held.ok)) throw new SessionCheckpointError('Could not read the saved conversation. The session has not been closed.')
-    if (held?.rows.length) selections = [['session_v2', 'id = ?'], ['session_message', 'session_id = ?']]
+    if (held?.rows.length) selections = [['session_v2', 'id = ?'], ['session_message', 'session_id = ?', true]]
   }
   const tables: Record<string, unknown[]> = {}
-  for (const [table, where] of selections) {
-    const result = await sqliteReadAll(database, `SELECT * FROM ${table} WHERE ${where};`, [s.sessionId])
-    if (!result.ok || (table === selections[0][0] && result.rows.length !== 1)) {
+  for (const [table, where, paged] of selections) {
+    const rows = paged ? await pagedRows(database, table, where, s.sessionId, paged)
+      : await sqliteReadAll(database, `SELECT * FROM ${table} WHERE ${where};`, [s.sessionId]).then((read) => read.ok ? read.rows : null)
+    if (s.engine === 'openclaw' && table === selections[0][0] && rows?.length === 0) return null
+    if (!rows || (table === selections[0][0] && rows.length !== 1)) {
       throw new SessionCheckpointError('Could not read the saved conversation. The session has not been closed.')
     }
-    tables[table] = result.rows
+    tables[table] = rows
   }
   return { database, tables }
 }
@@ -78,24 +136,66 @@ type Checkpoint = {
 export class SessionCheckpointStore {
   constructor(private readonly directory = join(env.ADAPTER_DATA_DIR, 'session-checkpoints')) {}
 
-  private key(s: RegisteredSession): string {
-    return createHash('sha256').update(JSON.stringify([s.agentId, s.engine, s.codexHome ?? null, s.sessionId])).digest('hex')
+  /** Without the home: an agent carried into another home of its engine keeps its one checkpoint (#5661). Earlier
+   *  releases put the row's home in it. */
+  private key(s: RegisteredSession, home: string | null = null): string {
+    return createHash('sha256').update(JSON.stringify([s.agentId, s.engine, home, s.sessionId])).digest('hex')
   }
 
-  /** Exact files for this conversation only; no workspace or directory removal. */
+  private manifest(key: string): Checkpoint | null {
+    try { return JSON.parse(readPrivateStateFile(join(this.directory, `${key}.json`), 16384)) as Checkpoint } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      return null
+    }
+  }
+
+  /** Exact files for this conversation only; no workspace or directory removal. They are under the keys its row has: this
+   *  release's, and an earlier one's for a row with a home (`dropHome`). Nothing else in the folder is looked at: it keeps a
+   *  checkpoint of every harness ever closed, and the monitor asks for each harness every minute. */
   deletionFiles(s: RegisteredSession): string[] {
     if (!existsSync(this.directory)) return []
     secureStateDirectory(this.directory, false)
-    const key = this.key(s), manifest = join(this.directory, `${key}.json`)
-    const files = [join(this.directory, `${key}.screen.json`)].filter(existsSync)
-    if (!existsSync(manifest)) return files
-    const saved = JSON.parse(readPrivateStateFile(manifest, 16384)) as Checkpoint
-    if (saved.version !== 1 || saved.agentId !== s.agentId || saved.sessionId !== s.sessionId
-      || saved.engine !== s.engine || !previousFileSafe(saved.file) || !saved.file.startsWith(key + '-')) {
+    return [...new Set([this.key(s), this.key(s, s.codexHome ?? null)])].flatMap(key => {
+      const saved = this.ownManifest(key, s)
+      // The manifest last: it is what finds the others when a purge stops in between.
+      return [`${key}.screen.json`, ...(saved ? [saved.file, `${key}.json`] : [])].map(name => join(this.directory, name)).filter(existsSync)
+    })
+  }
+
+  private ownManifest(key: string, s: RegisteredSession): Checkpoint | null {
+    const saved = this.manifest(key)
+    if (saved && (saved.version !== 1 || saved.agentId !== s.agentId || saved.sessionId !== s.sessionId
+      || saved.engine !== s.engine || !previousFileSafe(saved.file) || !saved.file.startsWith(key + '-'))) {
       throw new Error('The saved checkpoint does not match this harness.')
     }
-    const history = join(this.directory, saved.file)
-    return [...files, ...(existsSync(history) ? [history] : []), manifest]
+    return saved
+  }
+
+  /** What an earlier release saved of this harness's conversations under its home takes the key without it. Asked before
+   *  the row goes to another home: the key is a hash, so nothing would find those files again. */
+  async dropHome(s: RegisteredSession): Promise<void> {
+    for (const sessionId of [s.sessionId, ...(s.earlierSessionIds ?? [])]) await this.rekey({ ...s, sessionId })
+  }
+
+  /** The new manifest is written first and the old one goes last: whatever stops it in between, a purge finds every file
+   *  by the row's two keys, and asked again it goes on. Of two checkpoints the last saved is kept. */
+  private async rekey(s: RegisteredSession): Promise<void> {
+    if (!s.codexHome) return
+    const from = this.key(s, s.codexHome), key = this.key(s), at = (name: string) => join(this.directory, name)
+    const old = this.ownManifest(from, s), kept = this.ownManifest(key, s)
+    const file = old?.file.replace(from, key)
+    const moves = !!old && (!kept || kept.file === file || kept.savedAt < old.savedAt)
+    if (old && moves) {
+      // The history this replaces goes while its manifest still names it.
+      if (kept && kept.file !== file) await rm(at(kept.file), { force: true })
+      if (kept?.file !== file) atomicWriteJson(at(`${key}.json`), { ...old, file }, 'trust')
+      if (existsSync(at(old.file))) await rename(at(old.file), at(file!))
+    }
+    const screen = at(`${from}.screen.json`), own = at(`${key}.screen.json`)
+    if (existsSync(screen)) await (moves || !existsSync(own) ? rename(screen, own) : rm(screen, { force: true }))
+    if (!old) return
+    if (!moves) await rm(at(old.file), { force: true })
+    await rm(at(`${from}.json`), { force: true })
   }
 
   async save(s: RegisteredSession, options: { screen?: string | null } = {}): Promise<void> {
@@ -109,9 +209,9 @@ export class SessionCheckpointStore {
     let committed = false
     let previous: Checkpoint | null = null
     try {
-      try { previous = JSON.parse(readPrivateStateFile(manifest, 16384)) as Checkpoint } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
-      }
+      // What cannot be moved stays where a purge finds it, and stops no close.
+      await this.rekey(s).catch(() => {})
+      previous = this.manifest(key)
       let source = s.transcriptPath ?? (s.engine === 'pi' && s.sessionId
         ? await findResumedTranscript('pi', s.sessionId, { cwd: s.cwd ?? undefined }) : null)
       const authority = s.sessionId && source && engineKeepsTranscriptFile(s.engine)
@@ -121,7 +221,7 @@ export class SessionCheckpointStore {
         // Save even when the native transcript is unchanged: a newly typed draft
         // belongs to the terminal, not to that transcript. Never submit it.
         atomicWriteJson(join(this.directory, `${key}.screen.json`), { version: 1, agentId: s.agentId,
-          sessionId: s.sessionId, savedAt: Date.now(), screen: options.screen })
+          sessionId: s.sessionId, savedAt: Date.now(), screen: options.screen }, 'trust')
       } }
       const checkpoint: Checkpoint = { version: 1, agentId: s.agentId, sessionId: s.sessionId,
         engine: s.engine, codexHome: s.codexHome ?? null, savedAt: Date.now(), source: null, file, bytes: 0 }
@@ -140,7 +240,7 @@ export class SessionCheckpointStore {
           throw new SessionCheckpointError('Could not save this terminal before closing it. Keep it open and try again.')
         }
         atomicWriteJson(temporary, { version: 1, agentId: s.agentId, sessionId: s.sessionId, engine: s.engine, cwd: s.cwd,
-          savedAt: checkpoint.savedAt, screen: options.screen })
+          savedAt: checkpoint.savedAt, screen: options.screen }, 'trust')
       } else if (engineKeepsTranscriptFile(s.engine)) {
         if (!source) {
           throw new SessionCheckpointError('The conversation file is unavailable. The session has not been closed.')
@@ -158,16 +258,15 @@ export class SessionCheckpointStore {
           authority!.verify(nativeFileKey(before))
           if (!before.isFile() || !Number.isSafeInteger(Number(before.size))) throw new IdentityReadUnavailable('the source transcript has an unconfirmed type or size')
           if (before.size === 0n) throw new SessionCheckpointError('This conversation is still being saved. Keep it open and try again shortly.')
-          const previousFile = previous?.file && previousFileSafe(previous.file)
-            ? await lstat(join(this.directory, previous.file)).catch(() => null) : null
+          const previousPath = previous?.file && previousFileSafe(previous.file) ? join(this.directory, previous.file) : null
+          const previousFile = previousPath ? await lstat(previousPath).catch(() => null) : null
           before = await input.stat({ bigint: true }).catch(() => { throw new IdentityReadUnavailable('the source transcript became unreadable') })
           authority!.verify(nativeFileKey(before))
           // Older manifests did not bind a copied descriptor. Rebuild those once;
           // subsequent quiet exits can reuse this exact, completely saved incarnation.
           if (previous?.version === 1 && previous.source === source && previous.sourceKey === nativeFileKey(before)
             && previous.sourceSize === Number(before.size) && previous.sourceCtime === String(before.ctimeNs)
-            && previousFile?.isFile() && previousFile.nlink === 1 && (previousFile.mode & 0o777) === 0o600
-            && previousFile.size === Number(before.size)) {
+            && previousPath && reusableCheckpointFile(previousPath, previousFile) && previousFile?.size === Number(before.size)) {
             authority!.verify(nativeFileKey(before))
             reuseCheckpoint = true
           } else {
@@ -184,7 +283,9 @@ export class SessionCheckpointStore {
         if (reuseCheckpoint) { authority!.verify(); saveScreen(); return }
       } else {
         const history = await databaseHistory(s)
+        if (!history) return
         const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+        // not a state file: a new O_EXCL temporary, renamed into place; the plan's follow-up moves it to the helper
         try { await handle.writeFile(JSON.stringify({ version: 1, sessionId: s.sessionId, engine: s.engine, ...history })) }
         finally { await handle.close() }
       }
@@ -199,11 +300,9 @@ export class SessionCheckpointStore {
       authority?.verify()
       saveScreen()
       // Publish only after data is durable. A failed save keeps the preceding checkpoint intact.
-      atomicWriteJson(manifest, checkpoint)
+      atomicWriteJson(manifest, checkpoint, 'trust')
       committed = true
-      if (previous?.file && previous.file !== file && previousFileSafe(previous.file)) {
-        await rm(join(this.directory, previous.file), { force: true }).catch(() => {})
-      }
+      if (previous?.file && previousFileSafe(previous.file)) await rm(join(this.directory, previous.file), { force: true }).catch(() => {})
     } catch (error) {
       if (error instanceof SessionCheckpointError || (error as { code?: unknown } | null)?.code === 'IDENTITY_UNAVAILABLE') throw error
       throw new SessionCheckpointError('Could not back up this conversation to disk. Check free space and try again; its existing history is kept.')

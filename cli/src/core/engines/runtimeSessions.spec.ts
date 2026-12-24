@@ -34,13 +34,13 @@ function result(context: RuntimeContext, operation: RuntimeOperation): RuntimeAn
 }
 function setup() {
   const s = session(), bindings = new Map([[s.agentId, s]])
-  const changed = vi.fn()
+  const changed = vi.fn(), saveVersion = vi.fn()
   const read = vi.fn(async (_engine: string, context: RuntimeContext, operation: RuntimeOperation) => result(context, operation))
   const sessions = createRuntimeSessions({ resolve: id => bindings.get(id) ?? [...bindings.values()].find(s => s.sessionId === id),
-    transport: { read, connected: vi.fn(), disconnected: vi.fn() }, changed })
+    transport: { read, connected: vi.fn(), disconnected: vi.fn() }, changed, saveVersion })
   active.push(sessions)
   const seed = () => sessions.read(s, { kind: 'records', records: [{ model: 'old', effort: 'low' }] })
-  return { s, bindings, changed, read, sessions, seed }
+  return { s, bindings, changed, saveVersion, read, sessions, seed }
 }
 afterEach(() => { active.splice(0).forEach(s => s.stop()); liveActive.splice(0).forEach(l => void l.stop()); vi.useRealTimers(); vi.restoreAllMocks() })
 
@@ -152,6 +152,23 @@ describe('core runtime profile authority', () => {
     expect(() => t.sessions.stage({ ...copy, sessionId: 'other' }, false, true)).toThrow('ENGINE_STALE_REPLY')
     expect(() => t.sessions.stage({ ...copy, agentId: 'other' }, false, true)).toThrow('ENGINE_STALE_REPLY')
     expect(() => t.sessions.stage({ ...copy, boundAt: 2 }, false, true)).toThrow('ENGINE_STALE_REPLY')
+  })
+
+  // A session launched with --effort starts at it, which outranks its settings' effortLevel: the engine reads its configured
+  // effort from what the core sends it (an agent of the 2026-11-11 rehearsal, launched at xhigh, was announced as running
+  // at high).
+  it('sends the engine the model and effort a session was launched with, and nothing for one launched with none', async () => {
+    const t = setup()
+    await t.sessions.read(t.s, { kind: 'config' })
+    expect(t.read.mock.calls[0]![1].session).not.toHaveProperty('launchModel')
+    t.s.launchModel = { model: 'opus', effort: 'xhigh' }
+    await t.sessions.read(t.s, { kind: 'config' })
+    expect(t.read.mock.calls[1]![1].session.launchModel).toEqual({ model: 'opus', effort: 'xhigh' })
+    expect(t.read.mock.calls[1]![1].session.launchModel).not.toBe(t.s.launchModel)
+    // On a grid its relaunch passes none of them (launchOverrides.ts), though the row keeps them for the move home.
+    t.s.gridLaunch = { model: 'qwen' } as never
+    await t.sessions.read(t.s, { kind: 'config' })
+    expect(t.read.mock.calls[2]![1].session).not.toHaveProperty('launchModel')
   })
 
   it('accepts a copy holding an older non-null version', async () => {
@@ -305,6 +322,19 @@ describe('core runtime profile authority', () => {
     expect(t.sessions.getState(t.s.agentId).model).toBe('different')
   })
 
+  // A confirmed switch is the session's effort, even one equal to what the settings filled (#1966 delta review).
+  it.each(['effort', 'profile'] as const)('a confirmed %s is no longer the settings\' effort', async confirmed => {
+    const t = setup()
+    t.read.mockImplementationOnce(async (_engine, context) => ({ ...result(context, { kind: 'config' }),
+      state: { ...context.state, effort: 'high', settingsEffort: 'high' } }))
+    await t.sessions.read(t.s, { kind: 'config' })
+    expect(t.sessions.getState(t.s.agentId).settingsEffort).toBe('high')
+    if (confirmed === 'effort') t.sessions.confirmEffort(t.s.sessionId, 'high')
+    else t.sessions.confirmControlProfile(profile(t.s, 'new', 'high'))
+    expect(t.sessions.getState(t.s.agentId).effort).toBe('high')
+    expect(t.sessions.getState(t.s.agentId)).not.toHaveProperty('settingsEffort')
+  })
+
   it('commits prepared live evidence only while its binding and control revision remain current', async () => {
     const t = setup(); await t.seed()
     const commit = await t.sessions.prepare(t.s, [{ model: 'new', effort: 'high', version: '2.1.210' }])
@@ -315,6 +345,20 @@ describe('core runtime profile authority', () => {
     t.sessions.cancelControl(t.s.agentId)
     expect(stale()).toBe(false)
     expect(t.sessions.getState(t.s.agentId).model).toBe('new')
+  })
+
+  // The version is written on the registry's row, which nothing else saves since a settled pass saves nothing (#5674).
+  it('asks for a save when an accepted answer changed the version, and for none when it did not', async () => {
+    const t = setup(); await t.seed()
+    expect(t.saveVersion).not.toHaveBeenCalled()
+    t.saveVersion.mockImplementation(() => { expect(t.s.cliVersion).toBe('2.1.210') })
+    const commit = await t.sessions.prepare(t.s, [{ version: '2.1.210' }])
+    expect(t.saveVersion).not.toHaveBeenCalled()
+    commit()
+    expect(t.saveVersion).toHaveBeenCalledOnce()
+    await t.sessions.read(t.s, { kind: 'records', records: [{ version: '2.1.210', effort: 'high' }] })
+    await t.sessions.read(t.s, { kind: 'config' })
+    expect(t.saveVersion).toHaveBeenCalledOnce()
   })
 
   it('keeps control confirmations, waiters, cancellation and debounced notifications in core', async () => {

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'finger_target.dart';
 import 'swarm_search_field.dart';
 
 import 'package:harness/shared/theme/app_icons.dart';
@@ -27,6 +28,7 @@ import '../state/app_state.dart';
 import '../state/swarm_navigation.dart';
 import '../state/session_content_search.dart';
 import '../state/session_activity.dart';
+import 'visible_tick.dart';
 import '../state/swarm_search.dart';
 import '../models/model_search_catalog.dart';
 import '../state/harness_sessions.dart'
@@ -38,6 +40,23 @@ import 'swarm_icon.dart';
 import 'swarm_search_preview.dart';
 import 'swarm_resource_preview.dart';
 import 'key_hints.dart';
+
+/// Only the palette lists conditional aliases; single hints stay usable everywhere.
+String? _paletteShortcut(BuildContext context, SwarmDestination row) {
+  final command = row.commandId;
+  if (command == null) return row.shortcut;
+  final bindings = (KeymapTheme.of(context)?.current ?? harnessDefaultKeymap)
+      .bindingsFor(KeymapContext.workspace)
+      .where((binding) => binding.command == command)
+      .toList();
+  if (!bindings.any((binding) => binding.outsideTerminal)) return row.shortcut;
+  return [
+    for (final binding in bindings.where((binding) => !binding.outsideTerminal))
+      describeKeyBinding(binding),
+    for (final binding in bindings.where((binding) => binding.outsideTerminal))
+      '${describeKeyBinding(binding)} (outside a terminal)',
+  ].join(' / ');
+}
 
 Future<SwarmSearchSelection?> showSwarmHistory(
   BuildContext context,
@@ -512,6 +531,37 @@ double swarmSearchResultsHeight(
     (search.selected != null && !search.canAccept ? 48 : 0);
 
 /// Shared harness search results, also used for commands and History.
+/// Whether choosing [row] only selects it, so that its preview's actions can be
+/// used: a machine or a signed-in phone or app in the Open Harness picker, an
+/// account, and Add machine in any '@' scope. The one rule for the workspace's choose path
+/// and a phone's pages.
+///
+/// On a phone (the web below [WorkspaceChrome.compactBelow]) the search's list
+/// and a row's preview are two pages, as an iPhone app's list and its detail.
+/// What a tap on a row does there:
+/// - A row that only selects drills in to its preview.
+/// - Every other row keeps doing what its tap does: a harness opens, a project
+///   lists its harnesses, an agent or a model is used, a store entry or a
+///   command runs. When it has a preview, a chevron at its end drills in.
+bool swarmSearchRowSelectsOnly(
+  SwarmSearchController search,
+  SwarmDestination row,
+) =>
+    (search.setupLayout && (row.isMachine || row.isAccountDevice)) ||
+    search.isAccountRow(row) ||
+    (row.isCreate && search.isMachineMode);
+
+/// Whether [row], once selected, has a preview a phone can drill in to. Not
+/// whether one shows now: an empty search selects nothing until a row is
+/// chosen, and choosing one is what the chevron does.
+bool swarmSearchRowHasDetails(
+  SwarmSearchController search,
+  SwarmDestination row,
+) =>
+    search.supportsPreview &&
+    search.previewVisible &&
+    (!row.isCreate || swarmSearchRowSelectsOnly(search, row));
+
 class SwarmSearchResults extends StatefulWidget {
   const SwarmSearchResults({
     super.key,
@@ -519,33 +569,36 @@ class SwarmSearchResults extends StatefulWidget {
     required this.onChoose,
     required this.onRefocus,
     this.sideBySideMinWidth = 800,
-    this.fitRows = false,
     this.terminal = false,
     this.bios = false,
     this.header,
     this.previewBuilder,
     this.showPreview = true,
+    this.onShowDetails,
     this.now = DateTime.now,
   });
   final SwarmSearchController search;
   final ValueChanged<SwarmSearchSelection> onChoose;
   final VoidCallback onRefocus;
   final double sideBySideMinWidth;
-
-  /// Let the overlay shrink to whole rows after its editor and hints have
-  /// taken their actual heights, including larger text and warning messages.
-  final bool fitRows;
   final bool terminal;
   final bool bios;
   final Widget? header;
   final Widget Function()? previewBuilder;
   final bool showPreview;
+
+  /// On a phone, where a row's preview is a page of its own: opens [row]'s
+  /// ([swarmSearchRowSelectsOnly]). Its rows end in a chevron, which on a row
+  /// that acts when tapped is the way to its details. Null — a wider window,
+  /// Desktop — draws the rows as they always were.
+  final ValueChanged<SwarmDestination>? onShowDetails;
   final DateTime Function() now;
   @override
   State<SwarmSearchResults> createState() => _SwarmSearchResultsState();
 }
 
-class _SwarmSearchResultsState extends State<SwarmSearchResults> {
+class _SwarmSearchResultsState extends State<SwarmSearchResults>
+    with WidgetsBindingObserver, VisibleTick<SwarmSearchResults> {
   // Keep a small set of recently built rows, not the whole search catalog.
   // A new highlight only changes two rows; their neighbors keep their widgets.
   // Query highlights listen within the text, leaving these controls intact.
@@ -613,11 +666,15 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
   /// The list is drawn in titled runs rather than as one list of rows.
   bool get _sectioned => search.isModelMode || _machineRows.isNotEmpty;
 
+  static String _headingKey(ModelSearchSection section) =>
+      'model-section:${section.label}';
+
   List<({int? index, String? heading, String? key})> get _modelRows {
     if (search.isMachineMode) return _machineRows;
     if (!search.isModelMode) return const [];
     final items = <({int? index, String? heading, String? key})>[];
     for (final section in ModelSearchSection.values) {
+      if (search.modelSectionHidden(section)) continue;
       final indices = [
         for (final (index, row) in search.rows.indexed)
           if (search.modelSection(row) == section) index,
@@ -636,7 +693,7 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
       items.add((
         index: null,
         heading: search.modelSectionLabel(section),
-        key: 'model-section:${section.label}',
+        key: _headingKey(section),
       ));
       items.addAll(
         indices.map((index) => (index: index, heading: null, key: null)),
@@ -648,40 +705,13 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
   double _modelItemHeight(({int? index, String? heading, String? key}) item) {
     if (!_desktopRows) return _rowHeight;
     final index = item.index;
-    if (index == null) return item.heading == null ? 8 : _modelHeadingHeight;
+    if (index == null) {
+      return item.heading != null ? _modelHeadingHeight : 8;
+    }
     // A shared model's row is two lines: its name, and the machine serving it under it.
     return search.modelRowNameEnd(search.rows[index]) != null
         ? _twoLineRowHeight
         : _rowHeight;
-  }
-
-  double _fittedHeight(
-    BoxConstraints constraints, {
-    required bool sideBySide,
-    required bool unavailable,
-  }) {
-    final hasPreview = widget.showPreview && search.hasPreview;
-    final stacked = hasPreview && !sideBySide;
-    if (stacked && search.resultsFromBottom) return constraints.maxHeight;
-    final available = stacked
-        ? (constraints.maxHeight - 8) * 5 / 11
-        : constraints.maxHeight;
-    final chrome = 16.0 + (unavailable ? 48 : 0);
-    final capacity = ((available - chrome) / _rowHeight).floor();
-    // A window too short for one row can only scroll a partial row.
-    if (capacity < 1) return constraints.maxHeight;
-    // Ten recent sessions plus the pinned New Harness row on a roomy screen.
-    // The measured capacity below still reduces this for smaller windows.
-    final maxRows = search.resultsFromBottom
-        ? 11
-        : widget.terminal
-        ? 9
-        : 12;
-    final count = hasPreview
-        ? capacity.clamp(1, maxRows)
-        : search.rows.length.clamp(1, capacity.clamp(1, maxRows));
-    final listHeight = chrome + count * _rowHeight;
-    return stacked ? 8 + listHeight * 11 / 5 : listHeight;
   }
 
   @override
@@ -709,6 +739,7 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
     if (oldWidget.search != search) {
       _activity.dispose();
       _activity = SessionActivityController(search.app)
+        ..seen = onScreen
         ..addListener(_activityChanged);
       _watchActivity();
       oldWidget.search.removeListener(_changed);
@@ -774,6 +805,16 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
       });
     }
   }
+
+  // The rows' activity is read only while the results can be seen.
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _activity.seen = onScreen;
+  }
+
+  @override
+  void onScreenChanged(bool onScreen) => _activity.seen = onScreen;
 
   void _activityChanged() {
     if (mounted) setState(() {});
@@ -844,6 +885,45 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
     if (index >= 0 && index != search.cursor) {
       search.move(index - search.cursor);
     }
+  }
+
+  /// A phone row's way to its details. A row that drills in when tapped draws
+  /// the chevron only as a sign of it; any other row gets a finger-sized
+  /// button, so that its tap can keep doing what it does.
+  Widget _detailsChevron(
+    SwarmDestination row, {
+    required bool drills,
+    required bool highlighted,
+  }) {
+    final glyph = Icon(
+      AppIcons.chevronRight,
+      size: 18,
+      color: highlighted ? DesktopChrome.selectionDetail : DesktopChrome.muted,
+    );
+    if (drills) {
+      return ExcludeSemantics(
+        child: SizedBox(
+          width: kFingerTarget - 14,
+          child: Center(child: glyph),
+        ),
+      );
+    }
+    return IconButton(
+      key: ValueKey('swarm-row-details:${row.id}'),
+      tooltip: 'Details for ${row.title}',
+      constraints: const BoxConstraints.tightFor(
+        width: kFingerTarget,
+        height: kFingerTarget,
+      ),
+      padding: EdgeInsets.zero,
+      // The list's compact density would take 4 px off a finger's target.
+      visualDensity: VisualDensity.standard,
+      onPressed: () {
+        _focusResult(row.id);
+        widget.onShowDetails?.call(row);
+      },
+      icon: glyph,
+    );
   }
 
   @override
@@ -926,15 +1006,14 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
               ? oneLine.clamp(48, double.infinity)
               : _twoLineRowHeight;
         }
+        // A phone's row is a finger tall, one line or two: its slot also
+        // holds the 2 px either side of a desktop row's fill.
+        if (workspaceIsCompact(context)) {
+          _rowHeight = math.max(_rowHeight, kFingerTarget + 4);
+        }
         _desktopRows = desktop;
         _modelHeadingHeight = scale.scale(12) * 1.45 + 12;
-        final height = widget.fitRows
-            ? _fittedHeight(
-                constraints,
-                sideBySide: sideBySide,
-                unavailable: unavailable,
-              )
-            : constraints.maxHeight;
+        final height = constraints.maxHeight;
         final compactAction =
             (sideBySide ? constraints.maxWidth / 2 : constraints.maxWidth) <
             380 * scale.scale(grid.AppType.monoSize) / grid.AppType.monoSize;
@@ -951,6 +1030,7 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
         final sectioned = _sectioned;
         Widget buildRow(BuildContext context, int index) {
           final row = search.rows[index];
+          final shortcut = _paletteShortcut(context, row);
           final selected = index == search.cursor;
           final highlighted = selected && !search.managing;
           final canSubmit = search.canSubmit(row);
@@ -959,8 +1039,23 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
           // Live display metadata is independent of the ranking snapshot.
           final activity = _activity.read(row);
           final activityAge = sessionActivityLabel(activity, widget.now());
+          // A phone's row ends in a chevron to its details, when it has any.
+          final details = widget.onShowDetails == null
+              ? null
+              : (
+                  drills: swarmSearchRowSelectsOnly(search, row),
+                  has: swarmSearchRowHasDetails(search, row),
+                );
+          // A row that acts when tapped has its details behind a button of
+          // its own, beside the tile: a dense tile's trailing slot is 40 px,
+          // short of a finger.
+          final detailsButton =
+              desktop && details != null && details.has && !details.drills
+              ? _detailsChevron(row, drills: false, highlighted: highlighted)
+              : null;
           final presentation = (
             row,
+            shortcut,
             selected,
             highlighted,
             canSubmit,
@@ -981,8 +1076,10 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
             activityAge,
             activity,
             row.isModel ? search.modelRowAction(row) : null,
+            row.isModel ? search.modelRowInUse(row) : null,
             row.isModel ? search.canSelectModel(row) : null,
             row.isModel ? search.canGetModel(row) : null,
+            details,
           );
           final previous = _rowWidgets.remove(row.id);
           if (previous?.presentation == presentation) {
@@ -1156,15 +1253,32 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                     activityAge: activityAge,
                     activity: activity,
                   ),
-                  trailing: desktop
-                      ? row.shortcut == null
+                  // On a phone the chevron takes the shortcut's place: keys
+                  // are not advertised there.
+                  trailing: details != null && details.has && details.drills
+                      ? _detailsChevron(
+                          row,
+                          drills: true,
+                          highlighted: highlighted,
+                        )
+                      : detailsButton != null
+                      ? null
+                      : desktop
+                      ? shortcut == null
                             ? null
-                            : Text(
-                                row.shortcut!,
-                                style: grid.AppType.monoMeta(
-                                  color: highlighted
-                                      ? DesktopChrome.selectionDetail
-                                      : DesktopChrome.muted,
+                            : ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth: shortcut == row.shortcut
+                                      ? double.infinity
+                                      : resultWidth * .48,
+                                ),
+                                child: Text(
+                                  shortcut,
+                                  style: grid.AppType.monoMeta(
+                                    color: highlighted
+                                        ? DesktopChrome.selectionDetail
+                                        : DesktopChrome.muted,
+                                  ),
                                 ),
                               )
                       : widget.terminal
@@ -1174,10 +1288,10 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                                 key: const ValueKey('swarm-row-action'),
                                 style: boxMonoStyle(color: kBoxFaint),
                               )
-                            : row.shortcut == null || !keyHints
+                            : shortcut == null || !keyHints
                             ? null
                             : Text(
-                                row.shortcut!,
+                                shortcut,
                                 style: boxMonoStyle(color: kBoxFaint),
                               ))
                       : alreadyHere && search.placement == null
@@ -1205,10 +1319,10 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                             ),
                           ),
                         )
-                      : row.shortcut == null
+                      : shortcut == null
                       ? null
                       : Text(
-                          row.shortcut!,
+                          shortcut,
                           style: boxMonoStyle(color: boxText(.60)),
                         ),
                   onTap: canSubmit ? () => _submit(row) : null,
@@ -1239,7 +1353,15 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                             ? grid.AppSurface.selectedFill
                             : Colors.transparent,
                         borderRadius: BorderRadius.circular(10),
-                        child: tile,
+                        child: detailsButton == null
+                            ? tile
+                            : Row(
+                                children: [
+                                  Expanded(child: tile),
+                                  detailsButton,
+                                  const SizedBox(width: 4),
+                                ],
+                              ),
                       ),
                     )
                   : widget.bios
@@ -1293,10 +1415,11 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                                   ? 'No matching projects'
                                   : search.isMachineMode
                                   ? 'No matching machines'
+                                  // The footer says the tab is full.
                                   : search.adding &&
                                         search.query.isEmpty &&
                                         search.capacity <= 0
-                                  ? 'This tab is full (${AppNotifier.maxPanes} panes). Open a new tab to add more.'
+                                  ? ''
                                   : search.adding && search.query.isEmpty
                                   ? desktop
                                         ? 'No harnesses yet. Start one with New Harness, or choose Machines to connect a computer.'
@@ -1372,6 +1495,28 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                                 if (item.heading == null) {
                                   return const SizedBox();
                                 }
+                                final note =
+                                    item.key ==
+                                        _headingKey(
+                                          ModelSearchSection.subscriptions,
+                                        )
+                                    ? search.accountsNote
+                                    : null;
+                                Widget words(String text) => Text(
+                                  text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: desktop
+                                      ? DesktopChrome.text(
+                                          size: 12,
+                                          color: DesktopChrome.muted,
+                                        )
+                                      : widget.bios
+                                      ? terminalContentStyle(color: theme.muted)
+                                      : grid.AppType.monoLabel(
+                                          color: boxText(.60),
+                                        ),
+                                );
                                 return Semantics(
                                   header: true,
                                   child: Padding(
@@ -1387,22 +1532,21 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                                       alignment: desktop
                                           ? Alignment.centerLeft
                                           : Alignment.topLeft,
-                                      child: Text(
-                                        item.heading!,
-                                        maxLines: 1,
-                                        style: desktop
-                                            ? DesktopChrome.text(
-                                                size: 12,
-                                                color: DesktopChrome.muted,
-                                              )
-                                            : widget.bios
-                                            ? terminalContentStyle(
-                                                color: theme.muted,
-                                              )
-                                            : grid.AppType.monoLabel(
-                                                color: boxText(.60),
-                                              ),
-                                      ),
+                                      child: note == null
+                                          ? words(item.heading!)
+                                          : Row(
+                                              children: [
+                                                words(item.heading!),
+                                                const SizedBox(width: 12),
+                                                Expanded(
+                                                  child: Align(
+                                                    alignment:
+                                                        Alignment.centerRight,
+                                                    child: words(note),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
                                     ),
                                   ),
                                 );
@@ -1423,13 +1567,7 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                       children: [
                         Expanded(
                           child: Text(
-                            search.adding
-                                ? search.unavailableMessage
-                                : selected!.isGroup &&
-                                      selected.members.length >
-                                          AppNotifier.maxPanes
-                                ? 'Open up to ${AppNotifier.maxPanes} harnesses at once'
-                                : 'No room to open this ${selected.isSwarm || selected.isGroup ? 'group' : 'harness'}',
+                            search.unavailableMessage,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: desktop
@@ -1557,12 +1695,9 @@ class _SwarmSearchResultsState extends State<SwarmSearchResults> {
                 ],
               )
             : content;
-        final sized = widget.fitRows
-            ? SizedBox(height: height, child: withAction)
-            : withAction;
         final fitted = FocusTraversalGroup(
           policy: OrderedTraversalPolicy(),
-          child: sized,
+          child: withAction,
         );
         if (KeymapTheme.of(context) == null) return fitted;
         // The early keymap handler owns these keys across the whole picker.
@@ -1798,6 +1933,7 @@ class _SearchRowContentState extends State<_SearchRowContent> {
   Widget build(BuildContext context) {
     grid.AppTheme.watch(context);
     final row = widget.row;
+    final shortcut = _paletteShortcut(context, row);
     final terms = swarmQueryTerms(_query.$1);
     final matches = searchResultMatches(row, terms);
     // Found in what was said rather than in the row's own name and context:
@@ -1838,19 +1974,24 @@ class _SearchRowContentState extends State<_SearchRowContent> {
                 .replaceAll(RegExp(r' {2,}'), ' · ')
           : null;
       final modelFacts = facts?.isNotEmpty == true ? facts : null;
-      final subscription = row.isModel
-          ? widget.search.models?.entries[row.modelId]?.subscription
+      final entry = row.isModel
+          ? widget.search.models?.entries[row.modelId]
           : null;
+      final account = entry?.account;
+      final inUse = account != null && widget.search.modelRowInUse(row);
       // A shared model's machine goes on a second line under its name, where it cannot be read as
       // part of the name: "DeepSeek-V4-Flash · zeus" on one line read as one long model name.
       final nameEnd = row.isModel && title == row.title
           ? widget.search.modelRowNameEnd(row)
           : null;
-      final account = '${subscription?['account'] ?? ''}'.trim();
-      final subscriptionAccount = subscription != null && account.isNotEmpty
+      // An account's name and its lab's, or before accounts the lab's and an email.
+      final email = '${entry?.subscription?['account'] ?? ''}'.trim();
+      final pair = account != null
+          ? (first: title, second: entry!.source)
+          : email.isNotEmpty
           ? (
-              provider: '${subscription['title'] ?? 'Subscription'}',
-              account: account,
+              first: '${entry!.subscription!['title'] ?? 'Subscription'}',
+              second: email,
             )
           : null;
       final activity = widget.activity.at;
@@ -1864,6 +2005,7 @@ class _SearchRowContentState extends State<_SearchRowContent> {
             ? ValueKey('model-row-status:${row.id}')
             : null,
         maxLines: 1,
+        overflow: account == null ? null : TextOverflow.ellipsis,
         textAlign: TextAlign.right,
         style: DesktopChrome.metadata(
           color: widget.highlighted
@@ -1880,7 +2022,12 @@ class _SearchRowContentState extends State<_SearchRowContent> {
       );
       return Semantics(
         label:
-            '$title\n$detail${spokenStatus == null ? '' : ', $spokenStatus'}'
+            '$title\n$detail'
+            '${account != null
+                ? (inUse ? ', In use' : '')
+                : spokenStatus == null
+                ? ''
+                : ', $spokenStatus'}'
             '${activity != null ? ', ${harnessActivityTooltip(activity)}' : ''}'
             '${snippet == null ? '' : ', Found in conversation: ${snippet.plainSnippet}'}',
         excludeSemantics: true,
@@ -1891,6 +2038,21 @@ class _SearchRowContentState extends State<_SearchRowContent> {
             Row(
               children: [
                 if (underApi) const SizedBox(width: 32),
+                if (account != null)
+                  SizedBox(
+                    width: _apiMarkerSize + _apiMarkerGap,
+                    child: inUse
+                        ? Text(
+                            '●',
+                            maxLines: 1,
+                            style: DesktopChrome.text(
+                              color: widget.highlighted
+                                  ? ink
+                                  : grid.AppPalette.accent,
+                            ),
+                          )
+                        : null,
+                  ),
                 if (api != null) ...[
                   Icon(
                     key: ValueKey('api-row-marker:${row.id}'),
@@ -1901,14 +2063,15 @@ class _SearchRowContentState extends State<_SearchRowContent> {
                   const SizedBox(width: _apiMarkerGap),
                 ],
                 Expanded(
-                  child: subscriptionAccount != null
+                  flex: 3,
+                  child: pair != null
                       // Keep the provider distinct from its email. Both must fit the available
                       // width: an email can be much longer than the old short account key.
                       ? Row(
                           children: [
                             Flexible(
                               child: SearchResultText(
-                                subscriptionAccount.provider,
+                                pair.first,
                                 matches: matches.where((match) => match.title),
                                 style: DesktopChrome.text(
                                   color: unavailable == null ? ink : muted,
@@ -1917,11 +2080,14 @@ class _SearchRowContentState extends State<_SearchRowContent> {
                             ),
                             const SizedBox(width: 8),
                             Flexible(
-                              flex: 2,
+                              // A lab's name is short, and stays whole.
+                              flex: account != null ? 0 : 2,
                               child: SearchResultText(
-                                subscriptionAccount.account,
+                                pair.second,
                                 key: ValueKey('model-row-account:${row.id}'),
-                                matches: matches.where((match) => match.title),
+                                matches: account != null
+                                    ? const []
+                                    : matches.where((match) => match.title),
                                 style: DesktopChrome.text(color: muted),
                               ),
                             ),
@@ -1962,7 +2128,9 @@ class _SearchRowContentState extends State<_SearchRowContent> {
                   ),
                 ] else if (status ?? age case final trailing?) ...[
                   const SizedBox(width: 12),
-                  if (row.isModel && api == null)
+                  if (account != null)
+                    Expanded(flex: 2, child: trailingLabel(trailing))
+                  else if (row.isModel && api == null)
                     SizedBox(
                       width: MediaQuery.textScalerOf(context).scale(96),
                       child: trailingLabel(trailing),
@@ -2052,7 +2220,7 @@ class _SearchRowContentState extends State<_SearchRowContent> {
                   '${snippet == null ? '' : ', Found in conversation: ${snippet.plainSnippet}'}'
                   '${modelAction == null ? '' : ', $modelAction'}'
                   '${widget.unavailableReason == null ? '' : ', ${widget.unavailableReason}'}'
-                  '${row.shortcut == null ? '' : ', Shortcut ${row.shortcut}'}'
+                  '${shortcut == null ? '' : ', Shortcut $shortcut'}'
                   '${widget.activityAge == null ? '' : ', ${sessionActivityTooltip(widget.activity)}'}',
         excludeSemantics: true,
         child: Column(
@@ -2170,7 +2338,7 @@ class _SearchRowContentState extends State<_SearchRowContent> {
                           style: terminalContentStyle(color: muted),
                         ),
                       ),
-                    ] else if (row.shortcut case final shortcut?) ...[
+                    ] else if (shortcut case final shortcut?) ...[
                       SizedBox(width: cell.width * 2),
                       ConstrainedBox(
                         constraints: BoxConstraints(

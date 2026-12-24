@@ -6,6 +6,8 @@ import 'dart:convert';
 import 'package:collection/collection.dart' show compareNatural;
 import 'package:flutter/foundation.dart' show immutable, listEquals, setEquals;
 
+import '../accounts/account_lines.dart';
+import '../accounts/accounts_models.dart';
 import '../core/fuzzy_match.dart';
 import '../core/local_key_value_store.dart';
 import '../core/models.dart';
@@ -222,6 +224,7 @@ class SwarmNavigationHistory {
           machine.localProjects,
         ),
         ...machine.dsh.byId.values,
+        ..._accountNames(app, machine.machine.machineId),
       ],
     ];
     if (listEquals(_menuPresentation, presentation)) return _menuDestinations;
@@ -317,6 +320,8 @@ class SwarmDestination {
     this.agentId,
     this.modelId,
     this.agentEngine,
+    this.agentProfile,
+    this.addsClaudeAccount = false,
     this.storeId,
     this.engine,
     this.closedId,
@@ -365,6 +370,12 @@ class SwarmDestination {
   final String? swarmId, machineId, agentId, engine;
   final String? modelId;
   final String? agentEngine;
+
+  /// The account to run [agentEngine] under ([AgentProfile.key]); null when the machine has one.
+  final String? agentProfile;
+
+  /// The row that opens a new Claude account folder to sign in to.
+  final bool addsClaudeAccount;
   bool get isAgentChoice => agentEngine != null;
   bool get isModel => modelId != null;
   final String? storeId;
@@ -453,6 +464,13 @@ class SwarmResumeFailure implements Exception {
   bool get busy => code == 'SESSION_BUSY_IN_TERMINAL';
 }
 
+/// The tab cannot take the harnesses asked for. The window has already told
+/// the person why ([AppNotifier.lastError]): the result itself is still
+/// there, so the caller says nothing more.
+class SwarmFull implements Exception {
+  const SwarmFull();
+}
+
 Future<void> _resumeStoppedDestination(
   AppNotifier app,
   SwarmDestination destination,
@@ -470,6 +488,7 @@ Future<void> _resumeStoppedDestination(
   String machine,
   bool offline, {
   required String agentLabel,
+  required String? account,
 }) {
   final prefix = [
     type,
@@ -483,12 +502,14 @@ Future<void> _resumeStoppedDestination(
       if (offline) 'Offline',
       project?.label,
       branch,
+      account,
     ].whereType<String>().where((part) => part.isNotEmpty).join(' · '),
     text: [
       prefix,
       branch,
       machine,
       if (offline) 'Offline',
+      account,
     ].whereType<String>().where((part) => part.isNotEmpty).join(' · '),
     branchOffset: branch?.isNotEmpty == true
         ? (prefix.isNotEmpty ? prefix.length + 3 : 0)
@@ -510,16 +531,9 @@ class SwarmSearchSelection {
   const SwarmSearchSelection(
     this.destination, [
     this.action = SwarmSearchAction.open,
-  ]) : agents = const [];
-
-  SwarmSearchSelection.multiple(List<SwarmDestination> agents)
-    : assert(agents.isNotEmpty),
-      destination = agents.first,
-      action = SwarmSearchAction.addHere,
-      agents = List.unmodifiable(agents);
+  ]);
   final SwarmDestination destination;
   final SwarmSearchAction action;
-  final List<SwarmDestination> agents;
 }
 
 List<Object?> _catalogPresentation(
@@ -557,8 +571,37 @@ List<Object?> _catalogPresentation(
       machine.localProjects,
     ),
     ...machine.dsh.byId.values,
+    ..._accountNames(app, machine.machine.machineId),
   ],
 ];
+
+/// What harness rows say of [machineId]'s accounts, for the caches of those rows: a name, or one going, changes them.
+Iterable<Object?> _accountNames(AppNotifier app, String machineId) => [
+  for (final engine in app.accounts.of(machineId)) ...[
+    engine.engine,
+    for (final account in engine.accounts) ...[
+      account.id,
+      accountName(account),
+    ],
+  ],
+];
+
+/// The account [agent] of [machineId] runs on, as its harness row names it, or null for none. One on a grid model runs
+/// on no account, as the footer says none (WorkspacePaneAccount).
+String? _agentAccount(AppNotifier app, String machineId, Agent? agent) {
+  final engine = AccountEngine.values.asNameMap()[agent?.engine];
+  if (agent == null || engine == null || agent.gridModel != null) return null;
+  return agentAccountLabel(
+    app.accounts
+            .of(machineId)
+            .where((each) => each.engine == engine)
+            .firstOrNull
+            ?.accounts ??
+        const [],
+    engine,
+    engine == AccountEngine.claude ? agent.claudeHome : agent.codexHome,
+  );
+}
 
 /// One catalog for all search entry points. Terminal output leaves these
 /// normalized snapshots intact; only discovery, membership or metadata changes
@@ -676,13 +719,17 @@ class SwarmLocationCatalog {
           (machine.key, agent.id): agent,
     };
     return _entries = List.unmodifiable([
-      for (final swarm in app.swarms) ...[
-        _swarm(app, swarm),
+      // Each tab's name worked out once, for its row and every pane's.
+      for (final (swarm, name) in [
+        for (final swarm in app.swarms) (swarm, swarm.name),
+      ]) ...[
+        _swarm(app, swarm, name),
         for (final pane in swarm.panes)
           if (pane.agentId != null)
             _location(
               app,
               swarm,
+              name,
               pane,
               agents[(pane.machineId, pane.agentId!)],
             ),
@@ -690,18 +737,18 @@ class SwarmLocationCatalog {
     ]);
   }
 
-  SwarmDestination _swarm(AppNotifier app, Swarm swarm) {
+  SwarmDestination _swarm(AppNotifier app, Swarm swarm, String name) {
     final machineLabel = _swarmMachineLabel(app, [
       for (final pane in swarm.panes)
         if (pane.agentId != null) pane.machineId,
     ]);
     return SwarmDestination(
       id: swarmDestinationId(swarm.id),
-      title: swarm.name,
+      title: name,
       detail: _agentCountLabel(swarm.panes.map((pane) => pane.agentId)),
       machineLabel: machineLabel,
       swarmId: swarm.id,
-      swarmName: swarm.name,
+      swarmName: name,
       isStore: swarm.isStore,
       current: swarm.id == app.activeSwarmId,
       searchFields: [machineLabel],
@@ -711,6 +758,7 @@ class SwarmLocationCatalog {
   SwarmDestination _location(
     AppNotifier app,
     Swarm swarm,
+    String swarmName,
     TerminalPane pane,
     Agent? agent,
   ) {
@@ -725,6 +773,7 @@ class SwarmLocationCatalog {
       machineLabel,
       machine?.nodeOnline == false,
       agentLabel: label,
+      account: _agentAccount(app, pane.machineId, agent),
     );
     return SwarmDestination(
       id: agentLocationId(swarm.id, pane.id),
@@ -740,7 +789,7 @@ class SwarmLocationCatalog {
         leading: machine?.nodeOnline == false ? 'Offline' : null,
       ),
       swarmId: swarm.id,
-      swarmName: swarm.name,
+      swarmName: swarmName,
       paneId: pane.id,
       machineId: pane.machineId,
       machineLabel: machineLabel,
@@ -757,7 +806,7 @@ class SwarmLocationCatalog {
         project?.cwd,
         engine,
         label,
-        swarm.name,
+        swarmName,
       ],
       titleFields: agent?.title == null ? 1 : 2,
     );
@@ -860,12 +909,12 @@ Future<void> _attachSearchHarness(
     split: split,
     autoTile: autoTile,
   );
-  // Membership is synchronous; a slow terminal connection must not leave a
-  // visible ordinary harness carrying the draft's lead-creation behavior.
-  app.finishSuperTabDraftNavigation(swarmId);
   return attachment;
 }
 
+/// Opens or adds [selection], or false when the result is no longer there.
+/// Throws [SwarmResumeFailure] when a stopped harness would not resume, and
+/// [SwarmFull] when the tab cannot take it (the person is told why).
 Future<bool> activateSwarmSearchSelection(
   AppNotifier app,
   SwarmSearchSelection selection, {
@@ -884,7 +933,6 @@ Future<bool> activateSwarmSearchSelection(
     placement: placement,
     takeOver: takeOver,
   );
-  if (opened) app.finishSuperTabDraftNavigation(destinationSwarmId);
   return opened;
 }
 
@@ -898,17 +946,6 @@ Future<bool> _activateSwarmSearchSelection(
   TakeOver? takeOver,
 }) async {
   final destination = selection.destination;
-  final source = app.swarms
-      .where((tab) => tab.id == destinationSwarmId)
-      .firstOrNull;
-  // Search opens native work. Only the separate Add agent flow contributes it
-  // to a shared conversation, so a completed Super Tab cannot be its canvas.
-  if (source?.isSuperTab == true && source?.superTabId != null) {
-    if (split != null) return false;
-    if (placement != null || destination.external != null) {
-      placement = HarnessPlacement.newTab;
-    }
-  }
   if (destination.external case final external?) {
     final machineId = destination.machineId;
     if (machineId == null || split != null) return false;
@@ -933,68 +970,6 @@ Future<bool> _activateSwarmSearchSelection(
       throw SwarmResumeFailure(destination, error, code: refusal);
     }
     return true;
-  }
-  if (selection.agents.isNotEmpty) {
-    var target = app.swarms
-        .where((swarm) => swarm.id == destinationSwarmId)
-        .firstOrNull;
-    if (target == null || split != null) return false;
-    final separateTab =
-        placement == HarnessPlacement.newTab ||
-        (target.isSuperTab && target.superTabId != null);
-    final currentPanes = separateTab ? const <TerminalPane>[] : target.panes;
-    final catalog = SwarmSearchCatalog().read(app, projects);
-    final byId = {for (final row in catalog) row.id: row};
-    final members = <SwarmDestination>[];
-    final seen = <String>{};
-    for (final chosen in selection.agents) {
-      final row = byId[chosen.id];
-      if (row?.agentId == null ||
-          !(app.machineStates[row!.machineId]?.agents.any(
-                (agent) => agent.id == row.agentId,
-              ) ??
-              false)) {
-        return false;
-      }
-      if (seen.add(row.id) &&
-          !currentPanes.any(
-            (pane) =>
-                pane.machineId == row.machineId && pane.agentId == row.agentId,
-          )) {
-        members.add(row);
-      }
-    }
-    if (members.isEmpty ||
-        currentPanes.length + members.length > AppNotifier.maxPanes) {
-      return false;
-    }
-    // Validate the complete selection before recording any membership. Every
-    // add records its destination synchronously, before attachment can wait.
-    for (final row in members) {
-      await _resumeStoppedDestination(app, row);
-    }
-    if (!app.swarms.contains(target)) return false;
-    if (separateTab) {
-      app.newSwarm();
-      target = app.activeSwarm;
-    }
-    final openedTab = target;
-    await Future.wait([
-      for (final row in members)
-        _attachSearchHarness(
-          app,
-          row.machineId!,
-          row.agentId!,
-          swarmId: openedTab.id,
-        ),
-    ]);
-    return app.swarms.contains(openedTab) &&
-        members.every(
-          (row) => openedTab.panes.any(
-            (pane) =>
-                pane.machineId == row.machineId && pane.agentId == row.agentId,
-          ),
-        );
   }
   if (placement != null && !destination.isGroup) {
     final machineId = destination.machineId;
@@ -1021,23 +996,12 @@ Future<bool> _activateSwarmSearchSelection(
       if (target == null || target.isUtility || target.isOrchestrator) {
         return false;
       }
-      final existing = target.panes.any(
-        (pane) => pane.machineId == machineId && pane.agentId == agentId,
-      );
-      if (!existing && target.panes.length >= AppNotifier.maxPanes) {
-        return false;
-      }
+      _requireRoomFor(app, target, machineId, agentId);
     }
     await _resumeStoppedDestination(app, destination);
     if (placement == HarnessPlacement.currentTab) {
-      if (!app.swarms.contains(target) ||
-          (target!.panes.length >= AppNotifier.maxPanes &&
-              !target.panes.any(
-                (pane) =>
-                    pane.machineId == machineId && pane.agentId == agentId,
-              ))) {
-        return false;
-      }
+      if (!app.swarms.contains(target)) return false;
+      _requireRoomFor(app, target!, machineId, agentId);
     } else {
       // Validate the saved target and wait for its terminal before allocating
       // a tab, so a refusal cannot leave an empty tab behind.
@@ -1059,7 +1023,7 @@ Future<bool> _activateSwarmSearchSelection(
     );
   }
   if (selection.action == SwarmSearchAction.open && !destination.isGroup) {
-    return activateSwarmDestination(
+    return _activateSwarmDestination(
       app,
       destination,
       destinationSwarmId: destinationSwarmId,
@@ -1078,9 +1042,7 @@ Future<bool> _activateSwarmSearchSelection(
           !setEquals(destination.members, live.members)) {
         return false;
       }
-      final separateTab =
-          placement == HarnessPlacement.newTab ||
-          (target.isSuperTab && target.superTabId != null);
+      final separateTab = placement == HarnessPlacement.newTab;
       final currentPanes = separateTab ? const <TerminalPane>[] : target.panes;
       final members = catalog
           .where(
@@ -1094,14 +1056,14 @@ Future<bool> _activateSwarmSearchSelection(
           )
           .toList();
       if (members.isEmpty ||
-          currentPanes.length + members.length > AppNotifier.maxPanes ||
           members.any(
             (row) =>
                 !(app.machineStates[row.machineId]?.agents.any(
                       (agent) => agent.id == row.agentId,
                     ) ??
                     false),
-          )) {
+          ) ||
+          !_fits(app, target, members.length, separateTab)) {
         return false;
       }
       // Every membership is recorded before awaiting any attachment. A slow
@@ -1109,7 +1071,10 @@ Future<bool> _activateSwarmSearchSelection(
       for (final row in members) {
         await _resumeStoppedDestination(app, row);
       }
-      if (!app.swarms.contains(target)) return false;
+      if (!app.swarms.contains(target) ||
+          !_fits(app, target, members.length, separateTab)) {
+        return false;
+      }
       if (separateTab) {
         app.newSwarm();
         target = app.activeSwarm;
@@ -1145,16 +1110,20 @@ Future<bool> _activateSwarmSearchSelection(
         .where((e) => e.id == destination.id)
         .firstOrNull;
     if (live == null) return false;
+    _requireRoomFor(
+      app,
+      app.swarms.singleWhere((s) => s.id == destinationSwarmId),
+      destination.machineId!,
+      destination.agentId!,
+    );
     await _resumeStoppedDestination(app, live);
-    if (!app.swarms.any((s) => s.id == destinationSwarmId) ||
-        (split != null && !app.isPaneSplitCurrent(split))) {
+    final target = app.swarms
+        .where((s) => s.id == destinationSwarmId)
+        .firstOrNull;
+    if (target == null || (split != null && !app.isPaneSplitCurrent(split))) {
       return false;
     }
-    var target = app.swarms.singleWhere((s) => s.id == destinationSwarmId);
-    if (target.isSuperTab && target.superTabId != null) {
-      app.newSwarm();
-      target = app.activeSwarm;
-    }
+    _requireRoomFor(app, target, destination.machineId!, destination.agentId!);
     final targetId = target.id;
     await _attachSearchHarness(
       app,
@@ -1214,17 +1183,45 @@ Future<bool> _activateSwarmSearchSelection(
       .firstOrNull;
   if (target != null &&
       placement != HarnessPlacement.newTab &&
-      target.panes.isEmpty &&
-      (!target.isSuperTab || target.superTabId == null)) {
+      target.panes.isEmpty) {
     app.selectSwarm(target.id);
   } else {
     app.newSwarm(name: group.title);
   }
-  final opened = app.activeSwarmId;
-  final attachment = app.seedSwarm(group.title, agents);
-  app.finishSuperTabDraftNavigation(opened);
-  await attachment;
+  await app.seedSwarm(group.title, agents);
   return true;
+}
+
+/// Whether [count] harnesses fit in a tab of their own with [separateTab]
+/// ([AppNotifier.harnessRoom]); into [target], [_requireRoom]. The desk drops
+/// a `pane.add` past a tab's `deskMaxPanes` harnesses without a word, so a
+/// selection that does not fit is refused whole, before any is added.
+bool _fits(AppNotifier app, Swarm target, int count, bool separateTab) {
+  if (separateTab) return count <= app.harnessRoom(null);
+  _requireRoom(app, target, count);
+  return true;
+}
+
+/// Throws [SwarmFull] when [target] does not take [count] more harnesses
+/// ([AppNotifier.takesHarnesses], which tells the person why).
+void _requireRoom(AppNotifier app, Swarm target, int count) {
+  if (!app.takesHarnesses(target, count)) throw const SwarmFull();
+}
+
+/// [_requireRoom] for the harness [agentId], unless [target] shows it
+/// already. Asked before a stopped harness is resumed, so none is resumed for
+/// a tab that cannot show it, and again after.
+void _requireRoomFor(
+  AppNotifier app,
+  Swarm target,
+  String machineId,
+  String agentId,
+) {
+  if (!target.panes.any(
+    (pane) => pane.machineId == machineId && pane.agentId == agentId,
+  )) {
+    _requireRoom(app, target, 1);
+  }
 }
 
 bool canOpenSwarmGroup(
@@ -1232,12 +1229,15 @@ bool canOpenSwarmGroup(
   SwarmDestination destination, {
   required String destinationSwarmId,
 }) =>
-    // With no tab cap a group always has somewhere to open; only its size is bounded.
-    destination.isGroup && destination.members.length <= AppNotifier.maxPanes;
+    // With no tab cap a group always has somewhere to open; only its size is
+    // bounded, by what a new tab takes (`deskMaxPanes`). A group whose tab is
+    // already open is selected there, whatever its size.
+    destination.isGroup &&
+    (destination.members.length <= app.harnessRoom(null) ||
+        _matchingGroupSwarm(app, destination) != null);
 
 Swarm? _matchingGroupSwarm(AppNotifier app, SwarmDestination destination) {
   bool matches(Swarm swarm) =>
-      !swarm.isSuperTab &&
       // Empty tabs only match their name; two empty projects are distinct.
       (destination.members.isNotEmpty || swarm.name == destination.title) &&
       swarm.panes.length == destination.members.length &&
@@ -1273,6 +1273,13 @@ String _swarmMachineLabel(AppNotifier app, Iterable<String> machineIds) {
   return app.stateOf(id)?.machine.displayName ?? id;
 }
 
+/// The tab a closed agent was in, by its name while the tab is open; else as it was named then.
+String _closedAgentSwarm(AppNotifier app, ClosedAgent entry) =>
+    switch (app.swarms.where((s) => s.id == entry.swarmId).firstOrNull) {
+      final tab? => tab.name,
+      null => entry.swarmName,
+    };
+
 List<SwarmDestination> closedWorkDestinations(AppNotifier app) => [
   for (final entry in app.closedHistory)
     if (entry is ClosedSwarm)
@@ -1297,22 +1304,44 @@ List<SwarmDestination> closedWorkDestinations(AppNotifier app) => [
         current: false,
       )
     else if (entry is ClosedAgent)
-      SwarmDestination(
-        id: entry.historyId,
-        closedId: entry.historyId,
-        title: entry.name,
-        detail: '${entry.machineName} · ${entry.swarmName} · Recently closed',
-        swarmId: null,
-        machineId: entry.machineId,
-        machineLabel:
-            app.stateOf(entry.machineId)?.machine.displayName ??
-            entry.machineName,
-        agentId: entry.agentId,
-        engine: entry.engine,
-        current: false,
-        searchFields: [entry.machineName, entry.swarmName, entry.engine],
-      ),
+      _closedAgentDestination(app, entry),
 ];
+
+/// A closed agent's row names its account as an open one does, while its computer still lists the agent; nothing is said
+/// of one it lists no more.
+SwarmDestination _closedAgentDestination(AppNotifier app, ClosedAgent entry) {
+  final account = _agentAccount(
+    app,
+    entry.machineId,
+    app.machineStates[entry.machineId]?.agents
+        .where((agent) => agent.id == entry.agentId)
+        .firstOrNull,
+  );
+  return SwarmDestination(
+    id: entry.historyId,
+    closedId: entry.historyId,
+    title: entry.name,
+    detail: [
+      entry.machineName,
+      _closedAgentSwarm(app, entry),
+      ?account,
+      'Recently closed',
+    ].join(' · '),
+    swarmId: null,
+    machineId: entry.machineId,
+    machineLabel:
+        app.stateOf(entry.machineId)?.machine.displayName ?? entry.machineName,
+    agentId: entry.agentId,
+    engine: entry.engine,
+    current: false,
+    searchFields: [
+      entry.machineName,
+      _closedAgentSwarm(app, entry),
+      entry.engine,
+      account,
+    ],
+  );
+}
 
 List<SwarmDestination> swarmDestinations(
   AppNotifier app, {
@@ -1431,12 +1460,14 @@ List<SwarmDestination> swarmDestinations(
     final engine = row?.$2.identityEngine ?? pane?.session?.engineId;
     final type = _harnessType(machine, engine);
     final label = _harnessLabel(machine, engine, row?.$2.identityDisplayName);
+    final account = _agentAccount(app, machineId, row?.$2);
     final detail = _harnessDetail(
       type,
       project,
       machineName,
       machine?.nodeOnline == false,
       agentLabel: label,
+      account: account,
     );
     result.add(
       SwarmDestination(
@@ -1474,6 +1505,7 @@ List<SwarmDestination> swarmDestinations(
           project?.cwd,
           engine,
           label,
+          account,
           ...memberships.map((s) => s.name),
         ],
         titleFields: row?.$2.title == null ? 1 : 2,
@@ -1701,7 +1733,26 @@ List<SwarmDestination> rankSwarmDestinations(
   return [for (final row in ranked) row.entry];
 }
 
+/// Opens [destination], or false. A tab that cannot take it has told the
+/// person why ([SwarmFull]); this answers false for it, as its callers show
+/// nothing more either way.
 Future<bool> activateSwarmDestination(
+  AppNotifier app,
+  SwarmDestination destination, {
+  required String destinationSwarmId,
+}) async {
+  try {
+    return await _activateSwarmDestination(
+      app,
+      destination,
+      destinationSwarmId: destinationSwarmId,
+    );
+  } on SwarmFull {
+    return false;
+  }
+}
+
+Future<bool> _activateSwarmDestination(
   AppNotifier app,
   SwarmDestination destination, {
   required String destinationSwarmId,
@@ -1747,17 +1798,22 @@ Future<bool> activateSwarmDestination(
   final agent = app.machineStates[destination.machineId]?.agents
       .where((a) => a.id == destination.agentId)
       .firstOrNull;
+  final machineId = destination.machineId!;
+  final agentId = destination.agentId!;
+  final before = app.swarms
+      .where((s) => s.id == destinationSwarmId)
+      .firstOrNull;
   if ((agent?.terminalAvailable != true && agent?.isStopped != true) ||
-      !app.swarms.any((s) => s.id == destinationSwarmId)) {
+      before == null) {
     return false;
   }
+  _requireRoomFor(app, before, machineId, agentId);
   await _resumeStoppedDestination(app, destination);
-  var target = app.swarms.where((s) => s.id == destinationSwarmId).firstOrNull;
+  final target = app.swarms
+      .where((s) => s.id == destinationSwarmId)
+      .firstOrNull;
   if (target == null) return false;
-  if (target.isSuperTab && target.superTabId != null) {
-    app.newSwarm();
-    target = app.activeSwarm;
-  }
+  _requireRoomFor(app, target, machineId, agentId);
   final targetId = target.id;
   await _attachSearchHarness(
     app,
@@ -1781,6 +1837,5 @@ Future<bool> activateSwarmDestination(
               p.agentId == destination.agentId,
         ),
   );
-  if (opened) app.finishSuperTabDraftNavigation(targetId);
   return opened;
 }

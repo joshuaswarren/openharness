@@ -10,16 +10,17 @@
 import { engineKeepsTranscriptFile, type RegisteredSession } from './registry.js'
 import { controlTranscriptEvidence, savedTranscriptEvidence } from '../engines/transcriptBindings.js'
 import { findLiveSession, findResumedTranscript, processSessionEvidence, type RepairedSession } from './sessionRepair.js'
-import { resumeSessionId } from './tmux.js'
+import { resumeSessionId } from './processTable.js'
 import { readProcessEvidence } from './processEvidence.js'
+import { startMarkerMs } from './processProof.js'
 import { NativeEvidenceBudget, nativeUnavailable } from '../engines/kit/nativeEvidence.js'
 import { IdentityReadUnavailable, ObservedConversationUnavailable } from '../engines/kit/identityScan.js'
 import { isTerminalEngine } from '../engines/types.js'
 
-export async function captureResumeIdentity(session: RegisteredSession): Promise<RegisteredSession> {
+export async function captureResumeIdentity(session: RegisteredSession, platform: NodeJS.Platform = process.platform): Promise<RegisteredSession> {
   // A shell holds no conversation; there is nothing here to capture for it.
   if (isTerminalEngine(session.engine)) return session
-  const options = { codexHome: session.codexHome ?? undefined,
+  const options = { codexHome: session.codexHome ?? undefined, claudeHome: session.claudeHome,
     ...(session.engine === 'pi' ? { cwd: session.cwd ?? undefined } : {}) }
   const keepsFile = engineKeepsTranscriptFile(session.engine)
   const verifiedPath = (id: string, path: string) => {
@@ -35,12 +36,16 @@ export async function captureResumeIdentity(session: RegisteredSession): Promise
       const path = verifiedPath(session.sessionId, session.transcriptPath)
       if (path) return path === session.transcriptPath ? session : { ...session, transcriptPath: path }
     }
-    const transcriptPath = await findResumedTranscript(session.engine, session.sessionId, options)
+    const transcriptPath = await findResumedTranscript(session.engine, session.sessionId, { ...options, transcriptPath: session.transcriptPath ?? undefined })
     const path = transcriptPath && verifiedPath(session.sessionId, transcriptPath)
     if (path) return { ...session, transcriptPath: path }
     if (session.engine === 'pi' && !session.transcriptPath) return session
     return nativeUnavailable('the saved conversation file is unavailable')
   }
+  // Windows has neither ps nor lsof to read a live process with: a conversation there is known by its engine's hook, above, or
+  // not at all. Refused, a Stop of a session at its first prompt said "the native ps probe did not complete" and left it running
+  // (Copilot at its folder question on DESKTOP-0TFH0OJ, 2026-11-04).
+  if (platform === 'win32') return session
   const expected = session.processIdentity
   if (!expected || !session.cwd) return session
   const budget = new NativeEvidenceBudget()
@@ -49,7 +54,8 @@ export async function captureResumeIdentity(session: RegisteredSession): Promise
   if (!live) { await owner.verify(); return session }
   const explicit = resumeSessionId(session.engine, live.args, live.nativeArgv)
   // An engine whose process names its own session in a record (Claude Code's, removed at exit) is read now.
-  const claim = await processSessionEvidence(session.engine, expected.pid, session.cwd, Date.parse(expected.startMarker), budget)
+  const claim = await processSessionEvidence(session.engine, expected.pid, session.cwd, startMarkerMs(expected.startMarker) ?? NaN, budget,
+    expected.startTicks)
   const native = claim.session
   // Once a conversation is seen (a native record, a resume on the command line, one found live), a failure to read it
   // holds it: a close of a harness still starting may stop one whose conversation was never seen, never this one.
@@ -58,7 +64,7 @@ export async function captureResumeIdentity(session: RegisteredSession): Promise
   const capture = async (): Promise<RegisteredSession> => {
     const found: RepairedSession | null = native ?? (explicit
       ? { sessionId: explicit, transcriptPath: await findResumedTranscript(session.engine, explicit, options) ?? undefined }
-      : await findLiveSession(session.engine, cwd, Date.parse(expected.startMarker), {
+      : await findLiveSession(session.engine, cwd, startMarkerMs(expected.startMarker) ?? NaN, {
         ...options, hermesHome: session.hermesHome ?? undefined, pid: expected.pid, bornOnly: true,
         ...(session.forkedFrom?.sessionId ? { excludedSessionId: session.forkedFrom.sessionId } : {}),
         expectedProcess: expected, nativeBudget: budget,

@@ -23,20 +23,20 @@
  * `MIGRATION_FROM=<folder>/cli.js E2E_BUNDLE=1 npm run test:e2e -- migration`. Or build a release tag's
  * bundle (`node build-bundle.mjs` in a checkout of it).
  */
-import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest'
 import { PROBE_COMMAND, runProbe } from '../src/harnessd/reexec.js'
+import { localDaemonFetch, notYet } from '../src/testing/localDaemon.js'
 import { LocalClient, type Frame } from './harness/client.js'
 import { CLI_ROOT, IsolatedDaemon, until } from './harness/daemon.js'
+import { sha } from './harness/release.js'
 
 const FROM = process.env.MIGRATION_FROM
 const NEXT = '0.99.0'
-const sha = (bytes: Buffer): string => createHash('sha256').update(bytes).digest('hex')
 type Row = Record<string, any>
 
 describe.skipIf(!FROM)('upgrading a machine from a released build', () => {
@@ -52,7 +52,8 @@ describe.skipIf(!FROM)('upgrading a machine from a released build', () => {
   const bundles = new Map<'from' | 'next', { cli: Buffer; notify: Buffer; version: string }>()
   const cliDir = () => join(scratch, 'cli')
   const status = async (): Promise<Row | null> =>
-    fetch(`http://127.0.0.1:${daemon!.port}/api/status`).then((response) => response.json() as Promise<Row>).catch(() => null)
+    localDaemonFetch(daemon!.dataDir, daemon!.configuredPort)(`http://127.0.0.1:${daemon!.port}/api/status`)
+      .then((response) => response.json() as Promise<Row>).catch((error) => notYet(error) || null)
   const rows = async (client: LocalClient): Promise<Row[]> =>
     (await client.request<{ agents: Row[] }>('agents_list', { includeStopped: true }, 30_000)).agents
   const isTurn = (type: string, agentId: string) => (frame: Frame) => frame.type === type && frame.agentId === agentId
@@ -148,9 +149,14 @@ describe.skipIf(!FROM)('upgrading a machine from a released build', () => {
     })
     if (fromHasMaster) {
       // Asked of the bundle itself, as reexec.e2e.ts does: a timeout or a broken probe must fail here, not
-      // pass as a release from before re-executing. Those reject the private command by name.
+      // pass as a release from before re-executing. Those reject the private command by name: exit 1, their stderr
+      // ending with that line, after whatever Node said first (a deprecation warning, which names its pid).
       const probe = await runProbe(process.execPath, [join(cliDir(), 'cli.js'), PROBE_COMMAND], daemon.env).result
-      if (!probe.ok) expect(probe.detail).toBe(`Unknown command: ${PROBE_COMMAND}`)
+      if (!probe.ok) {
+        expect(probe.ended).toMatch(/^exit 1 · stderr \d+ B$/)
+        const refused = spawnSync(process.execPath, [join(cliDir(), 'cli.js'), PROBE_COMMAND], { env: daemon.env, encoding: 'utf8', timeout: 30_000 })
+        expect({ status: refused.status, refusal: refused.stderr.endsWith(`Unknown command: ${PROBE_COMMAND}\n`) }, refused.stderr).toEqual({ status: 1, refusal: true })
+      }
       fromCanReexec = probe.ok
     }
     // A released build may say nothing when it is ready, and has no request gate: its port is the sign.
@@ -208,7 +214,7 @@ describe.skipIf(!FROM)('upgrading a machine from a released build', () => {
       }
       // Judged on probation and kept: the new bundle is installed, and nothing is left staged.
       await until('the master to keep the update', () => d.log().slice(updateFrom).includes('the update stayed up — keeping it') || null, 60_000, 250)
-      expect(readFileSync(join(cliDir(), 'cli.js'))).toEqual(bundles.get('next')!.cli)
+      expect(sha(readFileSync(join(cliDir(), 'cli.js')))).toBe(sha(bundles.get('next')!.cli))
       expect(existsSync(join(cliDir(), 'update-pending.json'))).toBe(false)
     } else {
       // Once the released build has gone, the core it left with no master hands the machine to one, which

@@ -9,15 +9,18 @@ import type { NativeLaunch } from '../../engines/nativeLaunch.js'
  */
 import { join } from 'node:path'
 import { env } from '../../config/env.js'
-import { prepareResume, repairedItemsName } from '../../engines/launchPrep.js'
+import { repairedItemsName } from '../../engines/launchPrep.js'
+import { REPAIR_LIMITS, type HistoryRepair, type ResumeSource, type Unrepaired } from '../../engines/facets/resumeRepair.js'
 import { bringPiSessionHome } from '../../lib/piSessionHome.js'
 import { gridConfigRoot } from '../../lib/gridConfigDir.js'
 import { dropPermissionFlagIfUnsupported } from '../../lib/engineLaunch.js'
 import { gridUnavailable, type GridLaunchAnswer, type GridLaunchRequest } from '../../lib/gridLaunchWire.js'
 import { buildLaunchOverrides, type LaunchOverrides, type LaunchOverridesDeps, type LaunchOverridesResult, type LaunchSource } from '../../lib/launchOverrides.js'
 import type { ModelsPort } from '../api.js'
-import { sid } from '../../lib/log.js'
-import { prepareInstructionWrites } from '../../scm/scmProjects.js'
+import { EngineReadError, readerEngine } from '../../engines/worker/protocol.js'
+import { askedVersion, keptArgs, launchMode, restartAnswer, type RestartAnswer, type RestartAsk } from '../../engines/worker/restartProtocol.js'
+import { errorKind, hashOf, sid } from '../../lib/log.js'
+import { prepareInstructionWrites } from '../../scm/launch.js'
 import type { registry, RegisteredSession } from '../../lib/registry.js'
 
 /**
@@ -34,31 +37,56 @@ export function gridLaunchThrough(models: () => Pick<ModelsPort, 'gridLaunch'>) 
   }
 }
 
+/** Why a history was left unrepaired, in the daemon log's words. */
+const UNREPAIRED: Record<Unrepaired, string> = {
+  too_large: `its history is over ${REPAIR_LIMITS.maxBytes / 1024 ** 3} GiB, or a record over ${REPAIR_LIMITS.maxRecordBytes / 1024 ** 2} MiB`,
+  timed_out: `the repair took over ${REPAIR_LIMITS.deadlineMs / 1000} s`,
+  cancelled: 'what asked for it stopped waiting',
+  unavailable: 'Codex\'s worker did not provide a usable preparation',
+  busy: 'the bounded repair capacity is in use',
+  cleanup_failed: 'RESUME_REPAIR_CLEANUP_FAILED: private staging needs recovery',
+}
+
 export interface LaunchHelperDeps {
   /** Capture dispatch authority before a service can yield to Stop or a replacement binding. */
-  authority: (agentId: string) => () => boolean
+  authority: (agentId: string, opts?: { learnsMode?: boolean }) => () => boolean
   /** Writes the saved APIs' tool instructions into the agent's folder before it launches. */
   prepareApiTools: (cwd: string | null | undefined, engine: string) => void
   launchOverridesDeps: LaunchOverridesDeps
   setGridLaunch: typeof registry.setGridLaunch
-  /** Moves a session's tail to a byte (Watcher.setTail). */
-  setTail: (sessionId: string, offset: number) => void
+  /** The publication coordinator moves the tail in the same turn as its atomic replacement. */
+  prepareResume: (source: ResumeSource, current: () => boolean) => Promise<HistoryRepair>
+  /** The engine worker's restart read (engines/worker/restartProtocol.ts): its answer, or an EngineReadError once it
+   *  fails or passes RESTART_WAIT_MS. */
+  readRunning: (engine: string, ask: RestartAsk) => Promise<unknown>
+  /** Whether the engine's worker runs in a process of its own, where its restart read is. */
+  runningHosted: (engine: string) => boolean
 }
 
-export function createLaunchHelpers({ authority, prepareApiTools, launchOverridesDeps, setGridLaunch, setTail }: LaunchHelperDeps) {
+const changed = { ok: false, error: 'AGENT_CHANGED', detail: 'The harness changed or stopped during launch preparation.' } as const
+
+/** What a restart's ask reads of the launch it will run: whether it goes onto a grid, and its words. */
+export type RunningLaunch = Pick<LaunchOverrides, 'gridLaunchRecord'> & { extraArgs?: readonly string[] }
+
+/** The effort word of a checked answer, for its log line: Claude Code's `--effort`'s, or Codex's `model_reasoning_effort`'s. */
+const effortOf = (args: readonly string[]): string => {
+  const at = args.findIndex((word) => word === '--effort' || word === '-c')
+  return at < 0 ? '-' : args[at + 1]!.replace(/^model_reasoning_effort="(.*)"$/, '$1')
+}
+
+export function createLaunchHelpers({ authority, prepareApiTools, launchOverridesDeps, setGridLaunch, prepareResume, readRunning, runningHosted }: LaunchHelperDeps) {
   // Whatever the source (the row itself, or a grid override the desktop just sent), the agent's DSH,
   // workspace, named agent and who started it come from the row: a retarget must not silently drop the harness
   // the agent is, or bring a pane opened as `harness-compute` back as a general session.
   // An agent on a saved API's model relaunches with that API's endpoint and key as saved now, so a key
   // pasted since takes effect, and a removed API is refused rather than kept on its old key: the models
   // service reads them as it builds the launch (`buildLaunchOverrides`, `refresh`).
-  const relaunchOverrides = async (session: RegisteredSession, source: LaunchSource = session, operationCurrent: () => boolean = () => true, native?: NativeLaunch, configKey = session.agentId): Promise<LaunchOverridesResult> => {
-    const dispatchCurrent = authority(session.agentId)
+  const relaunchOverrides = async (session: RegisteredSession, source: LaunchSource = session, operationCurrent: () => boolean = () => true, native?: NativeLaunch, configKey = session.agentId, opts?: { learnsMode?: boolean }): Promise<LaunchOverridesResult> => {
+    const dispatchCurrent = authority(session.agentId, opts)
     const current = () => operationCurrent() && dispatchCurrent()
     session = structuredClone(session)
-    const changed = { ok: false, error: 'AGENT_CHANGED', detail: 'The harness changed or stopped during launch preparation.' } as const
     if (!current()) return changed
-    const result = await buildLaunchOverrides(launchOverridesDeps, session.engine, { dsh: session.dsh ?? null, dshRuntime: session.dshRuntime ?? null, cwd: session.cwd, agent: session.agent ?? null, scmLaunch: session.scmLaunch ?? null, startedBy: session.startedBy ?? null, ...source, gridLaunch: source.gridLaunch ?? null }, configKey, current, native)
+    const result = await buildLaunchOverrides(launchOverridesDeps, session.engine, { dsh: session.dsh ?? null, dshRuntime: session.dshRuntime ?? null, cwd: session.cwd, agent: session.agent ?? null, scmLaunch: session.scmLaunch ?? null, startedBy: session.startedBy ?? null, launchArgs: session.launchArgs, ...source, gridLaunch: source.gridLaunch ?? null, openclawLocal: session.openclawLocal ?? null }, configKey, current, native)
     if (!current()) return changed
     if (!result.ok && (result.unavailable || result.error === 'AGENT_CHANGED')) return result
     // Saved-API instructions remain available after an ordinary semantic refusal, as before.
@@ -115,7 +143,12 @@ export function createLaunchHelpers({ authority, prepareApiTools, launchOverride
     return { ...choice, ...(nativeHold ? { nativeHold } : {}) }
   }
 
-  const prepareSessionResume = (session: RegisteredSession): void => {
+  /**
+   * The conversation made resumable once its engine has stopped; true when its history was replaced. `current` is the
+   * operation's own: the history is replaced only while it holds, and is left as it was once it does not. Throws when
+   * the history could not be prepared; one too large or too slow to read here is left as it is, as the log says.
+   */
+  const prepareSessionResume = async (session: RegisteredSession, current: () => boolean): Promise<boolean> => {
     if (session.engine === 'pi') {
       // A Pi an older grid launch moved into the daemon's own folder resumes from its own home now.
       const roots = [gridConfigRoot(), join(env.ADAPTER_DATA_DIR, 'grid-launch-config')]
@@ -124,19 +157,59 @@ export function createLaunchHelpers({ authority, prepareApiTools, launchOverride
       // relaunch. Pi then resumes what it can find, as it did before.
       try {
         const home = bringPiSessionHome(session.transcriptPath, roots, sessions)
-        if (home && home !== session.transcriptPath) console.log(`[resume] ${sid(session.agentId)} · pi's conversation brought home · ${home}`)
+        if (home && home !== session.transcriptPath) console.log(`[resume] ${sid(session.agentId)} · pi's conversation brought home · ${hashOf(home)}`)
       } catch (error) {
-        console.warn(`[resume] ${sid(session.agentId)} · could not bring pi's conversation home · ${error instanceof Error ? error.message : error}`)
+        console.warn(`[resume] ${sid(session.agentId)} · could not bring pi's conversation home · ${errorKind(error)}`)
       }
     }
-    const repair = prepareResume(session)
+    const repair = await prepareResume(session, current)
+    if (repair.unrepaired) {
+      console.warn(`[resume] ${sid(session.agentId)} · ${repairedItemsName(session.engine)} not repaired: ${UNREPAIRED[repair.unrepaired]} · the history is left as it is`)
+    }
     if (repair.repairedItems) {
-      // The rollout we tail was just shrunk in place. Move the tail to the repaired length now, before
-      // the resumed engine appends, or the watcher would read the whole repaired history as new lines
-      // and the live normalizer would replay the conversation into web/device. See Watcher.setTail.
-      if (repair.repairedBytes !== undefined) setTail(session.sessionId, repair.repairedBytes)
-      console.log(`[resume] repaired ${repair.repairedItems} ${repairedItemsName(session.engine)} · backup: ${repair.backupPath}`)
+      // Publication already moved Watcher's cursor in the rename's turn, before another reader or the engine runs.
+      console.log(`[resume] repaired ${repair.repairedItems} ${repairedItemsName(session.engine)} · private backup kept`)
+    }
+    return repair.repairedItems > 0
+  }
+
+  /**
+   * What the conversation runs now, as its engine's worker reads it from the conversation's own file, for a restart once
+   * its old engine has stopped (#6038): checked launch words, or null for the launch as built. A grid or saved-API agent,
+   * or a launch onto one, runs the grid's model and asks nothing. Never throws: a worker that is slow, gone or older,
+   * or an answer the core refuses, is null, and the line says why.
+   */
+  const askRunning = async (session: RegisteredSession, launch?: RunningLaunch): Promise<RestartAnswer | null> => {
+    const { engine, sessionId, transcriptPath } = session
+    if (!readerEngine(engine) || !runningHosted(engine) || !sessionId || !transcriptPath) return null
+    // On grid as retarget counts it (retarget.ts onGrid): a row with `grid` and no `gridLaunch` runs the grid's model too.
+    if (session.grid || session.gridLaunch || launch?.gridLaunchRecord) return null
+    const started = performance.now()
+    const took = () => `${Math.round(performance.now() - started)} ms`
+    try {
+      const answer = await readRunning(engine, { sessionId, transcriptPath, cliVersion: askedVersion(session.cliVersion),
+        launchMode: launchMode(engine, launch?.extraArgs ?? []) })
+      // Its words become argv: checked here, where they are put in, whatever read them (cli/AGENTS.md, rule 5).
+      if (!restartAnswer(engine, answer)) throw new EngineReadError('ENGINE_INVALID_REPLY')
+      console.log(answer ? `[restart] ${sid(session.agentId)} keeps ${answer.rule} · ${effortOf(answer.args)} · ${took()}` : `[restart] ${sid(session.agentId)} keeps nothing · ${took()}`)
+      return answer
+    } catch (error) {
+      console.log(`[restart] ${sid(session.agentId)} keeps nothing · ${error instanceof EngineReadError ? error.code : errorKind(error)} · ${took()}`)
+      return null
     }
   }
-  return { relaunchOverrides, refreshGridWebSearch, downgradedPermission, prepareSessionResume }
+
+  /**
+   * A stopped agent's resume (lib/resumeAgentService.ts): its overrides, with what its conversation runs in place of the
+   * launch model's words. Its engine is not running, so the read is of a file no engine writes; it comes before the
+   * resume's Codex repair, one after the other.
+   */
+  const relaunchStopped = async (session: RegisteredSession, source: RegisteredSession, current: () => boolean): Promise<LaunchOverridesResult> => {
+    const built = await relaunchOverrides(session, source, current)
+    if (!built.ok) return built
+    if (!current()) return changed
+    const kept = await askRunning(session, built.overrides)
+    return { ...built, overrides: { ...built.overrides, extraArgs: keptArgs(session.engine, built.overrides.extraArgs, kept) } }
+  }
+  return { relaunchOverrides, refreshGridWebSearch, downgradedPermission, prepareSessionResume, askRunning, relaunchStopped }
 }

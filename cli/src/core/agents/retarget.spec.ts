@@ -2,18 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyOpencodeSessionModel, parseOpencodeModelId, opencodeMajorVersion, opencodeV2TurnOpen } from '../../engines/launchControl.js'
 import { isOpencodeV2 } from '../../engines/launchControl.js'
 import { binaryOnPath } from '../../lib/binaryOnPath.js'
+import { builtinSqlite } from '../../lib/sqliteBuiltin.js'
 import { validateLaunchOverrides } from '../../lib/launchOverrides.js'
 import type { RegisteredSession } from '../../lib/registry.js'
 import { AgentRestartCoordinator, bypassPermissionFor, restartAgent } from '../../lib/restartAgent.js'
-import { probeGatewayRuntime } from '../../lib/gatewayRuntime.js'
 import { parseRuntimeProfile } from '../../lib/runtimeProfileWire.js'
-import { clearPaneRemainOnExit } from '../../lib/tmux.js'
-import { workspaceMissing } from '../../lib/workspaceCheck.js'
+import { folderNotAnswering, workspaceMissing } from '../../lib/workspaceCheck.js'
 import { TerminalAgentReconciler } from '../../lib/terminalAgentReconciler.js'
+import type { TerminalBackend } from '../../lib/terminalBackend.js'
 import { terminalRouteKey } from '../../lib/terminalRuntime.js'
 import { createAgentRetargeter, type RetargetDeps } from './retarget.js'
 import type { NativeLaunch } from '../../engines/nativeLaunch.js'
 import { GUEST_HARNESS_REFUSAL } from '../guestPolicy.js'
+import { resolvePaneEngineProcess } from '../../lib/paneEngineProcess.js'
+vi.mock('../../lib/paneEngineProcess.js', async (real) => ({ ...await real<object>(), resolvePaneEngineProcess: vi.fn() }))
 
 vi.mock('../../engines/launchControl.js', async (real) => ({
   ...await real<object>(),
@@ -28,7 +30,7 @@ vi.mock('../../engines/inProcess.js', async (real) => {
   return { ...actual, loadEngine: vi.fn(actual.loadEngine) }
 })
 vi.mock('../../lib/binaryOnPath.js', () => ({ binaryOnPath: vi.fn(() => true) }))
-vi.mock('../../lib/gatewayRuntime.js', async (real) => ({ ...await real<object>(), probeGatewayRuntime: vi.fn(async () => ({ kind: 'none' })) }))
+vi.mock('../../lib/sqliteBuiltin.js', async (real) => ({ ...await real<object>(), builtinSqlite: vi.fn(() => null) }))
 vi.mock('../../lib/gridLaunchWire.js', async (real) => ({ ...await real<object>(), describeGridLaunch: vi.fn(() => 'claude on Home'), gridEnvVarNames: vi.fn(() => ['ANTHROPIC_BASE_URL']) }))
 vi.mock('../../lib/launchOverrides.js', async (real) => ({ ...await real<object>(), validateLaunchOverrides: vi.fn(async () => ({ ok: true })) }))
 vi.mock('../../lib/restartAgent.js', async (real) => ({
@@ -37,11 +39,11 @@ vi.mock('../../lib/restartAgent.js', async (real) => ({
   restartAgent: vi.fn(async () => ({ ok: true, resumed: true, processIdentity: { pid: 2, startMarker: 'new', executable: '/bin/claude' } })),
 }))
 vi.mock('../../lib/runtimeProfileWire.js', async (real) => ({ ...await real<object>(), parseRuntimeProfile: vi.fn(() => ({ engine: 'claude', model: 'opus' })) }))
-vi.mock('../../lib/tmux.js', async (real) => ({
-  ...await real<object>(), clearPaneRemainOnExit: vi.fn(async () => {}),
+vi.mock('../../lib/processTable.js', async (real) => ({
+  ...await real<object>(),
   processLaunchArgs: vi.fn(async () => 'codex -c model_providers.grid.base_url=http://grid.local/v1'),
 }))
-vi.mock('../../lib/workspaceCheck.js', () => ({ workspaceMissing: vi.fn(() => null) }))
+vi.mock('../../lib/workspaceCheck.js', () => ({ workspaceMissing: vi.fn(() => null), folderNotAnswering: vi.fn(async () => null) }))
 
 const pane = { backend: 'tmux' as const, paneId: '%4' }
 const grid = { networkId: 'g1', networkName: 'Home', baseUrl: 'http://g', model: 'big', apiKey: 'k' }
@@ -49,19 +51,28 @@ const agent = (over: Partial<RegisteredSession> = {}): RegisteredSession => ({
   agentId: 'a1', sessionId: 's1', engine: 'claude', cwd: '/work', runtimes: [pane], processIdentity: { pid: 1, startMarker: 'old' }, ...over,
 }) as unknown as RegisteredSession
 
+/** Core's provider move (core/engines/providerMoves.ts), as main.ts hands it in: Codex's worker forks the conversation. */
+const moveConversation = vi.fn(async (_engine: string, _ask: Parameters<NonNullable<RetargetDeps['moveConversation']>>[1]) => 'prepared')
+
 function setup(row: RegisteredSession | null = agent(), over: Partial<RetargetDeps> = {}) {
   const release = vi.fn(), releaseRoute = vi.fn()
+  const tmux = { name: 'tmux', holdOpen: vi.fn(), respawn: vi.fn(),
+    clearEnv: vi.fn<NonNullable<TerminalBackend['clearEnv']>>(async () => ({ state: 'succeeded', dispatch: 'executed' })),
+    releaseHold: vi.fn<TerminalBackend['releaseHold']>(async () => {}) }
   const deps: RetargetDeps = {
     sessionTurnOpen: vi.fn(() => false),
     purgeBusy: vi.fn(() => false),
-    tmuxBackend: { clearEnv: vi.fn(async () => ({ state: 'succeeded' })) } as unknown as RetargetDeps['tmuxBackend'],
+    terminals: { backendFor: vi.fn((runtime: { backend: string }) => runtime.backend === 'tmux' ? tmux : undefined), instances: () => [tmux] } as unknown as RetargetDeps['terminals'],
     registry: {
       resolve: vi.fn(() => row ?? undefined),
       byAgent: vi.fn(() => row ?? undefined),
-      updateProcessIdentity: vi.fn(),
-      setGridLaunch: vi.fn(),
-      setSubscriptionModel: vi.fn(),
-      setActive: vi.fn(),
+      confirmLaunch: vi.fn<RetargetDeps['registry']['confirmLaunch']>(async (_id, input, authority) => {
+        if (!row || authority?.current?.() === false) return { state: 'not-published' }
+        const { gridLaunchRecord, ...fields } = input
+        Object.assign(row, fields, { active: true, launch: { state: 'ready' } },
+          gridLaunchRecord === undefined ? {} : { gridLaunch: gridLaunchRecord?.override ?? null, gridWebSearch: gridLaunchRecord?.webSearch ?? null })
+        return { state: 'confirmed', entry: structuredClone(row) }
+      }),
     } as unknown as RetargetDeps['registry'],
     runtimeProfiles: { selectedModel: vi.fn(() => 'runtime-v1:claude:opus') } as never,
     launchOverridesDeps: {} as never,
@@ -75,12 +86,75 @@ function setup(row: RegisteredSession | null = agent(), over: Partial<RetargetDe
     announceSession: vi.fn(),
     refreshGridAssignment: vi.fn(),
     opencodeDb: '/db/opencode.db',
+    moveConversation: moveConversation,
     ...over,
   }
-  return { deps, release, releaseRoute, retarget: createAgentRetargeter(deps) }
+  return { deps, tmux, release, releaseRoute, retarget: createAgentRetargeter(deps) }
 }
 
 describe('retargeting an agent', () => {
+  it('keeps the terminal held when a newer lifecycle follows confirmed retarget publication', async () => {
+    const run = setup()
+    const publish = vi.mocked(run.deps.registry.confirmLaunch).getMockImplementation()!
+    vi.mocked(run.deps.registry.confirmLaunch).mockImplementationOnce(async (...args) => {
+      const publication = await publish(...args)
+      run.deps.restartJobs.revision = () => 1
+      return publication
+    })
+    expect(await run.retarget({ agentId: 'a1', grid })).toMatchObject({ ok: false, error: 'AGENT_CHANGED' })
+    expect(run.tmux.releaseHold).not.toHaveBeenCalled()
+    expect(run.deps.announceSession).not.toHaveBeenCalled()
+  })
+  it.each(['same', 'gone', 'process', 'executable', 'not-published', 'empty receipt'] as const)('rechecks the retargeted process before durable readiness: %s', async proof => {
+    const run = setup()
+    const process = { pid: 2, startMarker: 'new', executable: '/bin/claude' }
+    const publish = vi.mocked(run.deps.registry.confirmLaunch).getMockImplementation()!
+    vi.mocked(run.deps.registry.confirmLaunch).mockImplementation(async (id, input, authority) => {
+      await authority?.refresh?.()
+      return proof === 'not-published' ? { state: 'not-published' } : proof === 'empty receipt' ? { state: 'confirmed', entry: null } : publish(id, input, authority)
+    })
+    vi.mocked(resolvePaneEngineProcess).mockResolvedValue(proof === 'gone' ? null
+      : proof === 'process' ? { ...process, startMarker: 'other' }
+      : proof === 'executable' ? { ...process, executable: 'other' } : process)
+    const result = await run.retarget({ agentId: 'a1', grid })
+    expect(result.ok).toBe(proof === 'same')
+    expect(run.tmux.releaseHold).toHaveBeenCalledTimes(proof === 'same' ? 1 : 0)
+    expect(run.deps.announceSession).toHaveBeenCalledTimes(proof === 'same' ? 1 : 0)
+  })
+  const named = { pid: 2, startMarker: 'new', executable: '/bin/claude' }, started = { ...named, executable: 'node' }
+  const refreshing = (run: ReturnType<typeof setup>) => {
+    const publish = vi.mocked(run.deps.registry.confirmLaunch).getMockImplementation()!
+    vi.mocked(run.deps.registry.confirmLaunch).mockImplementation(async (id, input, authority) => { await authority?.refresh?.(); return publish(id, input, authority) })
+  }
+
+  it('publishes a retargeted engine that named itself between the look and the refresh, under its new name', async () => {
+    const run = setup()
+    refreshing(run)
+    vi.mocked(restartAgent).mockResolvedValueOnce({ ok: true, resumed: true, processIdentity: started })
+    vi.mocked(resolvePaneEngineProcess).mockResolvedValue(named)
+    expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: true })
+    const calls = vi.mocked(run.deps.registry.confirmLaunch).mock.calls
+    expect(calls.map(call => call[1].processIdentity)).toEqual([started, named])
+    expect(calls[1]![1]).toMatchObject({ grid: { baseUrl: grid.baseUrl, model: grid.model }, gridLaunchRecord: { override: grid, webSearch: 'off' } })
+    expect(calls[0]![2]!.expires).toEqual(expect.any(Number))
+    expect(calls[1]![2]!.expires).toBe(calls[0]![2]!.expires)
+    expect(resolvePaneEngineProcess).toHaveBeenCalledWith(run.tmux, pane, 'claude')
+    expect(run.tmux.releaseHold).toHaveBeenCalledTimes(1)
+    expect(run.deps.announceSession).toHaveBeenCalledWith(expect.objectContaining({ processIdentity: named }))
+    expect(console.log).toHaveBeenCalledWith('[retarget] publication · engine renamed · a1')
+  })
+
+  it.each([['pid', { pid: 3 }], ['start', { startMarker: 'other' }]] as const)('still refuses a retargeted Node runtime whose %s changed', async (_what, change) => {
+    const run = setup()
+    refreshing(run)
+    vi.mocked(restartAgent).mockResolvedValueOnce({ ok: true, resumed: true, processIdentity: started })
+    vi.mocked(resolvePaneEngineProcess).mockResolvedValue({ ...named, ...change })
+    expect(await run.retarget({ agentId: 'a1', grid })).toMatchObject({ ok: false, error: 'RETARGET_FAILED' })
+    expect(run.deps.registry.confirmLaunch).toHaveBeenCalledTimes(1)
+    expect(run.tmux.releaseHold).not.toHaveBeenCalled()
+    expect(run.deps.announceSession).not.toHaveBeenCalled()
+    expect(vi.mocked(console.log).mock.calls.flat().some(line => String(line).includes('engine renamed'))).toBe(false)
+  })
   beforeEach(() => {
     vi.spyOn(console, 'log').mockImplementation(() => {})
     vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -93,6 +167,14 @@ describe('retargeting an agent', () => {
     expect(await run.retarget({ agentId: 'a1', grid })).toEqual(held)
     expect(run.deps.sessionTurnOpen).not.toHaveBeenCalled()
     expect(restartAgent).not.toHaveBeenCalled()
+  })
+
+  it('stops when the harness changes while its engine is inspected', async () => {
+    const row = agent()
+    const held = { ok: false, error: 'NATIVE_LAUNCH_HELD', unavailable: 'native', detail: 'Waiting for native evidence.' } as const
+    const run = setup(row, { launchOverridesDeps: { native: async () => { row.sessionId = 'replacement'; return held } } as never })
+    expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'AGENT_CHANGED', detail: 'The harness changed or stopped during retarget.' })
+    expect(validateLaunchOverrides).not.toHaveBeenCalled()
   })
 
   it.each(['ready', 'permission', 'snapshot'] as const)('keeps retarget native write and dispatch on one snapshot: %s', async mode => {
@@ -143,7 +225,7 @@ describe('retargeting an agent', () => {
       paneSwapDeps: () => ({ holdOpen: async () => { valid = false; return { ok: true } }, terminate, respawn,
         waitForProcess: async () => null, buildArgv: () => ['fixture-engine'], log: () => {} }),
     })
-    if (phase === 'clearing') vi.mocked(run.deps.tmuxBackend!.clearEnv).mockImplementationOnce(async (_pane, _vars, current) => {
+    if (phase === 'clearing') vi.mocked(run.tmux.clearEnv).mockImplementationOnce(async (_pane, _vars, current) => {
       valid = false
       expect(current?.()).toBe(false)
       return { state: 'succeeded', dispatch: 'executed' }
@@ -166,7 +248,7 @@ describe('retargeting an agent', () => {
     expect(await run.retarget({ agentId: 'a1', grid })).toMatchObject({ ok: false, error: 'RESPAWN_FAILED' })
     expect(respawn).toHaveBeenCalledExactlyOnceWith(['fixture-engine', 's1'])
     expect(keepAbandoned).not.toHaveBeenCalled()
-    expect(run.deps.registry.updateProcessIdentity).not.toHaveBeenCalled()
+    expect(run.deps.registry.confirmLaunch).not.toHaveBeenCalled()
   })
 
   describe('refusals before anything is touched', () => {
@@ -185,7 +267,7 @@ describe('retargeting an agent', () => {
       expect(run.deps.relaunchOverrides).not.toHaveBeenCalled()
       expect(restartAgent).not.toHaveBeenCalled()
     })
-    it.each(['validation', 'version', 'preparation', 'native-write', 'environment', 'bypass', 'permission', 'replacement', 'gateway', 'pane-option'] as const)(
+    it.each(['validation', 'version', 'preparation', 'native-write', 'environment', 'bypass', 'permission', 'replacement', 'pane-option'] as const)(
       'cannot publish or continue a retarget whose owner changes during %s', async phase => {
         const row = agent({ engine: 'opencode', subscriptionModel: 'fixture/model' })
         const run = setup(row, { relaunchOverrides: vi.fn(async () => ({ ok: true as const,
@@ -196,17 +278,16 @@ describe('retargeting an agent', () => {
           case 'version': vi.mocked(opencodeMajorVersion).mockImplementationOnce(async () => { replace(); return 2 }); break
           case 'preparation': vi.mocked(run.deps.relaunchOverrides).mockImplementationOnce(async () => { replace(); return { ok: true, overrides: { env: {}, extraArgs: [], clearEnv: [] } } }); break
           case 'native-write': vi.mocked(applyOpencodeSessionModel).mockImplementationOnce(async () => { replace(); return { ok: true } }); break
-          case 'environment': vi.mocked(run.deps.tmuxBackend!.clearEnv).mockImplementationOnce(async () => { replace(); return { state: 'succeeded', dispatch: 'executed' } }); break
+          case 'environment': vi.mocked(run.tmux.clearEnv).mockImplementationOnce(async () => { replace(); return { state: 'succeeded', dispatch: 'executed' } }); break
           case 'bypass': vi.mocked(bypassPermissionFor).mockImplementationOnce(async () => { replace(); return true }); break
           case 'permission': vi.mocked(run.deps.downgradedPermission).mockImplementationOnce(async () => { replace(); return {} }); break
           case 'replacement': vi.mocked(restartAgent).mockImplementationOnce(async () => { replace(); return { ok: true, resumed: true, processIdentity: { pid: 2, executable: 'opencode', startMarker: 'new' } } }); break
-          case 'gateway': vi.mocked(probeGatewayRuntime).mockImplementationOnce(async () => { replace(); return { kind: 'none' } as never }); break
-          case 'pane-option': vi.mocked(clearPaneRemainOnExit).mockImplementationOnce(async () => { replace() }); break
+          case 'pane-option': vi.mocked(run.tmux.releaseHold).mockImplementationOnce(async () => { replace() }); break
         }
         const result = await createAgentRetargeter(run.deps)({ agentId: 'a1', grid: phase === 'environment' ? null : grid })
         expect(result).toMatchObject({ ok: false, error: 'AGENT_CHANGED' })
-        expect(run.deps.registry.updateProcessIdentity).not.toHaveBeenCalled()
-        expect(run.deps.registry.setGridLaunch).not.toHaveBeenCalled()
+        if (phase === 'pane-option') expect(run.deps.registry.confirmLaunch).toHaveBeenCalledOnce()
+        else expect(run.deps.registry.confirmLaunch).not.toHaveBeenCalled()
         expect(run.deps.announceSession).not.toHaveBeenCalled()
       })
 
@@ -244,12 +325,42 @@ describe('retargeting an agent', () => {
     })
     it('for an agent being purged, no tmux, no agent, no tmux pane or no process to validate', async () => {
       expect(await setup(agent(), { purgeBusy: () => true }).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'AGENT_BUSY' })
-      expect(await setup(agent(), { tmuxBackend: null }).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'TMUX_UNAVAILABLE' })
+      expect(await setup(agent(), { terminals: { backendFor: () => undefined, instances: () => [] } }).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'TMUX_UNAVAILABLE' })
+      // A backend with no restart primitives is none to retarget on, whatever its name.
+      expect(await setup(agent(), { terminals: { backendFor: () => undefined, instances: () => [{ name: 'tmux' } as never] } }).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'TMUX_UNAVAILABLE' })
+      // A pty host machine's own code (Windows).
+      expect(await setup(agent(), { noBackendCode: 'PTY_HOST_UNAVAILABLE', terminals: { backendFor: () => undefined, instances: () => [] } }).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'PTY_HOST_UNAVAILABLE' })
       expect(await setup(null).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'AGENT_NOT_FOUND' })
       // A guest's harness: re-exec'd here it would run as the owner, on the owner's keys.
       expect(await setup(agent({ guest: 'kim@acme.io' })).retarget({ agentId: 'a1', grid })).toEqual(GUEST_HARNESS_REFUSAL)
       expect(await setup(agent({ runtimes: [] } as Partial<RegisteredSession>)).retarget({ agentId: 'a1', grid })).toMatchObject({ error: 'RETARGET_UNSUPPORTED_BACKEND' })
       expect(await setup(agent({ processIdentity: undefined } as Partial<RegisteredSession>)).retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'NO_ACTIVE_PROCESS' })
+    })
+    // The core keeps an agent whose terminal server ended for a second look (#5708, core/agents/discovery.ts), on the pane
+    // id it had, and a new server numbers its panes from %0 again: a pane of that id is someone else's. No process of the
+    // agent's runs in a pane it can name until that look decides it.
+    it('for an agent whose pane ended with its server, touching no pane of its id', async () => {
+      const run = setup(agent())
+      run.deps.agentReconciler.endedWithServer = vi.fn((row: RegisteredSession) => row.agentId === 'a1')
+      expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'NO_ACTIVE_PROCESS' })
+      expect(run.deps.acquireTerminalControl).not.toHaveBeenCalled()
+      expect(run.deps.paneSwapDeps).not.toHaveBeenCalled()
+      expect(restartAgent).not.toHaveBeenCalled()
+      expect(run.tmux.holdOpen).not.toHaveBeenCalled()
+      expect(run.tmux.respawn).not.toHaveBeenCalled()
+    })
+    // An agent already inactive when the switch began keeps the same receipt when discovery keeps it for a second look:
+    // only the mark says its pane ended with its server meanwhile, and a pane of its id is a new server's (#5708).
+    it('for an agent whose pane ends with its server during the switch, touching no pane of its id', async () => {
+      const run = setup(agent({ active: false } as Partial<RegisteredSession>))
+      let ended = false
+      run.deps.agentReconciler.endedWithServer = vi.fn(() => ended)
+      vi.mocked(run.deps.relaunchOverrides).mockImplementationOnce(async () => { ended = true; return { ok: true, overrides: {} } as never })
+      expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'AGENT_CHANGED', detail: 'The harness changed or stopped during retarget.' })
+      expect(run.deps.paneSwapDeps).not.toHaveBeenCalled()
+      expect(restartAgent).not.toHaveBeenCalled()
+      expect(run.tmux.holdOpen).not.toHaveBeenCalled()
+      expect(run.tmux.respawn).not.toHaveBeenCalled()
     })
 
     it('for a launch this machine cannot do, an OpenCode store it cannot rewrite, or a folder that is gone', async () => {
@@ -257,8 +368,39 @@ describe('retargeting an agent', () => {
       expect(await setup().retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'GRID_ENGINE_UNSUPPORTED', detail: 'no' })
       vi.mocked(binaryOnPath).mockReturnValueOnce(false)
       expect(await setup(agent({ engine: 'opencode' } as Partial<RegisteredSession>)).retarget({ agentId: 'a1', grid })).toMatchObject({ error: 'OPENCODE_SQLITE_MISSING' })
+      // Windows has no sqlite3 CLI, but node:sqlite rewrites the store just as well.
+      vi.mocked(binaryOnPath).mockReturnValueOnce(false)
+      vi.mocked(builtinSqlite).mockReturnValueOnce((class {}) as never)
+      expect(await setup(agent({ engine: 'opencode' } as Partial<RegisteredSession>)).retarget({ agentId: 'a1', grid })).not.toMatchObject({ error: 'OPENCODE_SQLITE_MISSING' })
       vi.mocked(workspaceMissing).mockReturnValueOnce({ ok: false, error: 'CWD_NOT_FOUND', detail: 'gone' } as never)
       expect(await setup().retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'CWD_NOT_FOUND', detail: 'gone' })
+    })
+
+    it('for a folder whose computer does not answer, before the engine is inspected or the pane touched', async () => {
+      const refusal = { ok: false, error: 'CWD_NOT_FOUND', detail: 'The network folder this agent works in is unavailable. Try again when it is back.' } as const
+      vi.mocked(folderNotAnswering).mockResolvedValueOnce(refusal)
+      vi.mocked(workspaceMissing).mockClear()
+      const native = vi.fn()
+      const run = setup(agent(), { launchOverridesDeps: { native } as never })
+      expect(await run.retarget({ agentId: 'a1', grid })).toEqual(refusal)
+      expect(folderNotAnswering).toHaveBeenCalledWith('/work')
+      expect(native).not.toHaveBeenCalled()
+      expect(workspaceMissing).not.toHaveBeenCalled()
+      expect(run.deps.acquireTerminalControl).not.toHaveBeenCalled()
+      expect(run.tmux.respawn).not.toHaveBeenCalled()
+    })
+
+    it('the harness changed while its folder was asked', async () => {
+      const row = agent()
+      const native = vi.fn()
+      vi.mocked(folderNotAnswering).mockImplementationOnce(async () => {
+        row.sessionId = 'replacement'
+        return { ok: false, error: 'CWD_NOT_FOUND', detail: 'The network folder this agent works in is unavailable. Try again when it is back.' }
+      })
+      const run = setup(row, { launchOverridesDeps: { native } as never })
+      expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: false, error: 'AGENT_CHANGED', detail: 'The harness changed or stopped during retarget.' })
+      expect(native).not.toHaveBeenCalled()
+      expect(run.deps.acquireTerminalControl).not.toHaveBeenCalled()
     })
 
     it('for a turn in progress, said so, without reading the screen', async () => {
@@ -324,7 +466,64 @@ describe('retargeting an agent', () => {
     })
   })
 
+
   describe('a move that goes ahead', () => {
+    // Codex 0.166 refuses to resume a conversation on another provider (thread/resume → ModelProviderMismatch);
+    // a move between a grid and its own login changes provider, so the conversation goes on in a fork of it.
+    it.each([
+      ['its own login onto a grid', agent({ engine: 'codex' }), grid, true],
+      ['a grid back to its own login', agent({ engine: 'codex', gridLaunch: grid }), null, true],
+      ['one grid to another (the same provider)', agent({ engine: 'codex', gridLaunch: grid }), { ...grid, networkId: 'g2' }, false],
+    ] as const)('continues a Codex conversation moved from %s in a fork only when its provider changes', async (_how, row, to, forks) => {
+      const run = setup(row)
+      expect(await run.retarget({ agentId: 'a1', grid: to })).toEqual({ ok: true })
+      expect(vi.mocked(restartAgent).mock.calls[0][0]).toEqual({ engine: 'codex', sessionId: 's1', ...(forks ? { continueInFork: true } : {}) })
+    })
+
+    it('prepares the fork onto a grid with the launch\'s own arguments, environment and executable', async () => {
+      const launch = { current: () => true, executable: { command: '/native/codex' }, environment: { NATIVE: '1' } } as unknown as NativeLaunch
+      const run = setup(agent({ engine: 'codex' }), {
+        relaunchOverrides: async () => ({ ok: true, overrides: { native: launch, env: { GRID_KEY: 'k' }, extraArgs: ['-m', 'big'], clearEnv: [] } }),
+      })
+      await run.retarget({ agentId: 'a1', grid })
+      expect(await vi.mocked(restartAgent).mock.calls[0][2].prepareFork!()).toBe('prepared')
+      const [engine, move] = moveConversation.mock.lastCall!
+      expect(engine).toBe('codex')
+      expect(move).toMatchObject({ sessionId: 's1', toGrid: true, args: ['-m', 'big'], cwd: '/work', env: { GRID_KEY: 'k', NATIVE: '1' }, command: '/native/codex' })
+    })
+
+    it('continues in a plain fork with no move to prepare where none is handed in', async () => {
+      const run = setup(agent({ engine: 'codex' }), { moveConversation: undefined })
+      await run.retarget({ agentId: 'a1', grid })
+      expect(vi.mocked(restartAgent).mock.calls[0][2].prepareFork).toBeUndefined()
+    })
+
+    it('prepares the fork home on the engine on the path, with the grid\'s variables gone', async () => {
+      vi.stubEnv('ANTHROPIC_BASE_URL', 'http://grid.local')
+      const run = setup(agent({ engine: 'codex', gridLaunch: grid, cwd: null }), {
+        relaunchOverrides: (async () => ({ ok: true, overrides: { env: {}, clearEnv: [] } })) as never,
+      })
+      await run.retarget({ agentId: 'a1', grid: null })
+      await vi.mocked(restartAgent).mock.calls[0][2].prepareFork!()
+      const move = moveConversation.mock.lastCall![1]
+      vi.unstubAllEnvs()
+      expect(move).toMatchObject({ toGrid: false, args: [], command: 'codex' })
+      expect(move).not.toHaveProperty('cwd')
+      expect(move.env.ANTHROPIC_BASE_URL).toBeUndefined()
+    })
+
+    it('resumes an engine whose conversations follow any provider (Claude Code) on every move', async () => {
+      const run = setup(agent())
+      expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: true })
+      expect(vi.mocked(restartAgent).mock.calls[0][0]).toEqual({ engine: 'claude', sessionId: 's1' })
+    })
+
+    it('starts fresh rather than forking a Codex agent with no conversation yet', async () => {
+      const run = setup(agent({ engine: 'codex', sessionId: '' }))
+      expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: true })
+      expect(vi.mocked(restartAgent).mock.calls[0][0]).toEqual({ engine: 'codex', sessionId: '' })
+    })
+
     it('keeps its route until a slow replacement is confirmed, even past the default hold timer', async () => {
       vi.useFakeTimers()
       const onDiscovered = vi.fn()
@@ -384,7 +583,7 @@ describe('retargeting an agent', () => {
       const row = agent({ engine: 'opencode', subscriptionModel: 'fixture/model' })
       const run = setup(row, { relaunchOverrides: vi.fn(async () => ({ ok: true as const,
         overrides: { env: {}, extraArgs: [], clearEnv: [], sessionModel: 'fixture/model' } })) })
-      if (phase === 'environment') vi.mocked(run.deps.tmuxBackend!.clearEnv).mockResolvedValueOnce({ state: 'failed', dispatch: 'rejected', reason: 'fixture failure' })
+      if (phase === 'environment') vi.mocked(run.tmux.clearEnv).mockResolvedValueOnce({ state: 'failed', dispatch: 'rejected', reason: 'fixture failure' })
       if (phase === 'permission') vi.mocked(run.deps.downgradedPermission).mockRejectedValueOnce(Error('fixture failure'))
       if (phase === 'cancelled') vi.mocked(applyOpencodeSessionModel).mockImplementationOnce(async () => {
         row.sessionId = 'replacement'
@@ -411,16 +610,16 @@ describe('retargeting an agent', () => {
 
     it('reports a replacement that started before a later non-Error exception', async () => {
       const run = setup()
-      vi.mocked(probeGatewayRuntime).mockRejectedValueOnce('fixture probe unavailable')
+      vi.mocked(run.tmux.releaseHold).mockRejectedValueOnce('fixture release unavailable')
       expect(await run.retarget({ agentId: 'a1', grid })).toMatchObject({ ok: false, error: 'RETARGET_FAILED',
-        detail: 'The replacement process started, but retarget did not complete. fixture probe unavailable' })
-      expect(run.deps.registry.updateProcessIdentity).not.toHaveBeenCalled()
+        detail: 'The replacement process started, but retarget did not complete. fixture release unavailable' })
+      expect(run.deps.registry.confirmLaunch).toHaveBeenCalledOnce()
     })
 
     it('does not announce a row removed by a publication observer', async () => {
       const run = setup()
-      vi.mocked(run.deps.registry.setActive).mockImplementationOnce(() => { vi.mocked(run.deps.registry.byAgent).mockReturnValue(undefined); return true })
-      expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: true })
+      vi.mocked(run.deps.registry.confirmLaunch).mockImplementationOnce(async () => { vi.mocked(run.deps.registry.byAgent).mockReturnValue(undefined); return { state: 'confirmed', entry: null } })
+      expect(await run.retarget({ agentId: 'a1', grid })).toMatchObject({ ok: false, error: 'AGENT_CHANGED' })
       expect(run.deps.announceSession).not.toHaveBeenCalled()
     })
 
@@ -430,17 +629,31 @@ describe('retargeting an agent', () => {
       expect(await run.retarget({ agentId: 'a1', grid })).toEqual({ ok: true })
       expect(run.deps.agentReconciler.holdRoute).toHaveBeenCalled()
       expect(restartAgent).toHaveBeenCalledWith({ engine: 'claude', sessionId: 's1' }, true, { isCurrent: expect.any(Function) })
-      // The grid is read off the new process's command line, never its executable alone.
-      expect(run.deps.registry.updateProcessIdentity).toHaveBeenCalledWith('a1', expect.objectContaining({ pid: 2 }), 'none')
-      expect(run.deps.registry.setGridLaunch).toHaveBeenCalledWith('a1', { override: grid, webSearch: 'off' })
-      expect(run.deps.registry.setSubscriptionModel).toHaveBeenCalledWith('a1', 'opus')
-      expect(run.deps.registry.setActive).toHaveBeenCalledWith('a1', true)
-      expect(run.deps.refreshGridAssignment).toHaveBeenCalledWith(agent())
-      expect(clearPaneRemainOnExit).toHaveBeenCalledWith('%4', expect.any(Function))
+      // No gateway: the row keeps the one it had, and the relaunched engine says it again (a hook, or Codex's argv).
+      expect(run.deps.registry.confirmLaunch).toHaveBeenCalledWith('a1', expect.objectContaining({ processIdentity: expect.objectContaining({ pid: 2 }), grid: { baseUrl: grid.baseUrl, model: grid.model } }), expect.anything())
+      expect(run.deps.registry.confirmLaunch).toHaveBeenCalledWith('a1', expect.objectContaining({ gridLaunchRecord: { override: grid, webSearch: 'off' } }), expect.anything())
+      expect(run.deps.registry.confirmLaunch).toHaveBeenCalledWith('a1', expect.objectContaining({ subscriptionModel: 'opus' }), expect.anything())
+      expect(run.deps.registry.confirmLaunch).toHaveBeenCalledWith('a1', expect.anything(), expect.anything())
+      expect(run.deps.refreshGridAssignment).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'a1', launch: { state: 'ready' }, grid: { baseUrl: grid.baseUrl, model: grid.model } }))
+      expect(run.tmux.releaseHold).toHaveBeenCalledWith(pane, expect.any(Function))
       expect(run.deps.announceSession).toHaveBeenCalled()
       expect(run.release).toHaveBeenCalled()
       expect(run.releaseRoute).toHaveBeenCalled()
       expect(log.mock.calls.map(([line]) => String(line))).toContain('claude on Home · retargeted a1 · resumed')
+    })
+
+    it('writes the grid it launched on the row, and none for a move home', async () => {
+      const run = setup()
+      await run.retarget({ agentId: 'a1', grid })
+      expect(vi.mocked(run.deps.registry.confirmLaunch).mock.calls.at(-1)![1].grid).toEqual({ baseUrl: grid.baseUrl, model: grid.model ?? null })
+      const { model: _model, ...modelless } = grid
+      await run.retarget({ agentId: 'a1', grid: modelless })
+      expect(vi.mocked(run.deps.registry.confirmLaunch).mock.calls.at(-1)![1].grid).toEqual({ baseUrl: grid.baseUrl, model: null })
+      const home = setup(agent({ grid: { baseUrl: 'x', model: null } } as Partial<RegisteredSession>), {
+        relaunchOverrides: vi.fn(async () => ({ ok: true, overrides: {} })) as never,
+      })
+      await home.retarget({ agentId: 'a1', grid: null })
+      expect(vi.mocked(home.deps.registry.confirmLaunch).mock.calls.at(-1)![1].grid).toBeNull()
     })
 
     it('remembers only the model of the agent\'s own login, never a grid\'s, never the one it moves to', async () => {
@@ -448,12 +661,12 @@ describe('retargeting an agent', () => {
       // Grid to grid: the memory stays as it was.
       const fromGrid = setup(agent({ grid: { baseUrl: 'x' }, subscriptionModel: 'sonnet' } as Partial<RegisteredSession>))
       await fromGrid.retarget({ agentId: 'a1', grid })
-      expect(fromGrid.deps.registry.setSubscriptionModel).toHaveBeenCalledWith('a1', 'sonnet')
+      expect(fromGrid.deps.registry.confirmLaunch).toHaveBeenCalledWith('a1', expect.objectContaining({ subscriptionModel: 'sonnet' }), expect.anything())
       // The engine still reports the grid's model: that is not the one to remember.
       vi.mocked(parseRuntimeProfile).mockReturnValueOnce({ engine: 'claude', model: 'big' } as never)
       const reporting = setup(agent())
       await reporting.retarget({ agentId: 'a1', grid })
-      expect(reporting.deps.registry.setSubscriptionModel).not.toHaveBeenCalled()
+      expect(vi.mocked(reporting.deps.registry.confirmLaunch).mock.calls.at(-1)![1]).not.toHaveProperty('subscriptionModel')
       // Another engine's model, or none observed: nothing to remember.
       vi.mocked(parseRuntimeProfile).mockReturnValueOnce({ engine: 'opencode', model: 'big-pickle' } as never).mockReturnValueOnce(null as never)
       await setup().retarget({ agentId: 'a1', grid })
@@ -469,19 +682,53 @@ describe('retargeting an agent', () => {
       vi.mocked(restartAgent).mockResolvedValueOnce({ ok: true, resumed: false, processIdentity: { pid: 2, startMarker: 'n' } } as never)
       expect(await run.retarget({ agentId: 'a1', grid: null })).toEqual({ ok: true })
       expect(vi.mocked(validateLaunchOverrides).mock.lastCall?.[2]).toEqual({ gridLaunch: null, codexHome: undefined, subscriptionModel: 'opus' })
-      expect(run.deps.tmuxBackend!.clearEnv).toHaveBeenCalledWith(pane, ['ANTHROPIC_BASE_URL'], expect.any(Function))
-      expect(run.deps.registry.setGridLaunch).toHaveBeenCalledWith('a1', null)
-      expect(run.deps.registry.setSubscriptionModel).not.toHaveBeenCalled()
+      expect(run.tmux.clearEnv).toHaveBeenCalledWith(pane, ['ANTHROPIC_BASE_URL'], expect.any(Function))
+      expect(run.deps.registry.confirmLaunch).toHaveBeenCalledWith('a1', expect.objectContaining({ gridLaunchRecord: null }), expect.anything())
+      expect(vi.mocked(run.deps.registry.confirmLaunch).mock.calls.at(-1)![1]).not.toHaveProperty('subscriptionModel')
       expect(log.mock.calls.map(([line]) => String(line))).toContain('claude on its own login · retargeted a1 · fresh session')
       const none = setup(agent(), { relaunchOverrides: vi.fn(async () => ({ ok: true, overrides: {} })) as never })
       await none.retarget({ agentId: 'a1', grid: null })
       expect(vi.mocked(validateLaunchOverrides).mock.lastCall?.[2]).toMatchObject({ subscriptionModel: null })
     })
 
+    // Task #3449: the move home is built from its own source, so it dropped the launch model, and an agent came back from a grid
+    // without its xhigh (lib/launchOverrides.ts ranks the launch model above the remembered one).
+    it('back home: the launch model rides with the remembered model; a move onto a grid carries none', async () => {
+      const launchModel = { model: 'opus', effort: 'xhigh' }
+      const home = setup(agent({ grid: { baseUrl: 'x' }, subscriptionModel: 'opus', launchModel } as Partial<RegisteredSession>), {
+        relaunchOverrides: vi.fn(async () => ({ ok: true, overrides: {} })) as never,
+      })
+      expect(await home.retarget({ agentId: 'a1', grid: null })).toEqual({ ok: true })
+      expect(vi.mocked(validateLaunchOverrides).mock.lastCall?.[2]).toEqual({ gridLaunch: null, codexHome: undefined, subscriptionModel: 'opus', launchModel })
+      expect(home.deps.relaunchOverrides).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ launchModel }), expect.any(Function), undefined)
+      const away = setup(agent({ launchModel } as Partial<RegisteredSession>))
+      await away.retarget({ agentId: 'a1', grid })
+      expect(away.deps.relaunchOverrides).toHaveBeenCalledWith(expect.anything(), expect.not.objectContaining({ launchModel: expect.anything() }),
+        expect.any(Function), undefined)
+    })
+
+    it('on a ptyhost pane: swapped through that pane\'s own backend, the grid\'s names cleared by the respawn on the way home', async () => {
+      const pty = { backend: 'ptyhost' as const, instance: 'p1', paneId: '%3' }
+      const ptyBackend = { name: 'ptyhost', holdOpen: vi.fn(), respawn: vi.fn(), releaseHold: vi.fn(async () => {}) }
+      const row = agent({ runtimes: [pty], grid: { baseUrl: 'x' }, subscriptionModel: 'opus' } as Partial<RegisteredSession>)
+      const run = setup(row, {
+        terminals: { backendFor: vi.fn(() => ptyBackend as never), instances: () => [ptyBackend as never] },
+        relaunchOverrides: vi.fn(async () => ({ ok: true, overrides: {} })) as never,
+      })
+      expect(await run.retarget({ agentId: 'a1', grid: null })).toEqual({ ok: true })
+      expect(run.deps.terminals.backendFor).toHaveBeenCalledWith(pty)
+      // No session env to clear first: the grid's names go with the respawn, out of the pane's create-time env.
+      expect(run.deps.paneSwapDeps).toHaveBeenCalledWith(expect.objectContaining({ agentId: 'a1', processIdentity: { pid: 1, startMarker: 'old' }, grid: { baseUrl: 'x' } }), { backend: ptyBackend, runtime: pty }, { clearPaneEnv: ['ANTHROPIC_BASE_URL'] }, null, expect.any(Function))
+      expect(run.deps.agentReconciler.holdRoute).toHaveBeenCalledWith(terminalRouteKey(pty), null)
+      expect(ptyBackend.releaseHold).toHaveBeenCalledWith(pty, expect.any(Function))
+      expect(run.tmux.clearEnv).not.toHaveBeenCalled()
+      expect(run.tmux.releaseHold).not.toHaveBeenCalled()
+    })
+
     it('fails cleanly when the pane will not be cleared, or the respawn does not come up', async () => {
       const home = { relaunchOverrides: vi.fn(async () => ({ ok: true, overrides: {} })) as never }
       const run = setup(agent(), home)
-      vi.mocked(run.deps.tmuxBackend!.clearEnv).mockResolvedValueOnce({ state: 'failed', reason: 'no session' } as never).mockResolvedValueOnce({ state: 'unknown' } as never)
+      vi.mocked(run.tmux.clearEnv).mockResolvedValueOnce({ state: 'failed', reason: 'no session' } as never).mockResolvedValueOnce({ state: 'unknown' } as never)
       expect(await run.retarget({ agentId: 'a1', grid: null })).toEqual({ ok: false, error: 'GRID_CLEAR_FAILED', detail: 'no session' })
       expect(await run.retarget({ agentId: 'a1', grid: null })).toEqual({ ok: false, error: 'GRID_CLEAR_FAILED', detail: 'tmux would not clear the pane environment' })
       vi.mocked(restartAgent).mockResolvedValueOnce({ ok: false, detail: 'no process' } as never)
@@ -548,7 +795,19 @@ describe('retargeting an agent', () => {
       vi.mocked(restartAgent).mockResolvedValueOnce({ ok: false, detail: 'spawn failed' })
       expect(await run.retarget({ agentId: 'a1', grid })).toMatchObject({ ok: false, error: 'RESPAWN_FAILED',
         detail: expect.stringContaining('native model change was applied') })
-      expect(run.deps.registry.updateProcessIdentity).not.toHaveBeenCalled()
+      expect(run.deps.registry.confirmLaunch).not.toHaveBeenCalled()
     })
+  })
+  // A fresh move (a new conversation on the grid, the old one reopened on the way home) served only a retired model
+  // switch, which went with #3901: every move reopens the row's own conversation, whatever an older caller asks.
+  it('reopens the row\'s own conversation on every move, and starts none fresh', async () => {
+    const out = setup(agent({ sessionId: 'S1' }))
+    expect(await out.retarget({ agentId: 'a1', grid, fresh: true } as never)).toEqual({ ok: true })
+    expect(vi.mocked(restartAgent).mock.calls[0][0]).toEqual({ engine: 'claude', sessionId: 'S1' })
+    const home = setup(agent({ grid: { baseUrl: 'x' }, gridLaunch: grid, sessionId: 'S2', subscriptionSessionId: 'S1' } as unknown as Partial<RegisteredSession>),
+      { relaunchOverrides: vi.fn(async () => ({ ok: true, overrides: {} })) as never })
+    expect(await home.retarget({ agentId: 'a1', grid: null })).toEqual({ ok: true })
+    expect(vi.mocked(restartAgent).mock.calls[1][0]).toEqual({ engine: 'claude', sessionId: 'S2' })
+    expect(vi.mocked(home.deps.paneSwapDeps).mock.calls[0]).toHaveLength(5)
   })
 })

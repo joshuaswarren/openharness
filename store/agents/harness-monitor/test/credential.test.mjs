@@ -7,11 +7,14 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { closeBridges, listAgents, localCredentialHeaders } from '../lib/bridge.mjs'
 
+// A folder too long for a socket has one under the home folder: only a home too long as well is left on the port.
+process.env.HOME = `/${'h'.repeat(120)}`
+
 const CREDENTIAL = `test-local-credential-${'a'.repeat(21)}` // the CLI's shape: 43 base64url characters
 
-/** A data folder as the CLI leaves it: 0700, holding a 0600 `hook-credential` (or none). */
+/** A data folder as the CLI leaves it, too long to hold a socket: the one case on TCP, with the credential: 0700, holding a 0600 `hook-credential` (or none). */
 function dataDir({ credential = CREDENTIAL, mode = 0o600, folderMode = 0o700 } = {}) {
-  const dir = join(mkdtempSync(join(tmpdir(), 'hps-credential-')), 'data')
+  const dir = join(mkdtempSync(join(tmpdir(), 'hps-credential-')), 'data-'.padEnd(120, 'x'))
   mkdirSync(dir, { mode: 0o700 })
   if (credential !== null) { writeFileSync(join(dir, 'hook-credential'), `${credential}\n`, { mode: 0o600 }); chmodSync(join(dir, 'hook-credential'), mode) }
   chmodSync(dir, folderMode)
@@ -78,6 +81,16 @@ test('the local credential is read the way the CLI reads it, and only then', () 
   assert.deepEqual(localCredentialHeaders({ ADAPTER_DATA_DIR: dataDir({ credential: 'too-short' }) }), {})
 })
 
+// On Windows the credential never goes to the port, whose holder may be another account's: the Team account's daemon
+// starts at boot, before the owner's (audit W1). The package reaches the daemon over its proven pipe instead (localDaemon.mjs).
+test('on Windows no credential is read: it never goes to the port', (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'win32' })
+  t.after(() => Object.defineProperty(process, 'platform', platform))
+  assert.deepEqual(localCredentialHeaders({ ADAPTER_DATA_DIR: dataDir({ mode: 0o666, folderMode: 0o777 }) }), {})
+  assert.deepEqual(localCredentialHeaders({ ADAPTER_DATA_DIR: dataDir() }), {}, 'nor a credential the POSIX checks would pass')
+})
+
 test('the bridge shows the daemon its local credential', async (t) => {
   const bridge = await gatedBridge()
   t.after(() => { closeBridges(); return bridge.close() })
@@ -92,4 +105,25 @@ test('without a readable credential nothing is sent, and the refusal is named as
   const env = { HPS_BRIDGE_URL: bridge.url, ADAPTER_DATA_DIR: dataDir({ credential: null }) }
   await assert.rejects(listAgents('m', { env, timeoutMs: 2000 }), /refused this process's local credential/)
   assert.ok(bridge.seen.length > 0 && bridge.seen.every((header) => header === undefined))
+})
+
+test("the credential is read from the daemon's data folder", (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'linux' })
+  t.after(() => Object.defineProperty(process, 'platform', platform))
+  // A home too long for a socket under either root: the one case that reads the credential.
+  const home = join(mkdtempSync(join(tmpdir(), 'hps-home-')), 'home-'.padEnd(120, 'x'))
+  const credentialIn = (credential, ...folder) => {
+    const dir = join(home, ...folder)
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+    writeFileSync(join(dir, 'hook-credential'), `${credential}\n`, { mode: 0o600 })
+  }
+  const OTHER = `test-moved-credential-${'b'.repeat(21)}`
+  credentialIn(CREDENTIAL, '.harness', 'cli', 'data')
+  assert.deepEqual(localCredentialHeaders({ HOME: home }), { 'X-Harness-Local': CREDENTIAL }, 'a Linux home not moved yet')
+  credentialIn(OTHER, '.local', 'share', 'harness', 'cli', 'data')
+  assert.deepEqual(localCredentialHeaders({ HOME: home }), { 'X-Harness-Local': CREDENTIAL }, 'a data root without the marker')
+  writeFileSync(join(home, '.local', 'share', 'harness', '.harness-root'), '1\n', { mode: 0o600 })
+  assert.deepEqual(localCredentialHeaders({ HOME: home }), { 'X-Harness-Local': OTHER }, 'a Linux home moved to the XDG data root')
 })

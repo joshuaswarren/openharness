@@ -1,8 +1,8 @@
 import 'dart:collection';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
-import '../agent_messages/tab_settings.dart' show AgentMessageLeader;
 import '../auth/auth_session.dart';
 import '../core/config.dart';
 import '../core/models.dart';
@@ -50,12 +50,16 @@ class ApiClient {
   final LocalDaemonTransport? localTransport;
   late final Dio _dio = _buildDio();
 
+  /// The time, for when harness shares are read again ([sharesReadInterval], [sharesRetryDelays]).
+  final DateTime Function() _clock;
+
   ApiClient({
     required this.config,
     required this.session,
     this.auth,
     this.localTransport,
-  });
+    DateTime Function()? clock,
+  }) : _clock = clock ?? DateTime.now;
 
   Dio _buildDio() {
     final dio = attachHttpLog(
@@ -132,6 +136,15 @@ class ApiClient {
     return value != null && value > 1 ? value : 1;
   }
 
+  /// An answer's Retry-After in delta-seconds (the backend's busy answers and
+  /// the local CLI passing them on); null when absent or unreadable.
+  static Duration? retryAfter(Headers headers) {
+    final values = headers['retry-after'];
+    final value = values == null || values.isEmpty ? null : values.first.trim();
+    if (value == null || !RegExp(r'^\d{1,9}$').hasMatch(value)) return null;
+    return Duration(seconds: int.parse(value));
+  }
+
   // -- auth (proxied by the local CLI — no credential on this leg) --
   /// [onVocabulary] hears [usageVocabulary] from every answer, a refusal
   /// included; a request that got no answer says nothing.
@@ -160,11 +173,12 @@ class ApiClient {
           body is Map && body['error'] is Map
               ? (body['error'] as Map)['code']
               : null,
+          retryAfter: retryAfter(response.headers),
         );
       }
       return Map<String, dynamic>.from(body['data'] as Map);
     } on DioException catch (error) {
-      throw ProductReportFailure(switch (error.type) {
+      final measure = switch (error.type) {
         DioExceptionType.connectionTimeout ||
         DioExceptionType.sendTimeout ||
         DioExceptionType.receiveTimeout =>
@@ -172,7 +186,12 @@ class ApiClient {
         DioExceptionType.connectionError =>
           ProductHealthMeasure.reportFailureUnreachable,
         _ => ProductHealthMeasure.reportFailureOther,
-      });
+      };
+      // No answer in time, or none at all: waited out like a busy one.
+      throw ProductReportFailure(
+        measure,
+        backOff: measure != ProductHealthMeasure.reportFailureOther,
+      );
     }
   }
 
@@ -241,6 +260,20 @@ class ApiClient {
     return unwrapApiResponse(res) as Map<String, dynamic>?;
   }
 
+  /// Saves the signed-in person's own account name (backend `PATCH
+  /// /api/auth/me`, task #2654) and answers the profile as [me] does. The
+  /// backend validates it; the daemon says a refusal in its own fixed line by
+  /// the backend's code (#5366). A daemon or backend from before the route
+  /// answers 404.
+  Future<Map<String, dynamic>?> updateMe({required String name}) async {
+    final res = await _dio.patch(
+      '/api/auth/me',
+      data: {'name': name},
+      options: Options(headers: {'x-adapter-local': '1'}),
+    );
+    return unwrapApiResponse(res) as Map<String, dynamic>?;
+  }
+
   // -- the desk: the account's tabs, the same on every computer (proxied by the local CLI) --
 
   /// `{revision, tabs}` as the backend holds it; null when the daemon predates the desk (404) or is
@@ -275,26 +308,6 @@ class ApiClient {
     final res = await _dio.get('/api/agent-messages');
     if (res.statusCode == 404) return null;
     return unwrapApiResponse(res) as Map<String, dynamic>?;
-  }
-
-  /// A desk tab's Agent Messages settings (backend PATCH /api/agent-messages/tabs/:tabId): [leader]
-  /// sets it, [clearLeader] removes it. Answers `{tabId, enabled, leader, revision}`; a refusal
-  /// (400 `INVALID_LEADER` "Choose a harness in this tab.") throws [ApiException].
-  Future<Map<String, dynamic>> setAgentMessageTab(
-    String tabId, {
-    bool? enabled,
-    AgentMessageLeader? leader,
-    bool clearLeader = false,
-  }) async {
-    final res = await _dio.patch(
-      '/api/agent-messages/tabs/${Uri.encodeComponent(tabId)}',
-      data: {
-        'enabled': ?enabled,
-        if (leader != null) 'leader': leader.toJson() else if (clearLeader) 'leader': null,
-      },
-      options: Options(headers: {'x-adapter-local': '1'}),
-    );
-    return Map<String, dynamic>.from(unwrapApiResponse(res) as Map);
   }
 
   // -- account-wide Experimental preferences --
@@ -380,6 +393,13 @@ class ApiClient {
     );
   }
 
+  /// Whether Add Phone's sign-in code cannot be had on this computer right
+  /// now: on Windows, the daemon's pipe did not prove itself at the last ask
+  /// ([LocalDaemonTransport.trustedRoutesUnavailable]). Never in a viewer
+  /// build, which asks the backend itself.
+  bool get phoneSignInUnavailable =>
+      auth == null && (localTransport?.trustedRoutesUnavailable ?? false);
+
   /// A one-time code that signs a phone in to this account: the Add Phone
   /// QR's `h=`, which the phone redeems for a session of its own instead of
   /// asking for an emailed code (backend `lib/harnessSession.ts`).
@@ -387,7 +407,7 @@ class ApiClient {
   /// Minted by the backend against the daemon's own session, and the daemon
   /// hands it out over its owner-only socket and nowhere else — a code that
   /// signs a device in is a credential. So null is an ordinary answer: an
-  /// older daemon or backend, this app on the TCP fallback, the backend down.
+  /// older daemon or backend, a missing private transport, the backend down.
   /// The QR then goes without it and the phone falls back to the email code.
   Future<({String code, Duration ttl})?> phoneSignInCode() async {
     try {
@@ -409,6 +429,26 @@ class ApiClient {
     } catch (_) {
       return null;
     }
+  }
+
+  /// A sign-in already approved for this account, for an Intern 3 with no screen to show a QR on:
+  /// `{ticket, expiresIn}` (backend `issueBoxTicket`). Handed to it over its setup hotspot; it
+  /// spends it once it is on the person's Wi-Fi (`harness login --ticket`). A credential, so the
+  /// daemon gives it over its owner-only socket alone, as [phoneSignInCode].
+  Future<String> boxTicket() async {
+    final res = await _dio.post(
+      '/api/auth/box/ticket',
+      data: const <String, Object?>{},
+      options: Options(headers: {'x-adapter-local': '1'}),
+    );
+    // An older CLI does not know the route: its door's 404. The dialog offers its update.
+    if (res.statusCode == 404) throw HarnessTooOldException();
+    final data = unwrapApiResponse(res);
+    final ticket = data is Map ? data['ticket'] : null;
+    if (ticket is! String || ticket.isEmpty) {
+      throw ApiException('Harness did not send a sign-in for Intern 3.');
+    }
+    return ticket;
   }
 
   // -- the account's device key log (viewer builds: straight to the backend, signed) --
@@ -669,12 +709,53 @@ class ApiClient {
   int _accountRevision = 0;
   int _machineRequestRevision = 0;
 
+  /// How long a read of `/api/harness-shares` stands for, unless a push says they changed
+  /// ([sharesChanged]). Read through this computer's daemon, it took 14 to 16 s, or failed with a 504
+  /// after 20 s, on Diego's app (2026-10-28), where every `machines_changed` (one every 1 to 3 minutes,
+  /// each four times) started another. 15 minutes rides the app's 15-minute backend tick
+  /// (`AppNotifier.machineListSafetyNetInterval`); a push still reads them at once.
+  static const sharesReadInterval = Duration(minutes: 15);
+
+  /// How long a failed shares read waits before the next, the last shares read standing in meanwhile:
+  /// a failure that only marked the list stale was read again at once, by recovery and the next push.
+  static const sharesRetryDelays = [
+    Duration(minutes: 1),
+    Duration(minutes: 2),
+    Duration(minutes: 5),
+  ];
+
+  /// When the last shares read that answered started; null while none has for this account.
+  DateTime? _sharesReadAt;
+  int _sharesFailures = 0;
+  DateTime? _sharesRetryAt;
+
+  /// Pushes saying the shares changed, and how many of them the last answered read covers.
+  int _sharesAsked = 0;
+  int _sharesAnswered = 0;
+
+  /// A push said a harness shared with this account was invited or taken back: the next machine
+  /// read reads the shares too, once any wait after a failure is over.
+  void sharesChanged() => _sharesAsked++;
+
+  bool _sharesDue(DateTime now) {
+    final retryAt = _sharesRetryAt;
+    if (retryAt != null && now.isBefore(retryAt)) return false;
+    final readAt = _sharesReadAt;
+    return readAt == null ||
+        _sharesAsked > _sharesAnswered ||
+        now.difference(readAt) >= sharesReadInterval;
+  }
+
   /// Sharing fallback belongs to the account that loaded it. Late responses
   /// must not refill it after sign-out or while a new sign-in is starting.
   void resetAccountCache() {
     ++_accountRevision;
     _sharedMachines = [];
     lastMachinesStale = false;
+    _sharesReadAt = null;
+    _sharesRetryAt = null;
+    _sharesFailures = 0;
+    _sharesAnswered = _sharesAsked;
   }
 
   void _requireAccount(int revision) {
@@ -683,10 +764,15 @@ class ApiClient {
     }
   }
 
+  /// The two GETs [machines] makes (`/api/machines`, `/api/harness-shares`): its own method, so a test can answer and
+  /// count them under a fake clock.
+  @visibleForTesting
+  Future<Response<dynamic>> machinesGet(String path) => _dio.get(path);
+
   Future<List<Machine>> machines() async {
     final account = _accountRevision;
     final request = ++_machineRequestRevision;
-    final res = await _dio.get('/api/machines');
+    final res = await machinesGet('/api/machines');
     _requireAccount(account);
     final data = unwrapApiResponse(res) as Map<String, dynamic>;
     var stale = data['stale'] == true;
@@ -701,22 +787,38 @@ class ApiClient {
         Machine.fromJson(Map<String, dynamic>.from(row as Map)),
     ].where((m) => !owned.any((own) => own.machineId == m.machineId)).toList();
     var sharedMachines = _sharedMachines;
-    try {
-      final shared = await _dio.get('/api/harness-shares');
-      _requireAccount(account);
-      if (shared.statusCode == 404) {
-        sharedMachines = [];
-      } else {
-        final body = unwrapApiResponse(shared) as Map<String, dynamic>;
-        sharedMachines = [
-          for (final row in body['machines'] as List? ?? const [])
-            Machine.fromJson(Map<String, dynamic>.from(row as Map)),
-        ];
+    final now = _clock();
+    if (_sharesDue(now)) {
+      final asked = _sharesAsked;
+      try {
+        final shared = await machinesGet('/api/harness-shares');
+        _requireAccount(account);
+        if (shared.statusCode == 404) {
+          sharedMachines = [];
+        } else {
+          final body = unwrapApiResponse(shared) as Map<String, dynamic>;
+          sharedMachines = [
+            for (final row in body['machines'] as List? ?? const [])
+              Machine.fromJson(Map<String, dynamic>.from(row as Map)),
+          ];
+        }
+        _sharesReadAt = now;
+        _sharesAnswered = asked;
+        _sharesFailures = 0;
+        _sharesRetryAt = null;
+      } catch (error) {
+        if (isUnauthorizedError(error)) rethrow;
+        _requireAccount(account);
+        final delay =
+            sharesRetryDelays[_sharesFailures < sharesRetryDelays.length
+                ? _sharesFailures
+                : sharesRetryDelays.length - 1];
+        _sharesFailures++;
+        _sharesRetryAt = _clock().add(delay);
       }
-    } catch (error) {
-      if (isUnauthorizedError(error)) rethrow;
-      stale = true;
     }
+    // With no shares read yet there is nothing to stand in for them: the list is stale until one answers.
+    if (_sharesReadAt == null) stale = true;
     _requireAccount(account);
     if (request == _machineRequestRevision) {
       _sharedMachines = sharedMachines;
@@ -768,6 +870,13 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+/// This computer's Harness predates a route the app asked of it (its door's 404): updating it is
+/// the way on.
+class HarnessTooOldException extends ApiException {
+  HarnessTooOldException()
+    : super('Update Harness on this computer to set up Intern 3.', status: 404);
+}
+
 bool isUnauthorizedError(Object error) =>
     error is AccessTokenFailure && error.signedOut ||
     error is DioException &&
@@ -814,7 +923,8 @@ bool isTransientApiError(Object error) {
 /// and useless to the person reading it: what they need is which leg failed.
 /// The daemon not listening, the daemon not answering (it proxies to the
 /// backend, so that is nearly always the backend being slow), or the backend
-/// answering with a sentence of its own, which the daemon forwards verbatim.
+/// refusing, which the daemon says in a fixed line of its own, never the
+/// backend's words (#5366).
 String describeApiError(Object error) {
   if (error is ApiException) return error.message;
   if (error is DioException) {

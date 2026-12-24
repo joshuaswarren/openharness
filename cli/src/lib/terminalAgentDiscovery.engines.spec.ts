@@ -4,10 +4,10 @@
  * These cases were written against tmuxAgentDiscovery.ts's copy of the same rules, which nothing but its
  * tests ran; they now hold the code that runs.
  */
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AgentEngine } from '../engines/types.js'
 import { agentCommandOwnershipSnapshot, type AgentCommandOwnershipSnapshot } from './engineBin.js'
-import type { ProcessRow } from './tmux.js'
+import type { ProcessRow } from './processTable.js'
 import { discoverTerminalAgentsFromSnapshot, type DiscoveredTerminalAgent } from './terminalAgentDiscovery.js'
 import { terminalPlacementKey, terminalRouteKey } from './terminalRuntime.js'
 import type { TerminalRootObservation } from './terminalTypes.js'
@@ -49,6 +49,12 @@ const ambiguous = (result: ReturnType<typeof discover>, paneId: string): boolean
 /** What makes two scans' agents the same agent: the engine, its pane and its process. */
 const identity = (agent: DiscoveredTerminalAgent | undefined): unknown =>
   agent && { engine: agent.engine, primaryRuntimeKey: agent.primaryRuntimeKey, processIdentity: agent.processIdentity }
+
+beforeEach(() => {
+  // The engine lookup reads PATH: never the worker's, whose folders decide what engineBin.ts covers (#4983).
+  vi.stubEnv('PATH', '')
+})
+afterEach(() => { vi.unstubAllEnvs() })
 
 describe('which engine process owns a pane', () => {
   const fixtures: Array<[AgentEngine, string, string]> = [
@@ -143,6 +149,8 @@ describe('which engine process owns a pane', () => {
     ['cursor', 'node', '/opt/cursor-agent/versions/1.2.3/index.js'],
     ['opencode', 'opencode.exe', '/opt/lib/node_modules/opencode-ai/bin/opencode.exe'],
     ['pi', 'node', '/opt/lib/node_modules/pi-coding-agent/dist/cli.js'],
+    // Pi 1.5.0 moved it, and every new Pi agent then stayed "Starting" (DESKTOP-0TFH0OJ, 2026-11-05).
+    ['pi', 'node', '/opt/lib/node_modules/pi-coding-agent/dist/bundle/cli.js'],
     ['hermes', 'python3', '/opt/hermes-agent/hermes'],
     ['commandcode', 'node', '/opt/lib/node_modules/command-code/dist/index.mjs'],
     ['devin', 'python3', '/opt/devin/cli/_versions/1.2.3/bin/devin'],

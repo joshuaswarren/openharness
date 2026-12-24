@@ -4,6 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
+
+// Whether the host starts an event-loop delay monitor: one samples on a 20 ms timer, 50 wakeups a second in a
+// process with nothing else to do.
+const loopMonitors = vi.hoisted(() => ({ started: 0 }))
+vi.mock('node:perf_hooks', async (original) => {
+  const real = await original<typeof import('node:perf_hooks')>()
+  return { ...real, monitorEventLoopDelay: (...args: Parameters<typeof real.monitorEventLoopDelay>) => { loopMonitors.started++; return real.monitorEventLoopDelay(...args) } }
+})
 import type { MasterChannel } from '../harnessd/coreLink.js'
 import { heldOffFile, hostServices, LEAVE_GRACE_MS, REFUSED, runServiceProcess, serviceFaults, type ServiceHostOptions, type ServiceProcessOptions } from './process.js'
 
@@ -29,7 +37,7 @@ class FakeChannel extends EventEmitter implements MasterChannel {
   readonly beats: unknown[] = []
   readonly parentPid = 1
   send = (message: unknown) => { this.beats.push(message) }
-  memoryUsage() { return { rss: 10, heapUsed: 5 } }
+  memoryUsage() { return { rss: 10, heapUsed: 5, external: 3 } }
 }
 
 describe('the process the services run in', () => {
@@ -41,7 +49,6 @@ describe('the process the services run in', () => {
     channel: new FakeChannel(),
     env: {},
     exit: (code) => exits.push(code),
-    loopDelay: { take: () => 4, stop: vi.fn() },
     onSignal: (signal, handler) => { if (signal === 'SIGTERM') sigterm = handler },
     ...over,
   })
@@ -49,13 +56,20 @@ describe('the process the services run in', () => {
   beforeEach(() => { vi.useFakeTimers(); exits = []; sigterm = null })
   afterEach(() => vi.useRealTimers())
 
+  it('wakes for nothing between beats: no event-loop delay monitor, whose 20 ms timer cost an idle host 0.075% of a core', () => {
+    loopMonitors.started = 0
+    const channel = new FakeChannel()
+    host({ channel, env: {} }).leave(0)
+    expect(loopMonitors.started).toBe(0)
+    expect(channel.beats).toEqual([{ type: 'harnessd:heartbeat', rssBytes: 10, heapUsedBytes: 5, externalBytes: 3 }])
+  })
+
   it('beats to the master as the core does, one beat for all it runs, and exits when the master goes', async () => {
     const channel = new FakeChannel()
-    const loopDelay = { take: () => 4, stop: vi.fn() }
-    const running = host({ channel, loopDelay, env: { HARNESSD_WATCHDOG_MS: '3000' } })
+    const running = host({ channel, env: { HARNESSD_WATCHDOG_MS: '3000' } })
     const stops = [vi.fn(), vi.fn()]
     for (const stop of stops) running.add({ stop })
-    expect(channel.beats).toEqual([{ type: 'harnessd:heartbeat', rssBytes: 10, heapUsedBytes: 5, loopDelayMs: 4 }])
+    expect(channel.beats).toEqual([{ type: 'harnessd:heartbeat', rssBytes: 10, heapUsedBytes: 5, externalBytes: 3 }])
     vi.advanceTimersByTime(1_000)
     expect(channel.beats).toHaveLength(2)
     channel.emit('disconnect')
@@ -63,7 +77,6 @@ describe('the process the services run in', () => {
     // Every service it runs is stopped before it goes.
     for (const stop of stops) expect(stop).toHaveBeenCalledOnce()
     expect(exits).toEqual([0])
-    expect(loopDelay.stop).toHaveBeenCalled()
     vi.advanceTimersByTime(10_000)
     expect(channel.beats).toHaveLength(2)
   })
@@ -94,6 +107,81 @@ describe('the process the services run in', () => {
     // The bound it had set on the stop is gone with it.
     await vi.advanceTimersByTimeAsync(LEAVE_GRACE_MS)
     expect(exits).toEqual([0])
+  })
+
+  it('stops what it runs when the master asks it to leave (Windows has no SIGTERM to send)', async () => {
+    const channel = new FakeChannel()
+    const running = host({ channel })
+    const stop = vi.fn()
+    running.add({ stop })
+    channel.emit('message', { type: 'harnessd:status', status: {} })
+    channel.emit('message', { type: 'harnessd:shutdown' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(stop).toHaveBeenCalledOnce()
+    expect(exits).toEqual([0])
+  })
+
+  describe('with a service whose stop leaves a worker thread Node would join (the viewers, lib/folderWatches.ts)', () => {
+    let order: string[]
+    const killing = (over: Partial<ServiceHostOptions> = {}) => {
+      order = []
+      return host({ exit: (code) => { order.push(`exit ${code}`); exits.push(code) }, kill: () => order.push('kill'), ...over })
+    }
+    const slowStop = (name: string) => {
+      let done!: () => void
+      const stop = vi.fn(() => new Promise<void>((resolve) => { done = () => { order.push(`${name} stopped`); resolve() } }))
+      return { stop, done: () => done() }
+    }
+
+    it('ends its process by SIGKILL once every service has stopped, on the master\'s stop or its going', async () => {
+      for (const end of ['SIGTERM', 'disconnect', 'shutdown'] as const) {
+        const channel = new FakeChannel()
+        const running = killing({ channel })
+        const viewers = slowStop('viewers')
+        const store = slowStop('store')
+        running.add({ stop: viewers.stop, exitsByKill: true })
+        running.add({ stop: store.stop })
+        if (end === 'SIGTERM') sigterm!()
+        else if (end === 'disconnect') channel.emit('disconnect')
+        else channel.emit('message', { type: 'harnessd:shutdown' })
+        await vi.advanceTimersByTimeAsync(0)
+        viewers.done()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(order).toEqual(['viewers stopped'])
+        store.done()
+        await vi.advanceTimersByTimeAsync(LEAVE_GRACE_MS)
+        expect(order).toEqual(['viewers stopped', 'store stopped', 'kill'])
+      }
+      expect(exits).toEqual([])
+    })
+
+    it('ends by SIGKILL when a stop failed too: that service is as stopped as it will get', async () => {
+      const running = killing()
+      running.add({ stop: () => Promise.reject(new Error('a watch would not close')), exitsByKill: true })
+      running.leave(0)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(order).toEqual(['kill'])
+    })
+
+    it('keeps the exit code of a crash, and exits when the stops outlive their grace', async () => {
+      const crashed = killing({ env: { HARNESSD_TEST_FAULTS: 'edge.crash' } })
+      crashed.add({ stop: vi.fn(), exitsByKill: true })
+      await vi.advanceTimersByTimeAsync(200)
+      expect(order).toEqual(['exit 1'])
+      const hung = killing({ leaveGraceMs: 300 })
+      hung.add({ stop: () => new Promise<void>(() => {}), exitsByKill: true })
+      hung.leave(0)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(order).toEqual(['exit 0'])
+    })
+
+    it('a process without one exits as ever, never by SIGKILL', async () => {
+      const running = killing()
+      running.add({ stop: vi.fn() })
+      running.leave(0)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(order).toEqual(['exit 0'])
+    })
   })
 
   it('exits all the same when a service never finishes stopping', async () => {
@@ -141,6 +229,27 @@ describe('the process the services run in', () => {
     } finally {
       ;(process as { send?: unknown }).send = send
       on.mockRestore()
+      exit.mockRestore()
+    }
+  })
+
+  it('ends this process by SIGKILL by default, for a service that asks it', async () => {
+    const send = process.send
+    ;(process as { send?: unknown }).send = undefined
+    const on = vi.spyOn(process, 'once').mockImplementation(() => process)
+    const kill = vi.spyOn(process, 'kill').mockImplementation(() => true)
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never)
+    try {
+      hostServices({ name: 'viewers', services: ['viewers'] }).add({ stop: vi.fn(), exitsByKill: true })
+      const leave = on.mock.calls.find(([event]) => event === 'disconnect')![1] as () => void
+      leave()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(kill).toHaveBeenCalledWith(process.pid, 'SIGKILL')
+      expect(exit).not.toHaveBeenCalled()
+    } finally {
+      ;(process as { send?: unknown }).send = send
+      on.mockRestore()
+      kill.mockRestore()
       exit.mockRestore()
     }
   })
@@ -199,7 +308,7 @@ describe('a service in its own process', () => {
       { type: 'session_other_result', payload: { error: 'SERVICE_FAILED', service: 'search', requestId: 'r3' } },
     ]))
     // What went wrong is logged here, as the core's host logs it, and not told to whoever asked.
-    expect(lines).toEqual(expect.arrayContaining(['[service search] session_tail failed · index gone', '[service search] session_other failed · not an error']))
+    expect(lines).toEqual(expect.arrayContaining(['[service search] session_tail failed · Error', '[service search] session_other failed · string']))
   })
 
   it('tells each handler who asked, as the core established it, and the least it could be when that is missing', async () => {
@@ -218,13 +327,28 @@ describe('a service in its own process', () => {
     // A guest's session, whose guest it is: never anything a payload says.
     socket().say({ type: 'session_search', payload: { requestId: 'r9', guest: 'lee@acme.io' }, asker: { local: false, owner: false, guest: 'kim@acme.io' } })
     socket().say({ type: 'session_search', payload: { requestId: 'r10', guest: 'lee@acme.io' }, asker: { local: false, owner: false, guest: 7 } })
-    await vi.waitFor(() => expect(asked).toHaveLength(10))
+    // Another of the owner's machines, as the core said it: never one a payload names, and none when malformed.
+    const remote = { local: false, owner: true }
+    socket().say({ type: 'session_search', payload: { requestId: 'r11', machine: { machineId: 'm_payload', label: 'Theirs' } }, asker: { ...remote, machine: { machineId: 'm_desk', label: 'Desk' } } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r12' }, asker: { ...remote, machine: { machineId: 'm_desk', label: null } } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r13' }, asker: { ...remote, machine: { machineId: '', label: 'Desk' } } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r14' }, asker: { ...remote, machine: { machineId: 7, label: 'Desk' } } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r15' }, asker: { ...remote, machine: { machineId: 'm_desk', label: 7 } } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r16' }, asker: { ...remote, machine: { machineId: 'm_desk' } } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r17', machine: { machineId: 'm_payload', label: null } }, asker: { ...remote, machine: null } })
+    // The door over the daemon's own socket, as the core said it: never a payload's, and nothing else is that door.
+    socket().say({ type: 'session_search', payload: { requestId: 'r18', door: 'socket' }, asker: { local: true, owner: true, door: 'socket' } })
+    socket().say({ type: 'session_search', payload: { requestId: 'r19', door: 'socket' }, asker: { local: true, owner: true, door: 'tcp' } })
+    await vi.waitFor(() => expect(asked).toHaveLength(19))
     expect(asked).toEqual([
       { local: true, owner: true }, { local: false, owner: false }, { local: false, owner: false },
       { local: true, owner: true, connection: 'local:1', requestId: 'cmd-1' }, { local: true, owner: true },
       { local: false, owner: true, accountOwner: false }, { local: false, owner: true, accountOwner: true },
       { local: false, owner: true },
       { local: false, owner: false, guest: 'kim@acme.io' }, { local: false, owner: false },
+      { ...remote, machine: { machineId: 'm_desk', label: 'Desk' } }, { ...remote, machine: { machineId: 'm_desk', label: null } },
+      remote, remote, remote, remote, remote,
+      { local: true, owner: true, door: 'socket' }, { local: true, owner: true },
     ])
   })
 
@@ -261,6 +385,31 @@ describe('a service in its own process', () => {
     // The core gone: nobody is left to read any answer, so all that is left is aborted.
     socket().drop()
     expect(asked[3].closed.aborted).toBe(true)
+  })
+
+  // A service that keeps something of its own per connection (an agent browser's viewers' streams) hears each end.
+  it('tells the service a connection ended after what it asked is aborted, and logs a throw', async () => {
+    const order: string[] = []
+    const closedConnections: string[] = []
+    run({
+      requests: { command: (_payload: Record<string, unknown>, _asker: unknown, closed?: AbortSignal) => new Promise(() => { closed!.addEventListener('abort', () => order.push('aborted')) }) },
+      onConnectionClosed: (connection) => {
+        order.push(`closed ${connection}`)
+        closedConnections.push(connection)
+        if (connection === 'conn-x') throw new Error('kept nothing')
+      },
+    })
+    socket().open()
+    socket().say({ type: 'command', payload: { id: 'a1', requestId: 'a1' }, asker: { local: false, owner: true, connection: 'conn-a' } })
+    await vi.waitFor(() => expect(order).toEqual([]))
+    await Promise.resolve()
+    socket().say({ type: 'service_connection_closed', payload: { connection: 'conn-a' } })
+    expect(order).toEqual(['aborted', 'closed conn-a'])
+    socket().say({ type: 'service_connection_closed', payload: { connection: 'conn-x' } })
+    expect(lines).toContain('[service search] connection closed failed · Error')
+    // Not a connection's name: nobody to tell.
+    socket().say({ type: 'service_connection_closed', payload: { connection: 7 } })
+    expect(closedConnections).toEqual(['conn-a', 'conn-x'])
   })
 
   it('hears what the core tells it, and asks the core what it needs to know', async () => {
@@ -312,7 +461,7 @@ describe('a service in its own process', () => {
     // A binary frame its handler cannot take is logged, and the link goes on.
     onBinary.mockImplementationOnce(() => { throw new Error('bad bytes') })
     socket().emit('message', Buffer.from([7]), true)
-    expect(lines).toContain('[service search] binary frame failed · bad bytes')
+    expect(lines).toContain('[service search] binary frame failed · Error')
     socket().drop()
     expect(onDisconnected).toHaveBeenCalledOnce()
     // Gone: bytes cannot be sent, and a notice is dropped rather than thrown.
@@ -324,7 +473,7 @@ describe('a service in its own process', () => {
     socket().open()
     socket().say({ type: 'connected', payload: {} })
     socket().drop()
-    expect(lines).toContain('[service search] disconnect failed · stuck')
+    expect(lines).toContain('[service search] disconnect failed · Error')
     // A socket that refuses the bytes as they are written: not sent.
     vi.advanceTimersByTime(400)
     const failing = new FakeSocket('x', true)
@@ -466,8 +615,8 @@ describe('a service in its own process', () => {
     expect(requests.session_search).not.toHaveBeenCalled()
     expect(onEvent.mock.calls).toEqual([[{ kind: 'deleteHistory', sessionId: 's1' }]])
     expect(lines).toEqual(expect.arrayContaining([
-      '[service search] session_search failed · injected fault: search.session_search',
-      '[service search] touch failed · injected fault: search.touch',
+      '[service search] session_search failed · Error',
+      '[service search] touch failed · Error',
     ]))
   })
 
@@ -481,9 +630,9 @@ describe('a service in its own process', () => {
     } })
     socket().open()
     for (const kind of ['throws', 'rejects', undefined, 'fine']) socket().say({ type: 'service_event', payload: kind ? { kind } : {} })
-    await vi.waitFor(() => expect(lines).toContain('[service search] rejects failed · index closed'))
+    await vi.waitFor(() => expect(lines).toContain('[service search] rejects failed · Error'))
     expect(heard).toEqual(['throws', 'rejects', undefined, 'fine'])
-    expect(lines).toEqual(expect.arrayContaining(['[service search] throws failed · bad row', '[service search] event failed · not an error']))
+    expect(lines).toEqual(expect.arrayContaining(['[service search] throws failed · Error', '[service search] event failed · string']))
   })
 
   it('says it connected on the console by default', () => {

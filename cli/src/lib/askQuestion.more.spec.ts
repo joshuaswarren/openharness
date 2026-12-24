@@ -186,6 +186,28 @@ describe('isApprovalDialog', () => {
     expect(isApprovalDialog(view({ dialog: '$ ls', rows: [{ number: '1', label: 'Red', checked: false }, { number: '2', label: 'No', checked: false }] }))).toBe(false)
     expect(isApprovalDialog(view({ dialog: '$ ls', rows: [{ number: '1', label: 'Yes', checked: false }, { number: '2', label: 'Maybe', checked: false }] }))).toBe(false)
   })
+
+  it('is Hermes\'s and Copilot\'s approval, which boxes its command with no `$ ` line', () => {
+    expect(isApprovalDialog(asQuestion(parseEngineQuestionPane('hermes', permission('hermes'))))).toBe(true)
+    expect(isApprovalDialog(asQuestion(parseEngineQuestionPane('copilot', permission('copilot'))))).toBe(true)
+  })
+
+  it('is not Hermes\'s or Copilot\'s question, nor a yes/no dialog that only asks to allow', () => {
+    expect(isApprovalDialog(asQuestion(parseEngineQuestionPane('hermes', fixture('hermes'))))).toBe(false)
+    expect(isApprovalDialog(asQuestion(parseEngineQuestionPane('hermes', fixture('hermes-lock'))))).toBe(false)
+    expect(isApprovalDialog(asQuestion(parseEngineQuestionPane('copilot', fixture('copilot'))))).toBe(false)
+    expect(isApprovalDialog(view({ dialog: 'Do you want to allow this?' }))).toBe(false)
+  })
+
+  it('is not Hermes\'s approval whose boxed command pushes its title out of the dialog: read as a question, as today', () => {
+    // The dialog reaches 12 lines above the rows (dialogAbove); a longer command leaves `Dangerous Command` above it.
+    const lines = permission('hermes').split('\n')
+    const at = lines.findIndex((line) => line.includes('curl -s    '))
+    lines.splice(at + 1, 0, ...Array<string>(12).fill(lines[at].replace('curl -s', '  -v   ')))
+    const long = asQuestion(parseEngineQuestionPane('hermes', lines.join('\n')))
+    expect(long.dialog).not.toContain('Dangerous Command')
+    expect(isApprovalDialog(long)).toBe(false)
+  })
 })
 
 describe('an answer whose key names no question (regression: a short or empty key matched every question)', () => {
@@ -386,6 +408,42 @@ describe('AskQuestionController — refusing before anything is typed', () => {
     expect(await pinned.controller.answer(drink('Tea'))).toEqual({ ok: true })
     expect(acquire).toHaveBeenCalledWith('s1', { forAnswer: true })
     expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  // A message being typed holds the pane for a moment (#6068).
+  it('waits for a pane that is busy for a moment, then keys the answer once', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const release = vi.fn(), wait = vi.fn(async () => {})
+    const acquire = vi.fn<() => (() => void) | null>().mockReturnValueOnce(null).mockReturnValueOnce(null).mockReturnValue(release)
+    const r = rig([DRINK, CLOSED], { deps: { acquireControl: acquire, wait } })
+    expect(await r.controller.answer(drink('Tea'))).toEqual({ ok: true })
+    expect(r.keys).toEqual(['1'])
+    expect(wait.mock.calls.slice(0, 2)).toEqual([[100], [100]])
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it('waits 5 seconds at most, and types nothing', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    let waited = 0
+    const r = rig([DRINK], { deps: { acquireControl: () => null, wait: async (ms) => { waited += ms } } })
+    expect(await r.controller.answer(drink('Tea'))).toMatchObject({ ok: false, error: 'ANSWER_BUSY' })
+    expect(waited).toBe(5_000)
+    expect(r.keys).toEqual([])
+  })
+
+  it('looks for the agent and its question again after the wait: gone or another by then, nothing is typed', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    let there = true
+    const gone = rig([DRINK], { deps: { acquireControl: () => null, wait: async () => { there = false },
+      getSession: () => there ? { sessionId: 's1', tmuxPane: '%1', engine: 'claude' } as unknown as RegisteredSession : undefined } })
+    expect(await gone.controller.answer(drink('Tea'))).toMatchObject({ ok: false, error: 'AGENT_NOT_FOUND' })
+    expect(gone.keys).toEqual([])
+
+    let busy = true
+    const changed = rig([dialog('Which snack?', ['Cake', 'Fruit'])], { deps: { acquireControl: () => busy ? null : () => {}, wait: async () => { busy = false } } })
+    expect(await changed.controller.answer(drink('Tea'))).toMatchObject({ ok: false, error: 'STALE_QUESTION' })
+    expect(changed.keys).toEqual([])
   })
 
   it('drives one answer at a time per agent: a second one while the first is keyed is ANSWER_BUSY', async () => {
@@ -652,6 +710,24 @@ describe('QuestionWatcher — polling', () => {
     expect(gone).toEqual([idOf(DRINK)])
   })
 
+  // A permission answered in a Harness pane closes its card as the dialog leaves (core/questions.ts onQuestionGone).
+  it.each(['claude', 'codex'] as const)('%s: its permission prompt is announced, then closed once the dialog leaves the pane', async (engine) => {
+    const captures = [permission(engine), CLOSED, CLOSED]
+    let i = 0
+    const seen: string[] = [], gone: string[] = []
+    const w = new QuestionWatcher({
+      getSession: () => session({ engine }), capture: async () => captures[i++] ?? CLOSED, hasDevice: () => true,
+      onQuestion: (_s, id) => { seen.push(id) }, onQuestionGone: (_s, id) => { gone.push(id) },
+    })
+    const tick = (): Promise<void> => (w as unknown as { tick: (s: string) => Promise<void> }).tick('s1')
+    await tick()
+    expect(seen).toEqual([idOf(permission(engine), engine)])
+    await tick()
+    expect(gone).toEqual([])          // one empty read may be a repaint
+    await tick()
+    expect(gone).toEqual(seen)
+  })
+
   it('says once per change when it pauses (no device, an answer being keyed) and when it polls again', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
     let device = true
@@ -712,6 +788,18 @@ describe('QuestionWatcher — what it announces', () => {
     expect(seen).toHaveLength(1)
     await tick()
     expect(seen[1].detail).toEqual({ permission: false, dialog: 'Which color should I report?' })
+  })
+
+  it('announces Copilot\'s approval as a permission ask', async () => {
+    const seen: Array<{ permission: boolean; dialog: string } | undefined> = []
+    const copilot = new QuestionWatcher({
+      getSession: () => ({ sessionId: 's1', engine: 'copilot' } as unknown as RegisteredSession),
+      capture: async () => permission('copilot'), hasDevice: () => true,
+      onQuestion: (_s, _id, _q, detail) => { seen.push(detail) },
+    })
+    await (copilot as unknown as { tick: (s: string) => Promise<void> }).tick('s1')
+    expect(seen).toHaveLength(1)
+    expect(seen[0]?.permission).toBe(true)
   })
 })
 

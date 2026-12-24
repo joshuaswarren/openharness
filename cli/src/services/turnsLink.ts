@@ -10,6 +10,7 @@
  * to be `unknown`: it may have been written, and nothing here can tell.
  */
 import type { CoreApi, TurnDelivery } from '../core/api.js'
+import { errorKind } from '../lib/log.js'
 
 type Payload = Record<string, unknown>
 type DeliveryTurns = Pick<CoreApi['turns'], 'deliver' | 'cancelDelivery' | 'onDelivery'>
@@ -34,15 +35,16 @@ export function turnsLink(query: (query: string, payload: Payload) => Promise<Pa
   const tell = (event: TurnDelivery): void => {
     for (const listener of listeners) {
       try { listener(event) } catch (error) {
-        log(`[deliveries] a listener failed on ${event.deliveryId.slice(0, 40)} · ${error instanceof Error ? error.message : String(error)}`)
+        log(`[deliveries] a listener failed on ${event.deliveryId.slice(0, 40)} · ${errorKind(error)}`)
       }
     }
   }
   const cancel = async (deliveryId: string): Promise<boolean> =>
     (await query('cancel_delivery', { deliveryId }).catch((): Payload => ({}))).cancelled === true
   const turns: DeliveryTurns = {
-    deliver: (agentId, text, deliveryId) => {
-      void query('deliver', { agentId, text, deliveryId }).then(
+    deliver: (agentId, text, deliveryId, options) => {
+      // `quiet`: a core older than this process ignores it, and the turn it starts tells as any turn does.
+      void query('deliver', { agentId, text, deliveryId, ...(options?.quiet ? { quiet: true } : {}) }).then(
         (answer) => { if (typeof answer.error === 'string') tell({ deliveryId, sessionId: agentId, state: 'rejected', reason: answer.error }) },
         () => tell({ deliveryId, sessionId: agentId, state: 'unknown', reason: 'The core did not confirm this delivery.' }),
       )

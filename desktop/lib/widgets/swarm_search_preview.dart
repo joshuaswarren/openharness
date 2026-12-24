@@ -24,6 +24,7 @@ import 'engine_identity.dart';
 import 'search_result_text.dart' show SessionSnippetText;
 import 'session_tail_view.dart';
 import 'swarm_preview_scroll.dart';
+import 'laid_out_list.dart';
 
 typedef _PreviewAgent = ({MachineState machine, Agent agent});
 
@@ -466,7 +467,7 @@ class _SwarmSearchPreviewState extends State<SwarmSearchPreview> {
           return Semantics(
             container: true,
             label: 'Command preview',
-            child: ListView(
+            child: LaidOutListView(
               key: ValueKey('preview-content:${row.id}'),
               controller: _scroll,
               padding: padding,
@@ -514,7 +515,7 @@ class _SwarmSearchPreviewState extends State<SwarmSearchPreview> {
         final agents = _agents(app, row);
         if (row.isGroup || agents.length != 1) _scroll.reversed = false;
         final content = row.isGroup || agents.length != 1
-            ? ListView.builder(
+            ? LaidOutListView.builder(
                 key: ValueKey('preview-content:${row.id}'),
                 controller: _scroll,
                 padding: padding,
@@ -744,8 +745,9 @@ class _AgentPreview extends StatelessWidget {
         : 'Recent request';
     final activity = working ? record?.liveText : null;
     final response = record?.response ?? (!working ? record?.liveText : null);
+    // A dialog's wait reads its line, never its empty prompt (#5694).
     final excerpt =
-        waiting?.prompt ??
+        waiting?.line ??
         (working
             ? request ?? activity ?? response
             : record?.contextResponse ?? response ?? request);
@@ -777,7 +779,7 @@ class _AgentPreview extends StatelessWidget {
                         ),
                 ),
                 if (!terminal) const SizedBox(height: 8),
-                Text(_displayText(waiting.prompt), style: body),
+                Text(_displayText(waiting.line), style: body),
                 if (waiting.options.isNotEmpty) ...[
                   SizedBox(height: terminal ? cell.height : 12),
                   Text(waiting.options.take(6).join('  ·  '), style: muted),
@@ -1048,6 +1050,9 @@ class _AgentPreview extends StatelessWidget {
             ),
           if (!terminal) const SizedBox(height: 8),
           if (project?.cwd case final cwd?) Text(cwd, style: muted),
+          // Where its tools run when that is not the folder above (OpenClaw's own workspace).
+          if (agent.workspace case final workspace?)
+            Text('Workspace · $workspace', style: muted),
           if (!terminal && !desktop)
             if (project?.branch case final branch?)
               Padding(

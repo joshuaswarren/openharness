@@ -8,17 +8,19 @@
  * Moved verbatim out of the socket's request switch (docs/design/2026-10-03-harnessd.md), with the
  * receipts the socket used to hold.
  */
-import { readdir, rmdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { dirname, isAbsolute } from 'node:path'
+import { readdir, rmdir, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, join, sep } from 'node:path'
 import type { BackendSocket } from '../../backendSocket.js'
-import type { Asker } from '../api.js'
+import { WORKSPACES_OFF, type Asker, type WorkspacesPort } from '../api.js'
 import { installedDsh } from '../../dsh/installed.js'
 import { DSH_ID_RE, dshSupportedEngines } from '../../dsh/manifest.js'
+import { homeIsAbsolute } from '../../engines/kit/homeAdoption.js'
 import { folderTrust } from '../../engines/launchPrep.js'
 import type { NativeLaunchResult, NativeLaunchSource } from '../../engines/nativeLaunch.js'
 import * as opencodeLaunch from '../../engines/launchControl.js'
+import { OPENCLAW_KEY, OPENCLAW_LOCAL } from '../../engines/openclaw/contract.js'
 import { ENGINES, isTerminalEngine, type AgentEngine } from '../../engines/types.js'
+import { parseLaunchArgs } from '../../lib/launchArgs.js'
 import { AgentCreationReceiptError, creationFingerprint, validCreationId, type AgentCreationOutcome, type AgentCreationReceipts, type AgentCreationStatus, type CreationAuthority } from '../../lib/agentCreationReceipt.js'
 import type { AgentFrame } from '../../lib/agentFrame.js'
 import { engineLabel } from '../../lib/agentNames.js'
@@ -28,14 +30,19 @@ import {
 } from '../../lib/engineLaunch.js'
 import { parseGridLaunchOverride, type GridLaunchOverride } from '../../lib/gridLaunchWire.js'
 import { parseLaunchModel } from '../../lib/launchModel.js'
+import { errorKind } from '../../lib/log.js'
 import { parseNewAgentModel, type NewAgentModel } from '../../lib/newAgentModel.js'
-import { parseProjectFolder, prepareProjectFolder, projectsRoot, ProjectFolderError, type ProjectFolder } from '../../lib/projectFolder.js'
+import { parseProjectFolder, prepareNewFolder, projectsRoot, ProjectFolderError, type ProjectFolder } from '../../lib/projectFolder.js'
+import { checkFolderAgain } from '../../lib/folderCheck.js'
+import { folderNotAnswering } from '../../lib/workspaceCheck.js'
 import type { ScmLaunchRecord } from '../../scm/types.js'
 import { parentAgentIdOf, type RegisteredSession } from '../../lib/registry.js'
 import { buildHarnessSessionLabel } from '../../lib/harnessSessionLabel.js'
 import type { LaunchAuthority, LaunchPreparation } from '../../lib/launchPreparation.js'
-import { createPendingLaunches } from './pendingLaunches.js'
+import { createPendingLaunches, type PreparedCreation } from './pendingLaunches.js'
 import type { GuestCreate } from './guestCreate.js'
+import { defaultHome, notAnswering, parseHomeAsk, real, type HomeAsk } from './restartHome.js'
+import { accountHome } from '../../lib/accountHome.js'
 
 /** Creates an agent (core/agents/create.ts). The orchestrator creates through the same one. */
 export type CreateAgent = NonNullable<BackendSocket['onCreateAgent']>
@@ -44,21 +51,24 @@ export type CreateAgent = NonNullable<BackendSocket['onCreateAgent']>
 export type ForkAgent = NonNullable<BackendSocket['onForkAgent']>
 /** Stops an agent's live engine process and relaunches it in the SAME tmux pane, keeping the SAME
  *  agentId and (best-effort) resuming the same engine session. `resumed` says whether the relaunch
- *  actually resumed the prior conversation or had to fall back to a fresh one (core/agents/restart.ts). */
-export type RestartAgent = (agentId: string) => Promise<
+ *  actually resumed the prior conversation or had to fall back to a fresh one (core/agents/restart.ts). `launchArgs` are
+ *  the owner's new launch words (an empty list clears them): the relaunch is built with them and saves them on the record
+ *  only once the engine is back, so a refused or failed restart saves nothing. `ask`: the home to bring it back in, with the
+ *  same conversation (core/agents/restartHome.ts). */
+export type RestartAgent = (agentId: string, launchArgs?: string[], ask?: HomeAsk) => Promise<
   { ok: true; session: RegisteredSession; resumed: boolean }
-  | { ok: false; error: string; detail?: string }
+  | { ok: false; error: string; detail?: string; reason?: string }
 >
 /** Resumes stopped work directly, or attaches if it is already running. Never replaces a live process
  *  and never falls back to a fresh conversation (core/agents/lifecycle.ts). */
-export type ResumeAgent = (agentId: string, permissionMode?: string) => ReturnType<RestartAgent>
+export type ResumeAgent = (agentId: string, permissionMode?: string, launchArgs?: string[]) => ReturnType<RestartAgent>
 
 export interface LaunchRequestDeps {
   /** The receipts of launches asked for with a `creationId`. */
-  receipts: Pick<AgentCreationReceipts, 'run' | 'status' | 'creator' | 'has' | 'runIntent' | 'pendingIntents' | 'pendingIntent' | 'cancelIntent'>
+  receipts: Pick<AgentCreationReceipts, 'run' | 'status' | 'createdLaunchModel' | 'creator' | 'has' | 'runIntent' | 'pendingIntents' | 'pendingIntent' | 'cancelIntent'>
   /** Each launch, read when a request comes in: null on a machine that cannot launch agents. */
   createAgent: () => CreateAgent | null
-  prepareCreate?: (input: Parameters<CreateAgent>[0], authority: LaunchAuthority, context?: { local: boolean }) => Promise<LaunchPreparation<Awaited<ReturnType<CreateAgent>>>>
+  prepareCreate?: (input: Parameters<CreateAgent>[0], authority: LaunchAuthority, context?: { local: boolean; creationId?: string }) => Promise<LaunchPreparation<Awaited<ReturnType<CreateAgent>>>>
   /** The engine itself made ready, installed first when it is missing (engines/prepareNativeLaunch.ts): what a new
    *  project waits for before its folder is made. */
   prepareEngine?: (engine: CreateInput['engine'], source: NativeLaunchSource, authority: Pick<CreationAuthority, 'id' | 'current'>) => Promise<NativeLaunchResult>
@@ -66,6 +76,8 @@ export interface LaunchRequestDeps {
   resumeAgent: () => ResumeAgent | null
   restartAgent: () => RestartAgent | null
   byAgent: (agentId: string) => RegisteredSession | undefined
+  /** A stopped agent's saved row (the stopped-agents store): a resume may bring it back with new launch words. */
+  stoppedAgent: (agentId: string) => RegisteredSession | undefined
   /** An agent's frame, as the socket builds it for every reply. */
   toProject: (s: RegisteredSession) => Promise<AgentFrame>
   /** Where a new agent on a grid model sends its inference: the models service's to resolve, on this
@@ -74,12 +86,48 @@ export interface LaunchRequestDeps {
   modelTarget: (selection: NewAgentModel) => Promise<GridLaunchOverride | null>
   /** A guest's New Harness, as the guest's own OS user (core/agents/guestCreate.ts); null where there is none. */
   guestCreate?: () => GuestCreate | null
+  /** The home a create or a restart of [engine] launches in when this machine lists [home], else null (lib/claudeHomes.ts
+   *  listedHomeOr, the rule a resume falls back to System default by): a Claude home as named, a Codex home as the real
+   *  folder the list's check found. Absent, any Claude home is taken as named, and no Codex home is listed. */
+  listedHomeOr?: (engine: 'claude' | 'codex', home: string) => string | null
+  /** Whether a `claudeHome` this machine does not list names a folder of Harness's own `claude-profiles`, there or not
+   *  (lib/claudeHomes.ts underHarnessProfiles): a create into one is refused, never started on System default. Absent,
+   *  none does. */
+  underHarnessProfiles?: (claudeHome: string) => boolean
+  /** Workspaces, which make the folder a create asks git for (a clone, a worktree, the folder itself on another branch):
+   *  the core runs no git. Null while they are off. */
+  workspaces: () => WorkspacesPort | null
 }
 
 type Reply = (result: Record<string, unknown>) => void
 type CreateInput = Parameters<CreateAgent>[0]
 
-export function createLaunchRequests({ receipts, createAgent, prepareCreate, prepareEngine, forkAgent, resumeAgent, restartAgent, byAgent, toProject, modelTarget, guestCreate }: LaunchRequestDeps) {
+/** What a create says while workspaces cannot make its folder: held, as a launch waiting for a model is, and continued
+ *  once they can. A restart of the edge host takes a few seconds; a create asked then waits for it rather than failing. */
+const WORKSPACES_HOLD = { service: 'workspaces', detail: 'Waiting for Harness\'s workspaces service to make the project folder. This request is saved and will continue when it is available.' }
+/** How long a create waits for workspaces: a restart takes seconds, and one that never comes (parked, switched off, a
+ *  build from before that never says it makes folders) must not keep a create to start hours later, when nobody waits. */
+export const WORKSPACES_WAIT_MS = 10 * 60_000
+const CODEX_HOME_REFUSED = { error: 'INVALID_CODEX_HOME', detail: 'codexHome is not a Codex profile of this machine' }
+const CLAUDE_HOME_REFUSED = { error: 'INVALID_CLAUDE_HOME', detail: 'claudeHome is not a Claude profile of this machine' }
+const WORKSPACES_GONE = { state: 'failed' as const, error: 'SERVICE_UNAVAILABLE',
+  detail: 'Could not make the project folder: Harness\'s workspaces service was not available for 10 minutes. Try again, or restart Harness.' }
+
+export function createLaunchRequests({ receipts, createAgent, prepareCreate, prepareEngine, forkAgent, resumeAgent, restartAgent, byAgent, stoppedAgent, toProject, modelTarget, guestCreate, listedHomeOr, underHarnessProfiles, workspaces }: LaunchRequestDeps) {
+  /** Since when each create has waited for workspaces, by its creation id: in memory, as its hold is retried in this
+   *  core. An entry lasts only while its create waits: it goes when the create goes on, gives up or is cancelled. */
+  const waitingSince = new Map<string, number>()
+  /** A create's folder: asked for now (`go`), held while workspaces cannot make it, or refused once they were not there
+   *  for WORKSPACES_WAIT_MS. Decided before the create's effect is claimed, so one held for them is never a failed launch. */
+  const waitForFolder = (authority: Pick<CreationAuthority, 'id' | 'hold'>, projectFolder: ProjectFolder | null): 'go' | PreparedCreation => {
+    const { id } = authority
+    if (!projectFolder || projectFolder.source === 'new' || workspaces()?.ready()) { waitingSince.delete(id); return 'go' }
+    const since = waitingSince.get(id)
+    if (since !== undefined && Date.now() - since >= WORKSPACES_WAIT_MS) { waitingSince.delete(id); return async () => WORKSPACES_GONE }
+    if (since === undefined) waitingSince.set(id, Date.now())
+    authority.hold(WORKSPACES_HOLD)
+    return null
+  }
   const validateInstalled = async (input: CreateInput, known?: ReturnType<typeof installedDsh>): Promise<{ error: string; detail: string } | null> => {
     if (input.dsh) {
       const installed = known ?? installedDsh(input.dsh)
@@ -104,29 +152,44 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     /** A new project's folder, which this made empty: removed again if nothing starts in it. */
     let made: string | undefined
     let scmLaunchRecord: ScmLaunchRecord | null = null
-    if (projectFolder) {
-      try {
-        preparedFolder = await prepareProjectFolder(projectFolder, { label: (dsh ? installedDsh(dsh)?.manifest.name : null) ?? engineLabel(input.engine),
-          onPrepared: prepared => { scmLaunchRecord = prepared.scmLaunchRecord } })
-        if (projectFolder.source === 'new') made = preparedFolder
-      }
+    /** The SSH alias a clone got in through, which the apps tell the person: it is the account later pushes go as. */
+    let clonedVia: { alias: string } | undefined
+    if (projectFolder?.source === 'new') {
+      try { made = preparedFolder = await prepareNewFolder(projectFolder, { label: (dsh ? installedDsh(dsh)?.manifest.name : null) ?? engineLabel(input.engine) }) }
       catch (error) {
         return { state: 'failed', error: error instanceof ProjectFolderError ? error.code : 'PROJECT_PREPARATION_FAILED',
           detail: error instanceof ProjectFolderError ? error.message : 'Could not prepare the project folder.',
           // The folder a typed name found already there: the apps offer to start in it, and `harness new` names it.
           ...(error instanceof ProjectFolderError && error.folder ? { existingFolder: error.folder } : {}) }
       }
+    } else if (projectFolder) {
+      // Git's work, in the edge host (services/workspaces.ts). The person's own start may try every way this computer
+      // reaches GitHub.
+      const prepared = await (workspaces() ?? WORKSPACES_OFF).prepareFolder(projectFolder, { cloneFallback: true })
+      if (!prepared.ok) {
+        return { state: 'failed', error: prepared.error, detail: prepared.detail,
+          // GitHub refused every way in: the apps say "No access" in their own words rather than git's.
+          ...(prepared.access ? { access: prepared.access } : {}) }
+      }
+      preparedFolder = prepared.cwd
+      scmLaunchRecord = prepared.scmLaunchRecord ?? null
+      if (prepared.clonedVia) clonedVia = prepared.clonedVia
+    }
+    if (projectFolder && preparedFolder) {
       // Only a folder this daemon just made EMPTY is one the engine need not ask about. A clone or
       // the person's own repo is theirs to answer for (engines/kit/folderTrust.ts); a worktree gets only
-      // the answer its source repo already has. `branch` IS the source folder: nothing to record.
+      // the answer its source repo already has, and only where Harness makes worktrees: the folder is workspaces'
+      // word, and a trust recorded above anything else would cover every repository under it. `branch` IS the
+      // source folder: nothing to record.
       try {
         // A Codex agent on its own profile reads its trust from that profile's config.toml, not ~/.codex.
-        const engineTrust = folderTrust(input.engine, input.codexHome)
+        const engineTrust = folderTrust(input.engine, input.codexHome ?? input.claudeHome ?? null)
         if (engineTrust && (projectFolder.source === 'new'
-          || (projectFolder.source === 'worktree' && engineTrust.trusts(projectFolder.gitSource)))) {
+          || (projectFolder.source === 'worktree' && preparedFolder.startsWith(join(projectsRoot(), 'worktrees') + sep)
+            && engineTrust.trusts(projectFolder.gitSource)))) {
           engineTrust.record(preparedFolder)
         }
-      } catch (error) { console.warn(`[agent] pre-trust ${preparedFolder} · ${error instanceof Error ? error.message : error}`) }
+      } catch (error) { console.warn(`[agent] pre-trust skipped · ${input.engine} · ${errorKind(error)}`) }
     } else if (!dsh && !resumeSessionId && local && dirname(input.cwd) === projectsRoot()) {
       // On the LOCAL machine the desktop makes a new workspace ITSELF and sends the path as a plain
       // cwd, so `projectFolder` above never sees it. Such a folder is empty and is trusted the way a
@@ -142,13 +205,17 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
       //     name an empty path on this host and have it trusted.
       //
       // DSH trust is decided in cli.ts, where the template count is known; leave that to it.
+      //
+      // Its computer asked first: on a share that does not answer, the look inside held the request ~43 s on Windows.
+      const refused = await folderNotAnswering(input.cwd)
+      if (refused) return { state: 'failed', error: refused.error, detail: refused.detail }
       try {
         const empty = await readdir(input.cwd).then((names) => names.length === 0, () => false)
-        if (empty) folderTrust(input.engine, input.codexHome)?.record(input.cwd)
-      } catch (error) { console.warn(`[agent] pre-trust ${input.cwd} · ${error instanceof Error ? error.message : error}`) }
+        if (empty) folderTrust(input.engine, input.codexHome ?? input.claudeHome ?? null)?.record(input.cwd)
+      } catch (error) { console.warn(`[agent] pre-trust skipped · ${input.engine} · ${errorKind(error)}`) }
     }
     const result = await invoke(preparedFolder ? { ...input, cwd: preparedFolder, scmLaunchRecord } : input)
-    if (result.ok) return { state: 'created', agentId: result.session.agentId }
+    if (result.ok) return { state: 'created', agentId: result.session.agentId, ...(clonedVia ? { clonedVia } : {}) }
     // tmux may have executed before a timeout; registration cleanup is best-effort.
     // Neither can prove that no process started, so never encourage another launch.
     if (result.error === 'SPAWN_FAILED' || result.error === 'REGISTRATION_FAILED') return { state: 'unconfirmed' }
@@ -158,6 +225,67 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     if (made && await rmdir(made).then(() => true, () => false)) preparedFolder = undefined
     return { state: 'failed', error: result.error, ...(preparedFolder ? { preparedFolder } : {}), ...(result.detail ? { detail: result.detail.slice(0, 2000) } : {}) }
   }
+
+  /** System default's own home as the login shell spells it, when [home], whose drive answered, is that folder; else null.
+   *  Moved by the login shell (CODEX_HOME, CLAUDE_CONFIG_DIR), it is no account's, so it is never listed, and a create naming
+   *  it stays there (as a restart does, restartHome.ts). By the shell's text, never a link's: Claude Code keys its sign-in
+   *  to that text. */
+  const defaultSpelling = async (engine: 'claude' | 'codex', home: string): Promise<string | null> => {
+    const at = real(home), standard = at === null ? null : await defaultHome(engine)
+    return standard !== null && !await folderNotAnswering(standard) && real(standard) === at ? standard : null
+  }
+  /** The Codex home a create launches in, by who asked: anyone but the owner's app in the folder this machine lists it as,
+   *  or System default's own by the shell's spelling, else System default (null); the owner's app in any folder that is
+   *  there, else System default, and one on a drive that does not answer as named. `not-answering` for anyone else's on a
+   *  drive that does not answer: the list's look is synchronous, so its drive is asked first. Each fallback says so in a
+   *  line that names no folder. */
+  const codexHomeFor = async (codexHome: string, ownerApp: boolean): Promise<string | null | 'not-answering'> => {
+    if (!ownerApp) {
+      if (await folderNotAnswering(codexHome)) return 'not-answering'
+      const standard = await defaultSpelling('codex', codexHome)
+      if (standard !== null) return standard
+      const listed = listedHomeOr?.('codex', codexHome) ?? null
+      if (!listed) console.log('[launch] codex home not listed · System default')
+      return listed
+    }
+    // One look, bounded where a drive may not answer (lib/folderCheck.ts).
+    if (await checkFolderAgain(codexHome) !== 'missing') return codexHome
+    console.log('[launch] codex home not there · System default')
+    return null
+  }
+  /** The Claude Code home a create launches in, whoever asked: one this machine lists, or System default's own by the
+   *  shell's spelling, else System default (null), said in a line that names no folder. `refused` for one under Harness's
+   *  own `claude-profiles`, there or not: an old Desktop's "Add Claude account" names one and creates an agent in it to
+   *  `/login`, which on System default would replace System default's sign-in (#5896). `refused` too for one on a drive
+   *  that does not answer, as Codex's is: the list's look is synchronous, so its drive is asked first. */
+  const claudeHomeFor = async (claudeHome: string): Promise<string | null | 'refused'> => {
+    if (!listedHomeOr) return claudeHome
+    if (await folderNotAnswering(claudeHome)) return 'refused'
+    const standard = await defaultSpelling('claude', claudeHome)
+    if (standard !== null) return standard
+    const listed = listedHomeOr('claude', claudeHome)
+    if (listed !== null) return listed
+    if (underHarnessProfiles?.(claudeHome)) return 'refused'
+    console.log('[launch] claude home not listed · System default')
+    return null
+  }
+  /** A held create's homes, asked again as it launches, by the create's own rules: Remove may have taken one off its list,
+   *  and deleted it, while the create waited (#5896), and a core from before saved one that today's refuses. The refusal a
+   *  create gets, else null. */
+  const homesAgain = async (input: CreateInput, ownerApp: boolean): Promise<{ error: string; detail: string } | null> => {
+    if (input.claudeHome) {
+      const found = await claudeHomeFor(input.claudeHome)
+      if (found === 'refused') return CLAUDE_HOME_REFUSED
+      if (found === null) delete input.claudeHome
+    }
+    if (!input.codexHome) return null
+    const found = await codexHomeFor(input.codexHome, ownerApp)
+    if (found === 'not-answering') return CODEX_HOME_REFUSED
+    input.codexHome = found
+    return null
+  }
+  const refused = (ready: { error: string; detail?: string }) => async (): Promise<AgentCreationOutcome> =>
+    ({ state: 'failed', error: ready.error, ...(ready.detail ? { detail: ready.detail.slice(0, 2000) } : {}) })
 
   const modelHold = { service: 'models', detail: 'Waiting for the selected model. This request is saved and will continue when it is available.' }
   const launchHold = { service: 'launch', detail: 'Waiting for launch preparation. This request is saved and will continue when its dependencies are available.' }
@@ -170,6 +298,8 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
       if (!ENGINES.includes(input.engine) || typeof input.cwd !== 'string' || input.resumeSessionId
         || (projectFolder !== null && typeof projectFolder.source !== 'string')) return null
       const { local, label } = saved
+      // The intent's id goes on the row, where a launch the guard held reads its first task back from this receipt.
+      const creationId = authority.id
       if (saved.selection) {
         authority.hold(modelHold)
         const target = await modelTarget(saved.selection as NewAgentModel)
@@ -178,12 +308,12 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
         input.grid = target
         authority.hold(launchHold)
       }
+      const refusal = await homesAgain(input, saved.ownerApp === true)
+      if (refusal) return refused(refusal)
       // An engine Harness is installing for this launch holds it under `install`, which `harness new` waits longer
       // for than any other hold (lib/newCommand.ts): installs take a minute on a fresh computer.
       const held = (ready: { installing?: boolean; unavailable?: string; detail?: string }) =>
         authority.hold({ service: ready.installing ? 'install' : ready.unavailable!, detail: ready.detail ?? 'Waiting for launch preparation.' })
-      const refused = (ready: { error: string; detail?: string }) => async (): Promise<AgentCreationOutcome> =>
-        ({ state: 'failed', error: ready.error, ...(ready.detail ? { detail: ready.detail.slice(0, 2000) } : {}) })
       if (projectFolder) {
         // A new project waits for its engine before its folder is made, so a launch still waiting for an install leaves
         // nothing behind when it is cancelled or the install fails. It used to be refused at once, folder made, saying
@@ -196,13 +326,15 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
           if (engine.refusal) return refused({ error: engine.refusal, detail: engine.detail })
           held(engine); return null
         }
+        const folder = waitForFolder(authority, projectFolder)
+        if (folder !== 'go') return folder
         const invoke: CreateAgent = async (prepared) => {
-          const ready = await prepareCreate(prepared, { ...authority, label }, { local })
+          const ready = await prepareCreate(prepared, { ...authority, label }, { local, creationId })
           return ready.ok ? ready.dispatch() : { ok: false, error: ready.error, ...(ready.detail ? { detail: ready.detail } : {}) }
         }
         return () => executeCreate(input, projectFolder, local, invoke)
       }
-      const ready = await prepareCreate(input, { ...authority, label }, { local })
+      const ready = await prepareCreate(input, { ...authority, label }, { local, creationId })
       if (!authority.current()) return null
       if (!ready.ok) {
         if (ready.unavailable) { held(ready); return null }
@@ -232,7 +364,12 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     const target = await modelTarget(selection)
     if (!target) return null
     input.grid = target
-    return () => executeCreate(input, (saved.projectFolder ?? null) as ProjectFolder | null, saved.local as boolean, invoke)
+    const refusal = await homesAgain(input, saved.ownerApp === true)
+    if (refusal) return refused(refusal)
+    const projectFolder = (saved.projectFolder ?? null) as ProjectFolder | null
+    const folder = waitForFolder(authority, projectFolder)
+    if (folder !== 'go') return folder
+    return () => executeCreate(input, projectFolder, saved.local as boolean, invoke)
   } })
 
   /** Recover by stable runtime identity; a deleted agent must never become a fresh launch. */
@@ -240,14 +377,16 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     if (status.state === 'created') {
       const session = byAgent(status.agentId)
       return session
-        ? { state: 'created', agent: await toProject(session), ...(status.level ? { level: status.level } : {}), ...(status.resumed !== undefined ? { resumed: status.resumed } : {}) }
+        ? { state: 'created', agent: await toProject(session), ...(status.level ? { level: status.level } : {}), ...(status.resumed !== undefined ? { resumed: status.resumed } : {}),
+          ...(status.clonedVia ? { clonedVia: status.clonedVia } : {}) }
         : { state: 'unavailable', createdAgentId: status.agentId }
     }
     // A recorded refusal is a completed outcome. Keep it separate from transport/dispatch errors
     // so clients can distinguish "safe to correct the choices" from "outcome still unknown".
     if (status.state === 'failed') {
       return { state: 'failed', ...(status.preparedFolder ? { preparedFolder: status.preparedFolder } : {}), failure: { code: status.error,
-        ...(status.detail ? { detail: status.detail } : {}), ...(status.existingFolder ? { existingFolder: status.existingFolder } : {}) } }
+        ...(status.reason ? { reason: status.reason } : {}), ...(status.detail ? { detail: status.detail } : {}),
+        ...(status.existingFolder ? { existingFolder: status.existingFolder } : {}), ...(status.access ? { access: status.access } : {}) } }
     }
     return status
   }
@@ -267,9 +406,12 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     if (!validCreationId(creationId)) { reply({ error: 'INVALID_CREATION_ID' }); return }
     try {
       if (hiddenFrom(asker, creationId)) { reply({ creationId, state: 'missing' }); return }
-      reply({ creationId, ...await creationStatusPayload(receipts.status(creationId)) })
+      const status = receipts.status(creationId)
+      const launchModel = status.state === 'created' ? receipts.createdLaunchModel(creationId) : null
+      reply({ creationId, ...await creationStatusPayload(status), ...(launchModel ? { launchModel } : {}) })
     } catch (error) {
-      reply({ error: error instanceof AgentCreationReceiptError ? error.code : 'INTERNAL' })
+      // The reason travels with the code, so the asker can say why the start waits (task #3861).
+      reply({ error: error instanceof AgentCreationReceiptError ? error.code : 'INTERNAL', ...error instanceof AgentCreationReceiptError && error.detail ? { detail: error.detail } : {} })
     }
   }
 
@@ -300,8 +442,9 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
   }
 
   /** Answers `agent_create`. `asker.local` says the frame came from this machine; `asker.guest`, that a guest
-   *  of a machine shared with them asks (core/guestPolicy.ts). */
-  const create = async (payload: Record<string, unknown>, asker: Pick<Asker, 'local' | 'guest'>, reply: Reply): Promise<void> => {
+   *  of a machine shared with them asks (core/guestPolicy.ts); `asker.ownerApp`, as `relaunch`'s, that the owner's own
+   *  app does. */
+  const create = async (payload: Record<string, unknown>, asker: Pick<Asker, 'local' | 'guest'> & { ownerApp?: boolean }, reply: Reply): Promise<void> => {
     if (asker.guest !== undefined) { await createForGuest(payload, asker.guest, reply); return }
     const engine = payload.engine as AgentEngine | undefined
     const cwd = payload.cwd
@@ -350,17 +493,57 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
       const missing = await unsupportedLaunchModelFlag(engine, launchModel.launchModel)
       if (missing) { reply({ error: 'LAUNCH_MODEL_UNSUPPORTED', detail: `The ${engine} on this machine does not support ${missing}; update ${engine} to launch it with a model.` }); return }
     }
-    // Same validation the desktop app already applies client-side (`Agent._safeCodexHome`) —
-    // repeated here because a client's own check is not a guarantee about what actually
-    // arrives on the wire.
+    // Checked here whatever the client checked (`Agent._safeCodexHome` in the desktop app), because a client's own check is
+    // not a guarantee about what arrives on the wire. Absolute as this platform spells it: on Windows a drive-letter path,
+    // which a leading-'/' check refused, so a linked profile's agent ran on the default account (#4183).
     const rawCodexHome = typeof payload.codexHome === 'string' ? payload.codexHome : null
-    const codexHome = rawCodexHome && rawCodexHome.startsWith('/') && rawCodexHome.length <= 4096
+    let codexHome = rawCodexHome && homeIsAbsolute(rawCodexHome) && rawCodexHome.length <= 4096
       && !/[\x00-\x1f\x7f]/.test(rawCodexHome)
       ? rawCodexHome
       : null
     if (codexHome && (engine !== 'codex' || grid.state === 'ok')) {
       reply({ error: 'INVALID_CODEX_HOME', detail: 'codexHome is only valid for codex, without a grid' })
       return
+    }
+    // A home's settings run commands as the owner, so only the owner's own app may name one this machine does not list, any
+    // folder that is there. Anyone else's not listed starts on System default, as an agent on a home no longer listed does
+    // at a resume (lib/claudeHomes.ts listedHomeOr, #5895): a removed account's folder is no home (#5896), nor the owner's
+    // app's that is gone. One that is no plain path, or anyone else's on a drive that does not answer, is refused, never
+    // dropped (codexHomeFor).
+    if (!asker.ownerApp && payload.codexHome !== undefined && payload.codexHome !== null && !codexHome) { reply(CODEX_HOME_REFUSED); return }
+    if (codexHome) {
+      const found = await codexHomeFor(codexHome, !!asker.ownerApp)
+      if (found === 'not-answering') { reply(CODEX_HOME_REFUSED); return }
+      codexHome = found
+    }
+    // Claude profiles (CLAUDE_CONFIG_DIR) follow the same rule: Claude only, without a grid.
+    const rawClaudeHome = typeof payload.claudeHome === 'string' ? payload.claudeHome : null
+    let claudeHome = rawClaudeHome && homeIsAbsolute(rawClaudeHome) && rawClaudeHome.length <= 4096
+      && !/[\x00-\x1f\x7f]/.test(rawClaudeHome)
+      ? rawClaudeHome
+      : null
+    if (claudeHome && (engine !== 'claude' || grid.state === 'ok')) {
+      reply({ error: 'INVALID_CLAUDE_HOME', detail: 'claudeHome is only valid for claude, without a grid' })
+      return
+    }
+    // One this machine does not list starts on System default, whoever asks, as Codex's does, but for one under Harness's own
+    // `claude-profiles` or on a drive that does not answer (claudeHomeFor).
+    if (claudeHome) {
+      const found = await claudeHomeFor(claudeHome)
+      if (found === 'refused') { reply(CLAUDE_HOME_REFUSED); return }
+      claudeHome = found
+    }
+    // OpenClaw's own state folder for this run (`harness new --local`). Refused, never dropped as a bad codexHome is: a run
+    // dropped onto the shared state folder would look like it worked.
+    let openclawLocal: string | null = null
+    if (payload.openclawLocal !== undefined && payload.openclawLocal !== null) {
+      const raw = payload.openclawLocal
+      if (engine !== 'openclaw') { reply({ error: 'INVALID_LOCAL_FOLDER', detail: OPENCLAW_LOCAL.notOpenclaw }); return }
+      if (typeof raw !== 'string' || !homeIsAbsolute(raw) || raw.length > 4096 || /[\x00-\x1f\x7f]/.test(raw)
+        || !await stat(raw).then(info => info.isDirectory(), () => false)) {
+        reply({ error: 'INVALID_LOCAL_FOLDER', detail: OPENCLAW_LOCAL.notFolder(String(raw)) }); return
+      }
+      openclawLocal = raw
     }
     // A DSH is refused, never approximated: an agent created as its plain base engine would look
     // like it worked and have none of the skills the user picked the tile for.
@@ -419,14 +602,15 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     let resumeSessionId: string | null = null
     if (payload.resumeSessionId !== undefined && payload.resumeSessionId !== null) {
       // Engines' ids: uuids, `ses_…` (OpenCode, Kilo), `20260927_101500_ab12cd` (Hermes), slugs
-      // (Devin), Pi's custom ids with dots. One word, never a path.
-      if (typeof payload.resumeSessionId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/.test(payload.resumeSessionId)) {
+      // (Devin), Pi's custom ids with dots, OpenClaw's `agent:<id>:<key>`. One word, never a path.
+      const sessionId = payload.resumeSessionId
+      if (typeof sessionId !== 'string' || !(/^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/.test(sessionId) || engine === 'openclaw' && OPENCLAW_KEY.test(sessionId))) {
         reply({ error: 'INVALID_SESSION', detail: 'resumeSessionId must be a session id' }); return
       }
-      if (terminal || projectFolder || grid.state === 'ok' || model.state === 'ok' || launchModel.state === 'ok' || dsh || prompt || agent) {
+      if (terminal || projectFolder || grid.state === 'ok' || model.state === 'ok' || launchModel.state === 'ok' || dsh || prompt || agent || openclawLocal) {
         reply({ error: 'INVALID_SESSION', detail: 'a resumed conversation takes no new folder, grid, harness, prompt or agent' }); return
       }
-      resumeSessionId = payload.resumeSessionId
+      resumeSessionId = sessionId
     }
     let takeOver: 'idle' | 'now' | 'wait' | null = null
     if (payload.takeOver !== undefined && payload.takeOver !== null) {
@@ -449,9 +633,9 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
       if (!parentAgentId) { reply({ error: 'INVALID_STARTED_BY', detail: 'parentAgentId is the agent id of the harness that started it, with startedBy agent' }); return }
       if (!byAgent(parentAgentId)) parentAgentId = null
     }
-    const input = {
+    const input: Parameters<CreateAgent>[0] = {
       engine,
-      cwd: typeof cwd === 'string' ? cwd : terminal ? homedir() : '',
+      cwd: typeof cwd === 'string' ? cwd : terminal ? accountHome() : '',
       // On unless a client says otherwise: a harness works without stopping to ask for each command.
       bypassPermission: permissionMode ? permissionModeApproves(permissionMode) : payload.bypassPermission !== false,
       permissionMode,
@@ -464,9 +648,14 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
       resumeSessionId,
       takeOver,
       // Only when set: a person's create keeps the fingerprint its receipt was recorded with before the field.
+      ...(claudeHome ? { claudeHome } : {}),
+      ...(openclawLocal ? { openclawLocal } : {}),
       ...(payload.startedBy === 'agent' ? { startedBy: 'agent' as const } : {}),
       ...(launchModel.state === 'ok' ? { launchModel: launchModel.launchModel } : {}),
       ...(parentAgentId ? { parentAgentId } : {}),
+      // A Desktop from before Browser left New agent still sends its checkbox (`browser: true`): its Browser is on, and
+      // the browser starts once the agent runs. Delete on or after 2026-12-18.
+      ...(payload.browser === true ? { browser: true } : {}),
     }
     const fingerprintInput = model.state === 'ok' ? { ...input, modelSelection: model.selection } : input
     if (creationId !== undefined) {
@@ -478,6 +667,8 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
         const fingerprint = creationFingerprint(projectFolder ? { ...fingerprintInput, projectFolder } : fingerprintInput)
         // A new project too, which waits for its engine as any other create does (above).
         const durableNative = !!prepareCreate && !resumeSessionId
+        // Who asked, for the homes asked again as a held create launches (homesAgain). One saved without it is anyone's.
+        const ownerApp = asker.ownerApp ? { ownerApp: true } : {}
         // A new project is refused at once for a harness or named agent it cannot have, as it always was, rather than
         // after its engine is installed and its folder made.
         if ((!durableNative || projectFolder) && model.state !== 'ok' && !receipts.has(creationId, fingerprint)) {
@@ -486,9 +677,9 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
         }
         const operation = durableNative
           ? pending.start(creationId, fingerprint, { kind: 'native-create-v1', input, ...(projectFolder ? { projectFolder } : {}),
-            selection: model.state === 'ok' ? model.selection : null, label: buildHarnessSessionLabel(engine), local: asker.local }, model.state === 'ok' ? modelHold : launchHold)
+            selection: model.state === 'ok' ? model.selection : null, label: buildHarnessSessionLabel(engine), local: asker.local, ...ownerApp }, model.state === 'ok' ? modelHold : launchHold)
           : model.state === 'ok'
-          ? pending.start(creationId, fingerprint, { kind: 'model-create-v1', input, selection: model.selection, projectFolder, local: asker.local }, modelHold)
+          ? pending.start(creationId, fingerprint, { kind: 'model-create-v1', input, selection: model.selection, projectFolder, local: asker.local, ...ownerApp }, modelHold)
           : receipts.run(creationId, fingerprint, () => executeCreate(input, projectFolder, asker.local, create, true))
         void operation.then(async (status) => {
           reply({ creationId, ...await creationStatusPayload(status) })
@@ -518,7 +709,7 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
 
   // Resume attaches or restores a saved conversation; restart replaces a live process in its
   // existing pane. Both keep the agentId and use the same durable operation receipt protocol.
-  const relaunch = async (type: string, payload: Record<string, unknown>, reply: Reply): Promise<void> => {
+  const relaunch = async (type: string, payload: Record<string, unknown>, reply: Reply, asker: { ownerApp: boolean }): Promise<void> => {
     const target = payload.agentId as string | undefined
     if (!target) { reply({ error: 'MISSING_AGENT_ID' }); return }
     const operation = type === 'agent_resume' ? 'resume' : 'restart'
@@ -529,21 +720,75 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
       || !['ask', 'auto', 'plan', 'full'].includes(permissionMode))) {
       reply({ error: 'INVALID_PERMISSION_MODE' }); return
     }
-    const invoke = () => permissionMode === undefined ? restart(target) : resumeAgent()!(target, permissionMode)
+    const home = parseHomeAsk(payload)
+    if (home.state !== 'absent') {
+      const refused = home.state === 'invalid' ? home.detail
+        : operation === 'resume' ? 'home is only valid for a restart'
+        : payload.launchArgs !== undefined ? 'home is only valid without launch flags' : null
+      if (refused !== null) { reply({ error: 'INVALID_HOME', detail: refused }); return }
+    }
+    let ask = home.state === 'ok' ? home.ask : undefined
+    if (ask && ask.home !== null) {
+      // One whose restart ended with no engine is among the stopped: its receipt is still asked for below.
+      const known = byAgent(target) ?? stoppedAgent(target)
+      if (!known) { reply({ error: 'AGENT_NOT_FOUND' }); return }
+      // Who may name which home is a create's rule, for the same reason: a home's settings run commands as the owner. Claude
+      // Code's must be one this machine lists, whoever asks, and is launched by its text, which its sign-in goes by; Codex's
+      // too, but for the owner's app, which names any, and is launched as the folder the list's check found. One not listed
+      // is refused, never started on System default as a create's is: a switch names its target, and landing elsewhere
+      // would be a wrong switch.
+      const listed = known.engine === 'claude' ? listedHomeOr && ((path: string) => listedHomeOr('claude', path))
+        : known.engine === 'codex' && !asker.ownerApp ? (path: string) => listedHomeOr?.('codex', path) ?? null : undefined
+      if (listed) {
+        // The look at it is synchronous: its drive is asked first whether it answers.
+        if (await folderNotAnswering(ask.home)) { const { error, detail } = notAnswering(); reply({ error, detail }); return }
+        const found = listed(ask.home)
+        if (found === null) { reply({ error: 'INVALID_HOME', detail: 'home is not a profile of this machine' }); return }
+        ask = { ...ask, home: found }
+      }
+    }
+    // Extra launch flags ride a restart or a resume of an agent the owner may change, and are checked with the engine's
+    // own refused list before anything is relaunched. The engine runs them as the owner, so only the owner's own app
+    // may send them (a device, an agent's own CLI and a guest may not), as only it may change a permission.
+    let launchArgs: string[] | undefined
+    if (payload.launchArgs !== undefined) {
+      if (!asker.ownerApp) { reply({ error: 'INVALID_LAUNCH_ARGS', detail: 'Launch flags can only be changed from your own Harness app.' }); return }
+      // A harness a bad flag left stopped is in the stopped store, not the registry: the way back is to resume it.
+      const known = byAgent(target) ?? stoppedAgent(target)
+      if (typeof payload.launchArgs !== 'string') {
+        reply({ error: 'INVALID_LAUNCH_ARGS' }); return
+      }
+      if (!known) { reply({ error: 'AGENT_NOT_FOUND' }); return }
+      const parsed = parseLaunchArgs(known.engine, payload.launchArgs)
+      if (!parsed.ok) { reply({ error: 'INVALID_LAUNCH_ARGS', detail: parsed.detail }); return }
+      launchArgs = parsed.args
+    }
+    // The words travel with the relaunch and the launch saves them once the engine is back (core/agents/restart.ts,
+    // lib/resumeAgentService.ts): a restart refused, a process gone or an engine that did not start leaves the record as
+    // it was, and nothing here has to be undone.
+    const invoke = () => operation === 'resume'
+      ? (launchArgs ? resumeAgent()!(target, permissionMode as string | undefined, launchArgs)
+        : permissionMode === undefined ? restart(target) : resumeAgent()!(target, permissionMode as string))
+      : ask ? restartAgent()!(target, undefined, ask)
+      : (launchArgs ? restartAgent()!(target, launchArgs) : restart(target))
+    // What the record holds now: the words a successful launch saved, `[]` once cleared. Never on a failure.
+    const echo = () => launchArgs ? { launchArgs: byAgent(target)?.launchArgs ?? [] } : {}
     const creationId = payload.creationId
     if (creationId !== undefined) {
       if (!validCreationId(creationId)) { reply({ error: 'INVALID_CREATION_ID' }); return }
       try {
         void receipts.run(creationId, creationFingerprint({ operation, agentId: target,
-          ...(permissionMode === undefined ? {} : { permissionMode }) }), async () => {
+          ...(permissionMode === undefined ? {} : { permissionMode }), ...(launchArgs ? { launchArgs } : {}), ...ask }), async () => {
           const result = await invoke()
           if (result.ok) return { state: 'created', agentId: result.session.agentId, resumed: result.resumed }
           // RESTART_FAILED can follow an unobserved relaunch. Never silently
-          // replace that process again when a caller checks this intent.
-          if (result.error === 'RESTART_FAILED' || result.error === 'RESUME_UNCONFIRMED') return { state: 'unconfirmed' }
-          return { state: 'failed', error: result.error, ...(result.detail ? { detail: result.detail.slice(0, 2000) } : {}) }
+          // replace that process again when a caller checks this intent. One into another home says what runs after it.
+          if (result.error === 'RESTART_FAILED' && result.reason === 'none') return { state: 'unconfirmed', reason: 'none' }
+          if ((result.error === 'RESTART_FAILED' && result.reason !== 'old_home') || result.error === 'RESUME_UNCONFIRMED') return { state: 'unconfirmed' }
+          return { state: 'failed', error: result.error, ...(result.reason ? { reason: result.reason } : {}),
+            ...(result.detail ? { detail: result.detail.slice(0, 2000) } : {}) }
         }).then(async (status) => {
-          reply({ creationId, ...await creationStatusPayload(status) })
+          reply({ creationId, ...await creationStatusPayload(status), ...(status.state === 'created' ? echo() : {}) })
         }).catch(() => reply({ error: 'INTERNAL' }))
       } catch (error) {
         reply({ error: error instanceof AgentCreationReceiptError ? error.code : 'INTERNAL' })
@@ -552,10 +797,10 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     }
     const result = await invoke()
     if (!result.ok) {
-      reply(result.detail ? { error: result.error, detail: result.detail } : { error: result.error })
+      reply({ error: result.error, ...(result.reason ? { reason: result.reason } : {}), ...(result.detail ? { detail: result.detail } : {}) })
       return
     }
-    reply({ agent: await toProject(result.session), resumed: result.resumed })
+    reply({ agent: await toProject(result.session), resumed: result.resumed, ...echo() })
   }
 
   // Fork an agent: a second one with the first one's history — see lib/forkAgent.ts. The reply
@@ -574,15 +819,16 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     if (creationId !== undefined) {
       if (!validCreationId(creationId)) { reply({ error: 'INVALID_CREATION_ID' }); return }
       // Forking starts a new process too. Reserve the same durable intent used
-      // by agent_create so a lost receipt can be checked without another fork.
+      // by agent_create so a lost receipt can be checked without another fork. The receipt keeps the first task, and
+      // the fork's row names the receipt, so a launch the guard held can read its task back.
       const fork = onForkAgent
       try {
         void receipts.run(creationId, creationFingerprint({ operation: 'fork', agentId: target, name, prompt }), async () => {
-          const result = await fork({ agentId: target, name, prompt })
+          const result = await fork({ agentId: target, name, prompt, creationId })
           if (result.ok) return { state: 'created', agentId: result.session.agentId, level: result.level }
           if (result.error === 'SPAWN_FAILED' || result.error === 'REGISTRATION_FAILED') return { state: 'unconfirmed' }
           return { state: 'failed', error: result.error, ...(result.detail ? { detail: result.detail.slice(0, 2000) } : {}) }
-        }).then(async (status) => {
+        }, undefined, prompt ?? undefined).then(async (status) => {
           reply({ creationId, ...await creationStatusPayload(status) })
         }).catch(() => reply({ error: 'INTERNAL' }))
       } catch (error) {
@@ -603,6 +849,7 @@ export function createLaunchRequests({ receipts, createAgent, prepareCreate, pre
     try {
       // A guest cancels nothing of another's, and leaves no cancelled mark for an id that is not its own.
       if (hiddenFrom(asker, payload.creationId)) { reply({ creationId: payload.creationId, state: 'missing' }); return }
+      waitingSince.delete(payload.creationId)
       reply({ creationId: payload.creationId, ...await creationStatusPayload(receipts.cancelIntent(payload.creationId)) })
     }
     catch (error) { reply({ error: error instanceof AgentCreationReceiptError ? error.code : 'INTERNAL' }) }

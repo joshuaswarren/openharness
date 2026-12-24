@@ -1,27 +1,71 @@
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, posix, win32 } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { removeLink } from './removePath.js'
 
 const fault = vi.hoisted(() => ({ fail: false, current: true, onSync: undefined as (() => void) | undefined }))
+// A disk flush settles on a later turn without reaching the disk: a loaded runner's real flush took the
+// publication past its 5 s deadline, and no case here is about how fast the disk is.
 vi.mock('node:fs', async real => {
   const actual = await real<typeof import('node:fs')>()
-  return { ...actual, fsync: (fd: number, done: (error: NodeJS.ErrnoException | null) => void) => {
+  return { ...actual, fsync: (_fd: number, done: (error: NodeJS.ErrnoException | null) => void) => {
     fault.onSync?.()
-    if (fault.fail) queueMicrotask(() => done(Error('fixture disk unavailable')))
-    else actual.fsync(fd, done)
+    const error = fault.fail ? Error('fixture disk unavailable') : null
+    setImmediate(() => done(error))
   } }
 })
 let root: string
 let publish: typeof import('./publishedGridConfig.js').publishGridConfigDir
+let privateDirectory: typeof import('./publishedGridConfig.js').privateDirectory
 beforeEach(async () => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'published-grid-')))
   vi.stubEnv('HOME', root); vi.stubEnv('ADAPTER_DATA_DIR', root)
   fault.fail = false; fault.current = true; fault.onSync = undefined
-  vi.resetModules(); publish = (await import('./publishedGridConfig.js')).publishGridConfigDir
+  vi.resetModules(); ({ publishGridConfigDir: publish, privateDirectory } = await import('./publishedGridConfig.js'))
 })
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }) })
 const files = [{ name: 'models.json', content: '{"model":"fixture"}\n' }]
+const notPrivate = /^Hook preparation is waiting: the generated configuration directory is not private$/
+
+// NTFS reports no POSIX mode (every directory reads 0o40666, #4919), so on Windows the folder is trusted by where it is.
+it('takes on Windows a configuration folder in the data folder whatever its mode', () => {
+  const folder = join(root, 'grid-launch-config')
+  mkdirSync(folder); chmodSync(folder, 0o755)
+  expect(() => privateDirectory(folder, false, 'win32')).not.toThrow()
+  expect(() => privateDirectory(folder, false, 'linux')).toThrow(notPrivate)
+  expect(() => privateDirectory(join(root, 'created'), true, 'win32')).not.toThrow()
+  expect(lstatSync(join(root, 'created')).isDirectory()).toBe(true)
+})
+
+it('refuses on Windows a configuration folder outside the profile and the data folder, or a link', () => {
+  const outside = realpathSync(mkdtempSync(join(tmpdir(), 'published-grid-outside-')))
+  try {
+    const inside = join(root, 'inside'), linked = join(root, 'linked'), leaves = join(root, 'leaves')
+    mkdirSync(inside); symlinkSync(inside, linked); symlinkSync(outside, leaves); mkdirSync(join(outside, 'config'))
+    for (const folder of [outside, linked, join(leaves, 'config')]) {
+      // The check's own words: the location rule's message names the path and the profile, which a hold never does.
+      expect(() => privateDirectory(folder, false, 'win32')).toThrow(notPrivate)
+    }
+  } finally { rmSync(outside, { recursive: true, force: true }) }
+})
+
+// Windows refuses the borrowed link (EPERM for a standard user, a held reparse point for an administrator): until #4945
+// the launch is refused before anything is written, in words a person reads.
+it('refuses on Windows a configuration that borrows a link, writing nothing, and publishes one without', async () => {
+  const target = join(root, 'native', 'sessions'), links = [{ name: 'sessions', target }]
+  const refused = publish('fixture-agent', files, links, () => true, 'win32')
+  await expect(refused).rejects.toThrow(/^Grok on a grid model does not run on Windows\.$/)
+  expect(readdirSync(root)).toEqual([])
+  const plain = await publish('fixture-agent', files, [], () => true, 'win32')
+  expect(readFileSync(join(plain.directory, 'models.json'), 'utf8')).toBe(files[0]!.content)
+})
+
+it('publishes a configuration that borrows a link off Windows', async () => {
+  const target = join(root, 'native', 'sessions'), links = [{ name: 'sessions', target }]
+  const result = await publish('fixture-agent', files, links, () => true, 'linux')
+  expect(readlinkSync(join(result.directory, 'sessions'))).toBe(target)
+})
 
 it('publishes complete immutable versions and preserves a live version across an unavailable replacement', async () => {
   const before = await publish('fixture-agent', files)
@@ -57,7 +101,7 @@ it('invalidates borrowed-directory aliases in the retained dispatch proof', asyn
   mkdirSync(a); mkdirSync(b); symlinkSync(a, alias)
   const result = await publish('fixture-agent', files, [{ name: 'sessions', target: join(alias, 'sessions') }])
   expect(result.proof.current()).toBe(true)
-  rmSync(alias); symlinkSync(b, alias)
+  removeLink(alias); symlinkSync(b, alias)
   expect(result.proof.current()).toBe(false)
   expect(result.proof.files.some(file => file.facts.some(fact => fact.path === alias && fact.alias))).toBe(true)
 })
@@ -73,7 +117,7 @@ it('holds when ownership changes during disk confirmation and safely resumes the
 it('does not let a changed native alias during publication redirect borrowed sessions', async () => {
   const a = join(root, 'a'), b = join(root, 'b'), alias = join(root, 'home')
   mkdirSync(a); mkdirSync(b); symlinkSync(a, alias)
-  fault.onSync = () => { fault.onSync = undefined; rmSync(alias); symlinkSync(b, alias) }
+  fault.onSync = () => { fault.onSync = undefined; removeLink(alias); symlinkSync(b, alias) }
   await expect(publish('fixture-agent', files, [{ name: 'sessions', target: join(alias, 'sessions') }])).rejects.toThrow()
   expect(() => lstatSync(join(b, 'sessions'))).toThrow()
 })
@@ -115,7 +159,7 @@ it('retains the original native alias when a joining publisher captures its link
   let linkReads = 0
   vi.spyOn(NativePaths.prototype, 'resolveSync').mockImplementation(function (this: InstanceType<typeof NativePaths>, path, missingOkay) {
     if (path.startsWith(join(root, 'grid-launch-config')) && path.endsWith('/sessions') && ++linkReads === 2) {
-      rmSync(alias); symlinkSync(b, alias)
+      removeLink(alias); symlinkSync(b, alias)
     }
     return original.call(this, path, missingOkay)
   })
@@ -161,4 +205,13 @@ it.each([
 ])('holds invalid or oversized configuration %s', async (name, content) => {
   await expect(publish('fixture-agent', [{ name, content }])).rejects.toThrow()
   expect(() => lstatSync(join(root, 'grid-launch-config'))).toThrow()
+})
+
+// A borrowed link's folders are flushed up to the root. On Windows `dirname('C:\\')` is `C:\` again, so a climb that
+// waited for `/` met the depth limit, and Grok on a grid model failed at every start (the Dell, #4938).
+it('climbs from a borrowed location to its root, a drive\'s on Windows and / elsewhere', async () => {
+  const { foldersToRoot } = await import('./publishedGridConfig.js')
+  expect(foldersToRoot('C:\\Users\\me\\grid', win32)).toEqual(['C:\\Users\\me\\grid', 'C:\\Users\\me', 'C:\\Users', 'C:\\'])
+  expect(foldersToRoot('/Users/me/grid', posix)).toEqual(['/Users/me/grid', '/Users/me', '/Users', '/'])
+  expect(() => foldersToRoot(posix.join('/', ...Array(257).fill('d')), posix)).toThrow('the borrowed location exceeds its depth limit')
 })

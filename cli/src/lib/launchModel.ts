@@ -1,10 +1,10 @@
 /**
- * The model and effort a new agent is launched with, for that session only (`EngineLaunch.modelArgs`). A routed
- * Super Tab start used to type `/model` into the new pane, which Claude Code saves as the person's default model
- * in their own settings.json (manual run 2, 2026-10-19). A flag on the command line is not saved anywhere.
+ * The model and effort a new agent is launched with, for that session only (`EngineLaunch.modelArgs`). A start once
+ * typed `/model` into the new pane, which Claude Code saves as the person's default model in their own settings.json
+ * (manual run 2, 2026-10-19). A flag on the command line is not saved anywhere.
  */
 import { fill } from '../engines/kit/launchArgs.js'
-import { engineLaunches, launchContract } from '../engines/launches.js'
+import { launchContract } from '../engines/launches.js'
 
 export interface LaunchModel { model: string | null; effort: string | null }
 
@@ -42,6 +42,26 @@ export function parseLaunchModel(engine: string, payload: Record<string, unknown
   return { state: 'ok', launchModel: read }
 }
 
+/** A launch model as a registry row keeps it (lib/registry.ts `RegisteredSession.launchModel`): the shape
+ *  `parseLaunchModel` reads, or undefined for anything else, so a hand-edited row is never launched with. */
+export function storedLaunchModel(raw: unknown): LaunchModel | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const { model, effort } = raw as Record<string, unknown>
+  const fits = (value: unknown, shape: RegExp) => value === null || (typeof value === 'string' && shape.test(value))
+  if (!fits(model, MODEL) || !fits(effort, EFFORT) || (!model && !effort)) return undefined
+  return { model: model as string | null, effort: effort as string | null }
+}
+
+/** What a session of [engine] relaunches with once a person moved it onto [model] at [effort]: the engine's launch
+ *  flags for both, the model alone where the engine takes no flag for that effort (Claude Code's `ultracode`), and null
+ *  for an engine that takes no launch model at all, which then relaunches as its engine restores it. */
+export function pickedLaunchModel(engine: string, model: string, effort: string): LaunchModel | null {
+  const both = parseLaunchModel(engine, { model, effort })
+  if (both.state === 'ok') return both.launchModel
+  const alone = parseLaunchModel(engine, { model })
+  return alone.state === 'ok' ? alone.launchModel : null
+}
+
 /** The argv for `launchModel`, nothing for `default` or for an engine that declares no flags. */
 export function launchModelArgs(engine: string, launchModel: LaunchModel): string[] {
   const contract = launchContract(engine)?.modelArgs
@@ -52,9 +72,4 @@ export function launchModelArgs(engine: string, launchModel: LaunchModel): strin
     ...(model ? contract.model.map((arg) => fill(arg, 'value', model)) : []),
     ...(effort ? contract.effort.map((arg) => fill(arg, 'value', effort)) : []),
   ]
-}
-
-/** The engines that take a launch model: what `super_tabs capacity` tells a Lead's machine. */
-export function launchModelEngines(): string[] {
-  return Object.entries(engineLaunches).filter(([, launch]) => launch.modelArgs).map(([name]) => name)
 }

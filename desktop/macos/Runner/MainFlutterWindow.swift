@@ -20,7 +20,17 @@ private let kClipboardImageChannel = "harness/clipboard_image"
 /// `system_profiler SPFontsDataType` takes ~10s, and it can say which families are monospaced.
 private let kFontsChannel = "harness/fonts"
 
-class MainFlutterWindow: NSWindow {
+class MainFlutterWindow: NSWindow, InstantResizing {
+  /// True only while the opening maximise runs (task #3559). AppKit's zoom
+  /// animates the resize on the main thread, ~400-500 ms before the first
+  /// Flutter frame; at launch the window is not on screen long enough to be
+  /// worth animating. Every later zoom (the green button) keeps its animation.
+  var resizesInstantly = false
+
+  override func animationResizeTime(_ newFrame: NSRect) -> TimeInterval {
+    resizesInstantly ? 0 : super.animationResizeTime(newFrame)
+  }
+
   private var swarmTitlebar: SwarmTitlebar?
   private var menuChannel: FlutterMethodChannel?
   private var clipboardImageChannel: FlutterMethodChannel?
@@ -40,6 +50,9 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
     AppDelegate.installCommunityLinks(messenger: flutterViewController.engine.binaryMessenger)
+    HarnessDeviceApp.install(messenger: flutterViewController.engine.binaryMessenger)
+    MoveToApplications.installChannel(messenger: flutterViewController.engine.binaryMessenger)
+    SessionLock.install(messenger: flutterViewController.engine.binaryMessenger)
 
     menuChannel = FlutterMethodChannel(
       name: kMenuChannel,
@@ -51,8 +64,8 @@ class MainFlutterWindow: NSWindow {
     notifications = HarnessNotifications(messenger: flutterViewController.engine.binaryMessenger)
 
     // Flutter's own theme does not reach AppKit — every native surface (the
-    // standard About panel, the menu bar, the window's title bar and its
-    // traffic lights, any AppKit sheet) follows `NSApp.appearance`, not
+    // menu bar, the window's title bar and its traffic lights, any AppKit
+    // sheet) follows `NSApp.appearance`, not
     // `MaterialApp.theme`. Dark until Dart's first palette arrives (the saved
     // one, sent before the first frame); `SwarmTabStrip.updatePalette` then
     // follows the palette's own brightness rather than the Mac's setting.
@@ -62,23 +75,14 @@ class MainFlutterWindow: NSWindow {
     installViewMenuItems()
     installHelpMenuItems()
     takeOverAboutItem()
+    takeOverCopyItem()
     HarnessAppMenu.arrange()
 
     super.awakeFromNib()
   }
 
-  /// Show "Version 1.0.4" in the About box instead of "Version 1.0.4 (10004)".
-  ///
-  /// The build number is a release-pipeline artefact — upload-desktop.sh derives
-  /// an integer from the version because `flutter build --build-number` demands
-  /// one — and it means nothing to the person reading it, nor to this app, which
-  /// compares releases by CFBundleShortVersionString everywhere else.
-  ///
-  /// Making the two Info.plist keys AGREE does not do it: the panel then reads
-  /// "Version 1.0.4 (1.0.4)". AppKit's own header is explicit about the way out
-  /// — NSAboutPanelOptionVersion is the BUILD half, "if not specified or empty
-  /// string, leave blank" — so the fix is to open the standard panel ourselves
-  /// with that half blanked, and leave Info.plist alone.
+  /// About Tim opens Tim's own About box (#5595), drawn in Flutter as on
+  /// Windows and Linux, in place of AppKit's stock panel.
   ///
   /// The item is retargeted rather than replaced, so it keeps its place, its
   /// title and its localisation from the nib.
@@ -88,7 +92,8 @@ class MainFlutterWindow: NSWindow {
     // several `orderFrontStandardAboutPanel` overloads, so the literal form is
     // ambiguous enough that the compiler offers a fix-it for a DIFFERENT method
     // — and a mismatch here fails silently: the guard falls through, the item
-    // keeps its stock action, and the About box quietly keeps its parenthesis.
+    // keeps its stock action, and About Tim quietly opens AppKit's stock panel
+    // in place of Tim's box.
     guard let about = appMenu.items.first(where: {
       $0.action.map(NSStringFromSelector) == "orderFrontStandardAboutPanel:"
     }) else { return }
@@ -97,11 +102,44 @@ class MainFlutterWindow: NSWindow {
   }
 
   @objc private func showAbout(_ sender: Any?) {
-    NSApp.orderFrontStandardAboutPanel(options: [.version: ""])
+    menuChannel?.invokeMethod("showAbout", arguments: nil)
+  }
+
+  /// Edit ▸ Copy asks Dart first (#6035). AppKit sends copy: to the first
+  /// responder, which over a terminal pane is Flutter's text input view: it
+  /// holds none of the pane's text, so the item was dimmed. Dart copies a
+  /// focused pane's selection as its other ways to copy do and answers true;
+  /// anywhere else, or with another window in front, copy: is passed on as
+  /// AppKit's menu sends it ([MenuBarCopy]), a text field's own.
+  ///
+  /// Retargeted rather than replaced, as About is, so it keeps its place,
+  /// title and localisation from the nib. It still has no key equivalent:
+  /// ⌘C stays Flutter's.
+  private func takeOverCopyItem() {
+    for menu in NSApp.mainMenu?.items ?? [] {
+      guard let copy = menu.submenu?.items.first(where: {
+        $0.action.map(NSStringFromSelector) == "copy:"
+      }) else { continue }
+      copy.target = self
+      copy.action = #selector(copyFromMenuBar(_:))
+      return
+    }
+  }
+
+  @objc private func copyFromMenuBar(_ sender: Any?) {
+    guard NSApp.keyWindow === self, let channel = menuChannel else {
+      MenuBarCopy.send(from: sender)
+      return
+    }
+    channel.invokeMethod("copy", arguments: nil) { answer in
+      if (answer as? Bool) != true {
+        MenuBarCopy.send(from: sender)
+      }
+    }
   }
 
   /// Puts Check for Updates… in the application menu; [HarnessAppMenu.arrange]
-  /// gives it its place. Keyboard Shortcuts… and Flash Firmware… live in Help.
+  /// gives it its place. Keyboard Shortcuts… lives in Help.
   ///
   /// Added here rather than in MainMenu.xib so the whole menu bar keeps coming
   /// from the nib — declaring it in Dart with PlatformMenuBar would replace the
@@ -131,8 +169,7 @@ class MainFlutterWindow: NSWindow {
   /// and AppKit prints ⌘/ beside it, which is how people learn the chord.
   /// Export Logs… is the bug-report zip, from a menu every build has (Settings
   /// ▸ Debug carries the same action but is hidden in a shipped app, and the
-  /// person whose dial got stuck is running a shipped app). Flash Firmware…
-  /// is that dial's, and is here for the same reason.
+  /// person whose dial got stuck is running a shipped app).
   private func installHelpMenuItems() {
     guard let helpMenu = NSApp.mainMenu?.item(withTitle: "Help")?.submenu else { return }
     guard helpMenu.indexOfItem(withTag: exportLogsMenuItemTag) == -1 else { return }
@@ -149,7 +186,6 @@ class MainFlutterWindow: NSWindow {
       ),
       NSMenuItem.separator(),
       menuItem(title: "Export Logs…", action: #selector(exportLogs(_:)), symbol: "doc.zipper", tag: exportLogsMenuItemTag),
-      menuItem(title: "Flash Firmware…", action: #selector(flashFirmware(_:)), symbol: "bolt.circle", tag: flashMenuItemTag),
       NSMenuItem.separator(),
     ]
     for (index, item) in items.enumerated() { helpMenu.insertItem(item, at: index) }
@@ -290,7 +326,6 @@ class MainFlutterWindow: NSWindow {
   }
 
   private var updateMenuItemTag: Int { 7301 }
-  private var flashMenuItemTag: Int { 7302 }
   private var shortcutsMenuItemTag: Int { 7303 }
   private var resetFontMenuItemTag: Int { 7304 }
   private var biggerFontMenuItemTag: Int { 7305 }
@@ -301,10 +336,6 @@ class MainFlutterWindow: NSWindow {
 
   @objc private func checkForUpdates(_ sender: Any?) {
     menuChannel?.invokeMethod("checkForUpdates", arguments: nil)
-  }
-
-  @objc private func flashFirmware(_ sender: Any?) {
-    menuChannel?.invokeMethod("flashFirmware", arguments: nil)
   }
 
   @objc private func exportLogs(_ sender: Any?) {
@@ -459,9 +490,9 @@ class MainFlutterWindow: NSWindow {
   }
 }
 
-/// The Harness menu, in the order people act on it: what they came to do first,
-/// then keeping it current, and About — which holds nothing to act on — last of
-/// those; then the system's own rows.
+/// The app menu, named Tim, in the order people act on it: what they came to do
+/// first, then keeping it current, and About — which holds nothing to act on —
+/// last of those; then the system's own rows.
 ///
 /// ```
 /// Add Phone…
@@ -469,15 +500,15 @@ class MainFlutterWindow: NSWindow {
 /// Settings…            ⌘,
 /// ──────────
 /// Check for Updates…
-/// About Harness
+/// About Tim
 /// ──────────
 /// Services ›
 /// ──────────
-/// Hide Harness         ⌘H
+/// Hide Tim             ⌘H
 /// Hide Others         ⌥⌘H
 /// Show All
 /// ──────────
-/// Quit Harness         ⌘Q
+/// Quit Tim             ⌘Q
 /// ```
 ///
 /// Two places add to this menu — this window (Check for Updates) and the title
@@ -511,5 +542,24 @@ enum HarnessAppMenu {
       if menu.numberOfItems > 0 { menu.addItem(.separator()) }
       for item in group { menu.addItem(item) }
     }
+  }
+}
+
+/// Edit ▸ Copy passes copy: on as AppKit's own menu would send it (#6081): only
+/// to a target that says it can copy now. The item no longer has copy: as its
+/// action, so AppKit's validation never asks the field; a Flutter text field's
+/// input view with nothing chosen answers copy: anyway, by emptying the
+/// clipboard, where AppKit's menu would have dimmed the item.
+enum MenuBarCopy {
+  /// `target` nil is the first responder's chain, as for `NSApp.sendAction`.
+  static func send(to target: Any? = nil, from sender: Any?) {
+    let copy = NSSelectorFromString("copy:")
+    guard let receiver = NSApp.target(forAction: copy, to: target, from: sender) as AnyObject? else { return }
+    // Asked about copy: itself, as AppKit asks: the menu's own item runs copyFromMenuBar:.
+    let item = (sender as? NSMenuItem)?.copy() as? NSMenuItem ?? NSMenuItem()
+    item.action = copy
+    // AppKit's order: validateMenuItem:, else validateUserInterfaceItem:, else able.
+    let able = receiver.validateMenuItem?(item) ?? receiver.validateUserInterfaceItem?(item) ?? true
+    if able { NSApp.sendAction(copy, to: receiver, from: sender) }
   }
 }

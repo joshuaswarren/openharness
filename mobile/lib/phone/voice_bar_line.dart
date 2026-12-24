@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'tty.dart';
+import 'tty_controls.dart' show TtySize;
 import 'voice_mic_face.dart' show VoiceMicCore;
 import 'voice_input_controller.dart';
 
@@ -25,7 +26,11 @@ abstract final class VoiceLine {
 /// face saying the rest.
 ({String text, Color color})? voiceStatus(VoiceInputController voice, Tty tty) {
   if (voice.notice case final notice?) {
-    return (text: notice.toLowerCase(), color: tty.yellow);
+    // A kept take whose words could not be had is the one failure said in red.
+    return (
+      text: notice.toLowerCase(),
+      color: voice.kept?.why == VoiceKeptWhy.failed ? tty.red : tty.yellow,
+    );
   }
   final idle =
       !voice.isSending &&
@@ -36,6 +41,38 @@ abstract final class VoiceLine {
     return (text: 'not sent · tap the mic again', color: tty.red);
   }
   return null;
+}
+
+/// The voice's one status line on a page that has no line of its own above its mic — the new-agent
+/// page's field, Chat's composer: what [voiceStatus] says on the terminal page, said the same way,
+/// and announced when it changes.
+class VoiceStatusText extends StatelessWidget {
+  const VoiceStatusText({super.key, required this.voice});
+
+  final VoiceInputController voice;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: voice,
+    builder: (context, _) {
+      final tty = Tty.of(context);
+      final said = voiceStatus(voice, tty);
+      if (said == null) return const SizedBox.shrink();
+      return Semantics(
+        liveRegion: true,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 6),
+          child: Text(
+            said.text,
+            key: const ValueKey('voice-status'),
+            textAlign: TextAlign.center,
+            maxLines: 2,
+            style: tty.style(size: TtySize.meta, color: said.color),
+          ),
+        ),
+      );
+    },
+  );
 }
 
 /// How loud the take is, as Siri shows it: a soft green glow behind the mic that swells with the

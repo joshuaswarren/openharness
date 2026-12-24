@@ -1,0 +1,924 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kLongPressTimeout, kTouchSlop;
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:markdown/markdown.dart' as md;
+import 'package:url_launcher/url_launcher.dart';
+
+import 'package:harness_mobile/shared/theme/app_icon_size.dart';
+import 'package:harness_mobile/shared/theme/app_space.dart';
+import 'package:harness_mobile/shared/theme/app_theme.dart';
+import 'package:harness_mobile/shared/theme/app_type.dart';
+import 'package:harness_mobile/shared/widgets/touch_target.dart';
+import 'package:harness_mobile/terminal/question_pane.dart';
+
+import 'chat_place.dart';
+import 'chat_transcript.dart';
+
+/// An agent's conversation as chat: what was asked on the right, the agent's answers in Markdown,
+/// one line per tool it ran, and the dialog it is waiting on as buttons.
+///
+/// It covers the terminal rather than replacing it (`phone/terminal_page.dart`): the pane stays
+/// attached underneath, because an open question is read off its screen and an answer is keyed
+/// into it.
+class ChatTranscriptView extends StatefulWidget {
+  const ChatTranscriptView({
+    super.key,
+    required this.conversation,
+    this.topInset = 0,
+    this.question,
+    this.needsYou = false,
+    this.onAnswer,
+    this.onAnswerInTerminal,
+    this.questionReadOnly = false,
+    this.onTouched,
+  });
+
+  final ChatConversation conversation;
+
+  /// Room left at the top for chrome floating over the view: the oldest row can scroll clear of it.
+  final double topInset;
+
+  /// The dialog open on the agent's screen; null when there is none.
+  final QuestionPaneView? question;
+
+  /// The agent asks something that can't be shown here: a card says so in [question]'s place, and leads to the terminal.
+  final bool needsYou;
+
+  /// Presses [QuestionPaneRow.number] of [question].
+  final void Function(QuestionPaneView view, String number)? onAnswer;
+
+  /// A dialog a tap cannot answer (several answers at once, a form's field): the terminal.
+  final VoidCallback? onAnswerInTerminal;
+
+  /// The dialog is shown but never answered here (a shared agent's guest): its question and [onAnswerInTerminal],
+  /// with no answer rows, even when a tap could answer it.
+  final bool questionReadOnly;
+
+  /// A finger dragged the conversation or its question up or down, or tapped on either: a link, an answer and ↓ too,
+  /// which do their own thing at that tap. Not a long press, which selects.
+  final VoidCallback? onTouched;
+
+  @override
+  State<ChatTranscriptView> createState() => ChatTranscriptViewState();
+}
+
+class ChatTranscriptViewState extends State<ChatTranscriptView> {
+  final _place = ChatPlace();
+
+  /// The reader is not at the end. Apart from the list, so that ↓ comes and goes without a row being built.
+  final _away = ValueNotifier(false);
+
+  /// Goes to the end, and follows from there.
+  void toEnd() => _place.toEnd();
+
+  /// The conversation's own focus. Selected words hold it: were it the message box's scope, a row leaving with them
+  /// would hand it back there, and the keyboard would open by itself. Tab goes through it and on.
+  final focus = FocusScopeNode(
+    skipTraversal: true,
+    traversalEdgeBehavior: TraversalEdgeBehavior.parentScope,
+  );
+
+  /// Where a finger came down, while it may still be a tap.
+  Offset? _touch;
+  Timer? _longPress;
+
+  void _noTap() {
+    _touch = null;
+    _longPress?.cancel();
+  }
+
+  @override
+  void dispose() {
+    _noTap();
+    focus.dispose();
+    _place.dispose();
+    _away.dispose();
+    super.dispose();
+  }
+
+  bool _moved(Notification notification) {
+    // The list's own, not those of code in one of its rows; and none said while it is laid out, when nothing can be
+    // asked to build.
+    switch (notification) {
+      case ScrollUpdateNotification(depth: 0, :final metrics) ||
+          OverscrollNotification(depth: 0, :final metrics):
+        _away.value = !ChatPlace.atEnd(metrics.pixels);
+        // Near the top of what is held: the page before it.
+        if (metrics.extentAfter < 600) {
+          unawaited(widget.conversation.loadOlder());
+        }
+      case ScrollMetricsNotification(depth: 0, :final metrics):
+        _away.value = !ChatPlace.atEnd(metrics.pixels);
+    }
+    return false;
+  }
+
+  /// The finger is only watched, so whatever it is on keeps its own tap, drag and long press. ↓ and the question's card
+  /// say it too: a screen reader's tap has no finger, and one pressed slowly is no tap here.
+  @override
+  Widget build(BuildContext context) => NotificationListener(
+    onNotification: (ScrollStartNotification start) {
+      // By a finger, and not sideways, as code scrolls in a row.
+      if (start.dragDetails != null && start.metrics.axis == Axis.vertical) {
+        widget.onTouched?.call();
+      }
+      return false;
+    },
+    child: Listener(
+      onPointerDown: (down) {
+        _noTap();
+        _touch = down.position;
+        _longPress = Timer(kLongPressTimeout, _noTap);
+      },
+      onPointerMove: (move) {
+        if (_touch case final touch?
+            when (move.position - touch).distance > kTouchSlop) {
+          _noTap();
+        }
+      },
+      onPointerUp: (_) {
+        if (_touch != null) widget.onTouched?.call();
+        _noTap();
+      },
+      onPointerCancel: (_) => _noTap(),
+      child: FocusScope(node: focus, child: _view(context)),
+    ),
+  );
+
+  Widget _view(BuildContext context) {
+    AppTheme.watch(context);
+    final chat = ListenableBuilder(
+      listenable: widget.conversation,
+      builder: (context, _) => _body(context),
+    );
+    final question = widget.question;
+    return ColoredBox(
+      color: AppPalette.windowBg,
+      child: LayoutBuilder(
+        builder: (context, room) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: chat),
+            if (question?.answerable ?? widget.needsYou)
+              ConstrainedBox(
+                // Half of what is under the title: the conversation it asks about stays in sight.
+                constraints: BoxConstraints(
+                  maxHeight: math.max(
+                    0,
+                    (room.maxHeight - widget.topInset) / 2,
+                  ),
+                ),
+                child: _QuestionCard(
+                  // The next one is a card of its own, from its top.
+                  key: ValueKey((question?.fingerprint, question?.message)),
+                  view: question,
+                  onPressed: widget.onTouched,
+                  onAnswer: widget.onAnswer,
+                  onAnswerInTerminal: widget.onAnswerInTerminal,
+                  readOnly: widget.questionReadOnly,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _body(BuildContext context) {
+    final conversation = widget.conversation;
+    switch (conversation.load) {
+      case ChatLoad.idle:
+      case ChatLoad.loading:
+        return const Center(child: CircularProgressIndicator.adaptive());
+      case ChatLoad.failed:
+        return Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                "Couldn't load the chat.",
+                style: AppType.body(color: AppPalette.textSecondary),
+              ),
+              const SizedBox(height: AppSpace.s),
+              TextButton(
+                onPressed: () => unawaited(conversation.open()),
+                child: const Text('Retry'),
+              ),
+            ],
+          ),
+        );
+      case ChatLoad.unavailable:
+        // Asking again cannot help: only a newer Harness on that computer gives this chat.
+        return ChatNotice(
+          "Update Harness on ${conversation.updateOn ?? "the owner's computer"}",
+        );
+      case ChatLoad.loaded:
+        break;
+    }
+    final items = conversation.items;
+    // Newest at the bottom, and the list starts there: a reversed list, read from its end.
+    // The foot — the typing dots, then the turn's status — is index 0.
+    final foot = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (conversation.working) const TypingDots(),
+        _TurnStatus(conversation: conversation),
+      ],
+    );
+    final top = conversation.hasMore || conversation.loadingOlder ? 1 : 0;
+    final count = 1 + items.length + top;
+    return Stack(
+      children: [
+        NotificationListener<Notification>(
+          onNotification: _moved,
+          child: CustomScrollView(
+            controller: _place,
+            reverse: true,
+            // One shorter than the screen moves too: that is how the page before it is asked for.
+            physics: const AlwaysScrollableScrollPhysics(),
+            semanticChildCount: count,
+            slivers: [
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  AppSpace.l,
+                  widget.topInset + AppSpace.s,
+                  AppSpace.l,
+                  AppSpace.l,
+                ),
+                sliver: ChatRows(
+                  rows: items.length,
+                  delegate: SliverChildBuilderDelegate(
+                    (context, index) {
+                      if (index == 0) return foot;
+                      if (index > items.length) {
+                        return const Padding(
+                          padding: EdgeInsets.all(AppSpace.l),
+                          child: Center(
+                            child: CircularProgressIndicator.adaptive(),
+                          ),
+                        );
+                      }
+                      final item = items[items.length - index];
+                      final key = ObjectKey(item);
+                      return switch (item.role) {
+                        ChatRole.user => _UserBubble(key: key, text: item.text),
+                        ChatRole.assistant => _AssistantText(
+                          key: key,
+                          item: item,
+                        ),
+                        ChatRole.tool => _ToolLine(key: key, item: item),
+                      };
+                    },
+                    childCount: count,
+                    // Asked once a change for each row built, and answered from the newest: no walk of all of them for
+                    // a reader near the end.
+                    findChildIndexCallback: (key) {
+                      final at = items.lastIndexOf(
+                        (key as ObjectKey).value! as ChatItem,
+                      );
+                      return at < 0 ? null : items.length - at;
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Positioned(
+          right: AppSpace.l,
+          bottom: AppSpace.s,
+          child: ValueListenableBuilder(
+            valueListenable: _away,
+            builder: (context, away, _) => AnimatedSwitcher(
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : AppMotion.swap,
+              child: away
+                  ? _ToEnd(
+                      onTap: () {
+                        widget.onTouched?.call();
+                        toEnd();
+                      },
+                    )
+                  : null,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// ↓, over whatever stands under the conversation, while its end is out of sight.
+class _ToEnd extends StatelessWidget {
+  const _ToEnd({required this.onTap});
+
+  final VoidCallback onTap;
+
+  static const _label = 'Jump to latest';
+
+  @override
+  Widget build(BuildContext context) => Tooltip(
+    message: _label,
+    child: Semantics(
+      button: true,
+      label: _label,
+      child: Material(
+        color: AppPalette.cardBg,
+        shape: CircleBorder(side: BorderSide(color: AppPalette.divider)),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox.square(
+            dimension: minTouchTarget,
+            child: Icon(
+              LucideIcons.arrowDown,
+              size: AppIconSize.standalone,
+              color: AppPalette.textPrimary,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// A line in the middle of the chat that says why there is no conversation to show, with nothing to press.
+class ChatNotice extends StatelessWidget {
+  const ChatNotice(this.text, {super.key});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Center(
+    child: Text(
+      text,
+      textAlign: TextAlign.center,
+      style: AppType.body(color: AppPalette.textSecondary),
+    ),
+  );
+}
+
+/// What is said of a message, at the chat's foot over its composer: what went wrong, or, not an [error], that it waits.
+/// Chat's own line, never the terminal's, and never cut: what to do comes last.
+class ChatFlash extends StatelessWidget {
+  const ChatFlash(this.text, {super.key, this.error = true});
+
+  final String text;
+  final bool error;
+
+  @override
+  Widget build(BuildContext context) {
+    AppTheme.watch(context);
+    return Semantics(
+      liveRegion: true,
+      child: ColoredBox(
+        color: AppPalette.windowBg,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpace.l,
+            vertical: AppSpace.s,
+          ),
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            style: AppType.caption(
+              // Not [AppPalette.dangerFill]: that red is darkened to carry white lettering.
+              color: error
+                  ? Theme.of(context).colorScheme.error
+                  : AppPalette.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _UserBubble extends StatelessWidget {
+  const _UserBubble({super.key, required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(
+      top: AppSpace.l,
+      bottom: AppSpace.s,
+      left: 48,
+    ),
+    child: Align(
+      alignment: Alignment.centerRight,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: AppSurface.recess,
+          borderRadius: BorderRadius.circular(18),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpace.m + 2,
+            vertical: AppSpace.s + 2,
+          ),
+          child: SelectableText(
+            text.trim(),
+            style: AppType.body(color: AppPalette.textPrimary, height: 1.4),
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+class _AssistantText extends StatelessWidget {
+  const _AssistantText({super.key, required this.item});
+
+  final ChatItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final body = AppType.body(
+      color: item.commentary
+          ? AppPalette.textSecondary
+          : AppPalette.textPrimary,
+      height: 1.45,
+    );
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: AppSpace.xs + 2),
+      child: MarkdownBody(
+        data: item.text,
+        selectable: true,
+        softLineBreak: true,
+        extensionSet: md.ExtensionSet.gitHubFlavored,
+        styleSheet: _markdownStyle(context, body),
+        imageBuilder: (uri, title, alt) => Text(
+          alt?.isNotEmpty == true ? 'Image: $alt' : 'Image',
+          style: AppType.caption(color: AppPalette.textSecondary),
+        ),
+        onTapLink: (_, href, _) {
+          final uri = href == null ? null : Uri.tryParse(href);
+          if (uri != null && (uri.scheme == 'https' || uri.scheme == 'http')) {
+            unawaited(launchUrl(uri, mode: LaunchMode.inAppBrowserView));
+          }
+        },
+      ),
+    );
+  }
+}
+
+MarkdownStyleSheet _markdownStyle(BuildContext context, TextStyle body) {
+  final heading = body.copyWith(fontWeight: FontWeight.w600);
+  final mono = AppType.mono(color: AppPalette.textPrimary);
+  return MarkdownStyleSheet.fromTheme(Theme.of(context)).copyWith(
+    p: body,
+    a: TextStyle(
+      color: AppPalette.accentOnSurface,
+      decoration: TextDecoration.underline,
+    ),
+    h1: AppType.title(),
+    h2: AppType.heading(),
+    h3: heading,
+    h4: heading,
+    h5: heading,
+    h6: heading,
+    strong: const TextStyle(fontWeight: FontWeight.w600),
+    code: mono.copyWith(backgroundColor: AppSurface.wellFill),
+    codeblockDecoration: BoxDecoration(
+      color: AppSurface.wellFill,
+      borderRadius: BorderRadius.circular(8),
+    ),
+    codeblockPadding: const EdgeInsets.all(AppSpace.m),
+    blockSpacing: 8,
+    listIndent: 20,
+    listBullet: body,
+    blockquote: body.copyWith(color: AppPalette.textSecondary),
+    tableBody: body,
+    tableHead: heading,
+  );
+}
+
+/// One tool the agent ran: its name and what it was given, on one line.
+class _ToolLine extends StatelessWidget {
+  const _ToolLine({super.key, required this.item});
+
+  final ChatItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = item.toolError
+        ? AppPalette.dangerFill
+        : AppPalette.textSecondary;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          SizedBox.square(
+            dimension: 14,
+            child: item.toolDone || item.toolOver
+                ? Icon(
+                    // Its end not heard, it is not said to have gone well.
+                    !item.toolDone
+                        ? LucideIcons.dot
+                        : item.toolError
+                        ? LucideIcons.x
+                        : LucideIcons.check,
+                    size: 14,
+                    color: color,
+                  )
+                : CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: AppPalette.textSecondary,
+                  ),
+          ),
+          const SizedBox(width: AppSpace.s),
+          Text(
+            item.tool ?? 'Tool',
+            style: AppType.label(
+              color: AppPalette.textPrimary,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          if (item.text.isNotEmpty) ...[
+            const SizedBox(width: AppSpace.s),
+            Expanded(
+              child: Text(
+                item.text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppType.monoMeta(color: color),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// "Working… 12s" while a turn runs; "Worked for 12s" once it ends.
+class _TurnStatus extends StatefulWidget {
+  const _TurnStatus({required this.conversation});
+
+  final ChatConversation conversation;
+
+  @override
+  State<_TurnStatus> createState() => _TurnStatusState();
+}
+
+class _TurnStatusState extends State<_TurnStatus> {
+  Timer? _tick;
+
+  @override
+  void dispose() {
+    _tick?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final conversation = widget.conversation;
+    final since = conversation.workingSince;
+    String? line;
+    if (conversation.working) {
+      _tick ??= Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => mounted ? setState(() {}) : null,
+      );
+      line = since == null
+          ? 'Working…'
+          : 'Working… ${_duration(DateTime.now().difference(since))}';
+    } else {
+      _tick?.cancel();
+      _tick = null;
+      final last = conversation.lastTurn;
+      if (last != null) {
+        line = conversation.lastTurnStopped
+            ? 'Stopped after ${_duration(last)}'
+            : 'Worked for ${_duration(last)}';
+      }
+    }
+    if (line == null) return const SizedBox(height: AppSpace.s);
+    return Padding(
+      padding: const EdgeInsets.only(top: AppSpace.m),
+      child: Text(line, style: AppType.caption(color: AppPalette.textFaint)),
+    );
+  }
+}
+
+/// Three dots that rise in turn under the newest row, while the agent is answering: a turn shows it is alive between
+/// its rows, which can be seconds apart.
+class TypingDots extends StatefulWidget {
+  const TypingDots({super.key});
+
+  @override
+  State<TypingDots> createState() => _TypingDotsState();
+}
+
+class _TypingDotsState extends State<TypingDots>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _wave = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1200),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _wave.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: AppSpace.m),
+    child: Align(
+      alignment: Alignment.centerLeft,
+      child: Semantics(
+        label: 'Typing',
+        child: AnimatedBuilder(
+          animation: _wave,
+          builder: (context, _) => Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [for (var i = 0; i < 3; i++) _dot(i)],
+          ),
+        ),
+      ),
+    ),
+  );
+
+  /// Dot [i] is brightest and highest a third of a beat after the one before it.
+  Widget _dot(int i) {
+    final phase = (_wave.value - i / 3) % 1;
+    final lift = phase < 0.5 ? math.sin(phase * 2 * math.pi) : 0.0;
+    return Padding(
+      padding: const EdgeInsets.only(right: 5),
+      child: Transform.translate(
+        offset: Offset(0, -3 * lift),
+        child: Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            color: Color.lerp(
+              AppPalette.textFaint,
+              AppPalette.textSecondary,
+              lift,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _duration(Duration d) {
+  if (d.inMinutes < 1) return '${d.inSeconds}s';
+  if (d.inHours < 1) return '${d.inMinutes}m ${d.inSeconds % 60}s';
+  return '${d.inHours}h ${d.inMinutes % 60}m';
+}
+
+/// What is said first of a question that isn't whole ([QuestionPaneView.whole]); null of one that is.
+String? notWholeWords(QuestionPaneView view) => switch (view) {
+  QuestionPaneView(whole: true) => null,
+  QuestionPaneView(command: true) => 'Not the whole command',
+  _ => 'Not the whole question',
+};
+
+/// The dialog the agent is waiting on, under the conversation, with one button per answer: its words, then its answers,
+/// in one scroll. What goes on below its edge is said there, untouched: a command cut short must not read as the whole
+/// of it.
+///
+/// One that isn't whole ([QuestionPaneView.whole]) says so first, and has no answers here: nobody says yes to what they
+/// were not shown. They are in the terminal, where the dialog itself is. With no [view] at all it only says that the agent
+/// waits.
+///
+/// An answer is pressed only where all of it stands over that edge's fade: a tap on what runs under it shows the rest.
+class _QuestionCard extends StatefulWidget {
+  const _QuestionCard({
+    super.key,
+    required this.view,
+    this.onPressed,
+    this.onAnswer,
+    this.onAnswerInTerminal,
+    this.readOnly = false,
+  });
+
+  final QuestionPaneView? view;
+
+  /// Anything on it was pressed, before that does its own thing.
+  final VoidCallback? onPressed;
+  final void Function(QuestionPaneView view, String number)? onAnswer;
+  final VoidCallback? onAnswerInTerminal;
+  final bool readOnly;
+
+  @override
+  State<_QuestionCard> createState() => _QuestionCardState();
+}
+
+class _QuestionCardState extends State<_QuestionCard> {
+  final _scroll = ScrollController();
+
+  /// Something of it is below its edge.
+  final _cut = ValueNotifier(false);
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    _cut.dispose();
+    super.dispose();
+  }
+
+  bool _moved(Notification notification) {
+    if (notification
+        case ScrollUpdateNotification(:final metrics) ||
+            ScrollMetricsNotification(:final metrics)) {
+      _cut.value = metrics.extentAfter > precisionErrorTolerance;
+    }
+    return false;
+  }
+
+  /// On by what is in sight. The line at the fade's edge comes along, to be read whole.
+  void _goOn() {
+    widget.onPressed?.call();
+    final position = _scroll.position, room = position.viewportDimension;
+    final line = MediaQuery.textScalerOf(context).scale(AppSpace.xl);
+    final to = math.min(
+      position.pixels + math.max(room / 2, room - _More.height - line),
+      position.maxScrollExtent,
+    );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      position.jumpTo(to);
+    } else {
+      unawaited(
+        position.animateTo(
+          to,
+          duration: AppMotion.fold,
+          curve: AppMotion.curve,
+        ),
+      );
+    }
+  }
+
+  /// Presses [number], unless its button, [answer]'s, runs on under the fade: then what is under it comes in sight. A
+  /// screen reader says an answer whole wherever it stands.
+  void _press(BuildContext answer, QuestionPaneView view, String number) {
+    final button = answer.findRenderObject()!, position = _scroll.position;
+    final read =
+        RenderAbstractViewport.of(button).getOffsetToReveal(button, 1).offset +
+        _More.height;
+    if (position.pixels >= read ||
+        position.extentAfter <= precisionErrorTolerance ||
+        MediaQuery.accessibleNavigationOf(context)) {
+      widget.onPressed?.call();
+      widget.onAnswer!(view, number);
+    } else {
+      _goOn();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final view = widget.view;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(AppSpace.l, 0, AppSpace.l, AppSpace.s),
+      child: Container(
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: AppPalette.cardBg,
+          borderRadius: BorderRadius.circular(AppCard.radius),
+          border: Border.all(color: AppPalette.divider),
+        ),
+        child: Scrollbar(
+          controller: _scroll,
+          thumbVisibility: true,
+          child: Stack(
+            children: [
+              NotificationListener<Notification>(
+                onNotification: _moved,
+                child: SingleChildScrollView(
+                  controller: _scroll,
+                  padding: const EdgeInsets.all(AppSpace.m),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (view != null)
+                        if (notWholeWords(view) case final words?)
+                          Text(
+                            words,
+                            style: AppType.body(
+                              color: AppPalette.textSecondary,
+                            ),
+                          ),
+                      Semantics(
+                        // A question is told as it is read off the screen, wherever it shows. This is told here alone.
+                        liveRegion: view == null,
+                        child: Text(
+                          view?.asked ?? 'Needs you',
+                          style: AppType.body(
+                            color: AppPalette.textPrimary,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: AppSpace.s),
+                      if (view != null &&
+                          view.tappable &&
+                          view.whole &&
+                          !widget.readOnly)
+                        for (final row in view.rows)
+                          Padding(
+                            padding: const EdgeInsets.only(top: AppSpace.xs),
+                            child: Builder(
+                              builder: (answer) => OutlinedButton(
+                                style: OutlinedButton.styleFrom(
+                                  alignment: Alignment.centerLeft,
+                                  foregroundColor: AppPalette.textPrimary,
+                                  side: BorderSide(color: AppPalette.divider),
+                                ),
+                                onPressed: widget.onAnswer == null
+                                    ? null
+                                    : () => _press(answer, view, row.number),
+                                child: Text('${row.number}. ${row.label}'),
+                              ),
+                            ),
+                          )
+                      else
+                        TextButton(
+                          onPressed: widget.onAnswerInTerminal == null
+                              ? null
+                              : () {
+                                  widget.onPressed?.call();
+                                  widget.onAnswerInTerminal!();
+                                },
+                          child: const Text('Answer in terminal'),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                child: ValueListenableBuilder(
+                  valueListenable: _cut,
+                  builder: (context, cut, _) =>
+                      cut ? _More(onTap: _goOn) : const SizedBox.shrink(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The foot of a card that goes on: it fades to the card's ground, with a chevron on it. A tap on it is its own and no
+/// answer's; a drag is the card's.
+class _More extends StatelessWidget {
+  const _More({required this.onTap});
+
+  final VoidCallback onTap;
+
+  static const height = AppSpace.l + AppIconSize.besideText;
+
+  @override
+  Widget build(BuildContext context) {
+    AppTheme.watch(context);
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
+      onTap: onTap,
+      child: IgnorePointer(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              // All ground by the chevron: no line runs through it.
+              stops: const [0, .5],
+              colors: [
+                AppPalette.cardBg.withValues(alpha: 0),
+                AppPalette.cardBg,
+              ],
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.only(top: AppSpace.l),
+            child: Icon(
+              LucideIcons.chevronDown,
+              size: AppIconSize.besideText,
+              color: AppPalette.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

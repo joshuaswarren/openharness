@@ -1,8 +1,57 @@
 {
-  "version": "0.1.7",
+  "version": "0.1.19",
   "arch_snapshot": "2026/10/01",
   "architecture": "x86_64",
+  "opencode": "2.4.1-1",
   "upgrades_from": [
+    {
+      "version": "0.1.18",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.17",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.16",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.15",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.14",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.13",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.12",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.11",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.10",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.9",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.8",
+      "arch_snapshot": "2026/10/01"
+    },
+    {
+      "version": "0.1.7",
+      "arch_snapshot": "2026/10/01"
+    },
     {
       "version": "0.1.6",
       "arch_snapshot": "2026/10/01"

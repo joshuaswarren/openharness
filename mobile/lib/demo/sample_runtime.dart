@@ -37,6 +37,7 @@ class SampleRuntime implements SampleHarnessHost {
       connections: _connectionFor,
       machinesOnFile: () => machines,
       transcribe: () => transcriber.transcribe(),
+      voiceStream: () => transcriber.stream,
     );
     _seed(now ?? DateTime.now());
   }
@@ -81,10 +82,12 @@ class SampleRuntime implements SampleHarnessHost {
   SampleConnection connectionFor(String machineId) => _connectionFor(machineId);
 
   /// Voice input for the sample's pager: a microphone that records nothing, heard as
-  /// [transcriber] says.
+  /// [transcriber] says, streamed as a real take is.
   VoiceInputController voiceController() => VoiceInputController(
-    transcriber: (_, _) => transcriber.transcribe(),
+    transcriber: (_, _, {required fallback, required cancel}) =>
+        transcriber.transcribe(),
     recorder: SampleVoiceRecorder(every: every),
+    stream: transcriber.stream,
   );
 
   // ── the clock ──────────────────────────────────────────────────────────────────────────────
@@ -234,7 +237,13 @@ class SampleRuntime implements SampleHarnessHost {
           name: harness.agent['name'] as String? ?? 'harness',
           machine: machine.machine.displayName,
         ),
-        (aborted: false, replay: false, subagent: false, reply: reply),
+        (
+          aborted: false,
+          replay: false,
+          subagent: false,
+          reply: reply,
+          tier: null,
+        ),
         watching: () => _watching(ref),
       );
     }
@@ -315,6 +324,11 @@ class SampleRuntime implements SampleHarnessHost {
               {
                 'engine': engine,
                 'installed': engine == 'claude' || engine == 'codex',
+                // Both signed in, Claude Code used last: New Harness opens on it, as the sample's
+                // harnesses show.
+                if (engine == 'claude' || engine == 'codex') 'signedIn': true,
+                if (engine == 'claude') 'lastUsedAt': 2,
+                if (engine == 'codex') 'lastUsedAt': 1,
                 'installable': true,
                 'command': engine,
                 if (engine == 'codex') 'supportsCodexHome': true,
@@ -350,6 +364,9 @@ class SampleRuntime implements SampleHarnessHost {
         if (harness == null) break;
         _forget(harness);
         return {};
+      // What a closing harness started: a sample harness starts none, so its Stop asks only Stop.
+      case 'agent_messages' when payload['action'] == 'children':
+        return {'here': 0, 'away': <Object>[], 'notAsked': <Object>[]};
       case 'agent_restart':
       case 'agent_resume':
         if (harness == null) break;

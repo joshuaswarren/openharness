@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { randomUUID } from 'node:crypto'
 const m = vi.hoisted(() => ({
-  prisma: { harnessLink: { findFirst: vi.fn(), findUnique: vi.fn(), upsert: vi.fn(), updateMany: vi.fn() },
-    harnessShare: { findFirst: vi.fn() }, machine: { findFirst: vi.fn() } },
+  prisma: { harnessLink: { findFirst: vi.fn(), findUnique: vi.fn(), findMany: vi.fn(), upsert: vi.fn(), updateMany: vi.fn() },
+    harnessShare: { findFirst: vi.fn(), findMany: vi.fn() }, machine: { findFirst: vi.fn() } },
   auth: vi.fn(), presence: vi.fn(), changed: vi.fn(),
 }))
 vi.mock('../lib/prisma.js', () => ({ prisma: m.prisma, machineAlive: { OR: [{ deletedAt: null }, { deletedAt: { isSet: false } }] } }))
@@ -67,6 +67,9 @@ describe('public/private browser links', () => {
     m.auth.mockResolvedValue(owner)
     expect((await get(auth)).statusCode).toBe(200)
     m.prisma.harnessShare.findFirst.mockResolvedValue(null)
+    expect(await recipientLink(id, ken, 'prod')).toBeNull()
+    // A share an older daemon made for a Swarm is no invitation: Swarms are gone.
+    m.prisma.harnessShare.findFirst.mockResolvedValue({ id: 'swarm-share', superTabId: 'a'.repeat(24) })
     expect(await recipientLink(id, ken, 'prod')).toBeNull()
   })
   it('fails closed across deletion, revocation, environments and billing', async () => {

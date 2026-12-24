@@ -71,6 +71,24 @@ describe('change agent in the edge host', () => {
     client.close()
   })
 
+  it('prepares a large Claude conversation for Codex using its recent context', async () => {
+    const { d, client, cwd, agentId } = await start()
+    await turn(client, agentId, '!grow 32')
+    await turn(client, agentId, 'keep the latest request when switching to Codex')
+    const request = { agentId, changeId: CHANGE, targetEngine: 'codex' }
+    const prepared = await client.request('agent_handoff_prepare', request, 6_000)
+    expect(prepared).toMatchObject({ agentId, cwd, gitRepo: true, degraded: ['transcript'] })
+    const text = readFileSync(join(cwd, prepared.file), 'utf8')
+    expect(text).toContain('keep the latest request when switching to Codex')
+    expect(text).toContain('Older history was omitted')
+    expect(await client.request('agent_handoff_prepare', request, 6_000)).toMatchObject({
+      agentId, cwd, gitRepo: true, degraded: ['transcript'], file: prepared.file,
+    })
+    await turn(client, agentId, 'the source still works until the switch closes it')
+    expect(d.coresStarted()).toBe(1)
+    client.close()
+  })
+
   it.each(['claude', 'codex'])('holds an unavailable %s native identity before publication and recovers the same request', async engine => {
     const { d, client, cwd, agentId } = await start({}, engine)
     await turn(client, agentId, 'keep this conversation while identity is unavailable')
@@ -144,11 +162,9 @@ describe('change agent in the edge host', () => {
   it('the edge host can die without an agent losing its turn, then prepare another handoff after recovery', async () => {
     const { d, client, cwd, agentId } = await start({ HARNESSD_SERVICE_INITIAL_BACKOFF_MS: '5000' })
     await until('handoff to connect', () => d.log().includes('[services] handoff connected') || null, 30_000, 200)
-    const match = [...d.log().matchAll(/\[harnessd\] service edge started \(pid (\d+)\)/g)].at(-1)
-    expect(match).toBeDefined()
-    const pid = Number(match![1])
-    expect(execFileSync('ps', ['-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).trim()).toBe('harnessd-edge')
-    process.kill(pid, 'SIGKILL')
+    const pid = d.servicePids('edge').at(-1)
+    expect(pid, 'the edge host this master runs').toBeDefined()
+    process.kill(pid!, 'SIGKILL')
     await until('handoff to disconnect', () => d.log().includes('[services] handoff disconnected') || null, 15_000, 100)
     expect(await client.request('agent_handoff_prepare', { agentId, changeId: CHANGE, targetEngine: 'codex' }))
       .toMatchObject({ error: 'SERVICE_UNAVAILABLE', service: 'handoff', retryable: true })

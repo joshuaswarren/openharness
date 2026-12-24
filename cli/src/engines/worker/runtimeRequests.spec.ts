@@ -93,6 +93,24 @@ describe('runtime worker contract', () => {
     expect(legacyReply.answer.control.target).toEqual(legacyTarget)
     expect(runtimeAnswer(legacyReply.answer, legacy, { kind: 'records', records: [data] })).toBe(true)
     expect((await t.send({ operation: { kind: 'config' } })).answer.state.effort).toBe('high')
+    // The settings fill an effort the session has not shown; one it has (a reply's, a pane's) stays (#1966 review).
+    const shown = context()
+    shown.state.effort = 'medium'
+    expect((await t.send({ context: shown, operation: { kind: 'config' } })).answer.state.effort).toBe('medium')
+    t.adapter.configuredEffort.mockResolvedValueOnce('auto')
+    expect((await t.send({ context: shown, operation: { kind: 'config' } })).answer.state.effort).toBe('medium')
+    // An effort the settings filled follows them when they change: the marker crosses to the worker and back.
+    const filled = (await t.send({ operation: { kind: 'config' } })).answer.state
+    t.adapter.configuredEffort.mockResolvedValueOnce('medium')
+    expect((await t.send({ context: { ...context(), state: filled }, operation: { kind: 'config' } })).answer.state.effort).toBe('medium')
+    // A reply or the screen showing the settings' own effort makes it the session's: a later change leaves it (#1966 delta review).
+    const highReply = t.adapter.decode({ type: 'assistant', effort: 'high', message: { model: 'claude-opus-5-5' } })!
+    for (const operation of [{ kind: 'records', records: [highReply] }, { kind: 'pane', text: 'Opus 5.5 with high effort' }]) {
+      const shownHigh = (await t.send({ context: { ...context(), state: filled }, operation })).answer.state
+      expect(shownHigh.settingsEffort).toBeUndefined()
+      t.adapter.configuredEffort.mockResolvedValueOnce('medium')
+      expect((await t.send({ context: { ...context(), state: shownHigh }, operation: { kind: 'config' } })).answer.state.effort).toBe('high')
+    }
     expect((await t.send({ operation: { kind: 'pane', text: 'Opus 5 with high effort' } })).answer.state.model).toBe('claude-opus-5')
     expect((await t.send({ operation: { kind: 'models' } })).answer.models).toEqual([])
     expect((await t.send({ operation: { kind: 'catalog' } })).answer.catalog).toEqual([])
@@ -115,6 +133,8 @@ describe('runtime worker contract', () => {
     const ctx = context()
     for (const bad of [undefined, [], {}, { ...ctx, session: { ...ctx.session, engine: 'codex' } },
       { ...ctx, session: { ...ctx.session, cwd: 'relative' } }, { ...ctx, state: { ...ctx.state, observedAt: Infinity } },
+      { ...ctx, session: { ...ctx.session, launchModel: 'xhigh' } }, { ...ctx, session: { ...ctx.session, launchModel: { model: 1, effort: null } } },
+      { ...ctx, session: { ...ctx.session, launchModel: { model: 'opus', effort: 7 } } },
       { ...ctx, control: { target: target(ctx), before: null, modelConfirmed: true } },
       { ...ctx, control: { target: { ...target(ctx), sessionId: 'other' }, before: null, modelConfirmed: false, effortConfirmed: false } }]) {
       expect(await t.send({ context: bad })).toEqual(failure('ENGINE_INVALID_REQUEST', false))
@@ -125,9 +145,32 @@ describe('runtime worker contract', () => {
     }
     expect(await t.send({ surplus: 'x'.repeat(1024 * 1024) })).toEqual(failure('ENGINE_INVALID_REQUEST', false))
     expect(t.load).not.toHaveBeenCalled()
-    const copied = runtimeContext({ ...ctx, session: { ...ctx.session, processIdentity: { pid: 1 } }, control: null }, 'claude')!
+    const launchModel = { model: 'opus', effort: 'xhigh' }
+    const copied = runtimeContext({ ...ctx, session: { ...ctx.session, processIdentity: { pid: 1 }, launchModel }, control: null }, 'claude')!
     expect(copied.session).not.toHaveProperty('processIdentity')
+    expect(copied.session.launchModel).toEqual(launchModel)
+    expect(copied.session.launchModel).not.toBe(launchModel)
+    // A key a later core adds is left behind, not refused: an older engine would refuse every read of a launched session.
+    expect(runtimeContext({ ...ctx, session: { ...ctx.session, launchModel: { ...launchModel, more: true } } }, 'claude')!.session.launchModel).toEqual(launchModel)
     expect(copied.state).not.toBe(ctx.state)
+  })
+
+  // The engine's own process reads a session's configured effort: one launched with --effort starts at it, which outranks its
+  // settings' effortLevel (an agent of the 2026-11-11 rehearsal, launched at xhigh, read as high until its first reply).
+  it('reads the effort a Claude session was launched with as its configured one', async () => {
+    const requests = engineRuntimeRequests('claude', { load: async () => runtimeFor('claude')!, recycle: vi.fn() })
+    const ctx = context(); ctx.session.launchModel = { model: 'opus', effort: 'xhigh' }
+    const read = async () => (await requests[RUNTIME_READ]({ version: 1, context: ctx, operation: { kind: 'config' } }, who) as Record<string, any>).answer.state.effort
+    expect(await read()).toBe('xhigh')
+    // An effort Claude has no word for, or one its model does not take, is not one it runs at: its settings say, and with
+    // none, its own default (review of #4090).
+    for (const launchModel of [{ model: 'opus', effort: 'warp' }, { model: 'haiku', effort: 'high' }, { model: null, effort: 'auto' }, { model: null, effort: 'ultracode' },
+      { model: 'claude-sonnet-4-6', effort: 'xhigh' }]) {
+      ctx.session.launchModel = launchModel
+      expect(await read(), JSON.stringify(launchModel)).toBe('auto')
+    }
+    ctx.session.launchModel = { model: null, effort: 'max' }
+    expect(await read()).toBe('max')
   })
 
   it('bounds concurrent work and drops results after a connection closes', async () => {
